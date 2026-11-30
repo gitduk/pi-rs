@@ -1819,6 +1819,7 @@ async fn call_context_keeps_the_registered_request_through_hooks_and_execution()
                     bytes: 1024,
                     blocks: 1,
                     options: 0,
+                    questions: 0,
                 },
             )
             .unwrap();

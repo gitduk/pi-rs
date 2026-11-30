@@ -125,17 +125,7 @@ impl Table {
     pub(crate) fn abandon_user_input(&self, id: &MessageId) {
         let input = {
             let mut inner = self.lock();
-            let question = inner
-                .standing
-                .iter()
-                .find(|(_, q)| q.request.as_ref() == Some(id))
-                .map(|(_, q)| q.id);
-            if let Some(question) = question {
-                inner.close(question, "its response owner exited");
-                if let Some(to) = inner.answers.remove(&question) {
-                    let _ = to.send(None);
-                }
-            }
+            inner.close_asked(id, "its response owner exited", None);
             inner.user_inputs.remove(id)
         };
         if input.is_some() {
@@ -236,17 +226,25 @@ impl Inner {
         Ok(())
     }
 
+    // The request has its one response: every question of it still up comes
+    // down, the first hearing the answer and any other told there is none.
     fn deliver_user_response(&mut self, id: &MessageId, response: &Message) {
-        let question = self
-            .standing
-            .iter()
-            .find(|(_, q)| q.request.as_ref() == Some(id))
-            .map(|(_, q)| q.id);
-        if let Some(question) = question {
-            self.close(question, "user input completed");
+        self.close_asked(id, "user input completed", text(response));
+    }
+
+    // Every question of `request` still up comes down, the first hearing
+    // `answer` and any other told there is none.
+    fn close_asked(&mut self, request: &MessageId, why: &str, answer: Option<String>) {
+        let asked: Vec<u64> = (self.standing.iter())
+            .filter(|(_, q)| q.request.as_ref() == Some(request))
+            .map(|(_, q)| q.id)
+            .collect();
+        for (at, question) in asked.into_iter().enumerate() {
+            self.close(question, why);
             if let Some(to) = self.answers.remove(&question) {
-                let _ = to.send(text(response));
+                let _ = to.send(if at == 0 { answer.clone() } else { None });
             }
         }
+        self.asking.remove(request);
     }
 }

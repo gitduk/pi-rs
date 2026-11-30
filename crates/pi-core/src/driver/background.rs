@@ -29,7 +29,7 @@ use tokio_util::sync::CancellationToken;
 use tokio_util::task::TaskTracker;
 use tool::{Ctx, ToolError, ToolOutput};
 
-use crate::core::question::{Asker, Question};
+use crate::core::question::{Asker, Part, Question};
 
 // How long a restart waits for the last run to let go before giving up.
 const LET_GO: std::time::Duration = std::time::Duration::from_secs(10);
@@ -59,6 +59,33 @@ struct Inner {
     standing: Vec<(PathBuf, Question)>,
     // Where the answer to each question asked with `back` goes.
     answers: HashMap<u64, oneshot::Sender<Option<String>>>,
+    // The questions one model input puts, and the answers so far, by request.
+    asking: HashMap<message::MessageId, Group>,
+}
+
+// The questions of one model input, their answers in the order asked: the
+// request's one response is written when the last answer lands.
+struct Group {
+    picks: Vec<Option<String>>,
+}
+
+impl Group {
+    fn of(questions: usize) -> Self {
+        Self {
+            picks: vec![None; questions],
+        }
+    }
+
+    // One line per answer, in the order asked; none until every question has
+    // an answer.
+    fn answered(&self) -> Option<String> {
+        (self.picks.iter().all(Option::is_some)).then(|| {
+            (self.picks.iter().flatten())
+                .cloned()
+                .collect::<Vec<_>>()
+                .join("\n")
+        })
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -156,15 +183,11 @@ impl Inner {
         if picked.as_ref().is_some_and(|text| text.trim().is_empty()) {
             return None;
         }
-        if let Some(request) = self
-            .standing
-            .iter()
+        let asked = (self.standing.iter())
             .find(|(_, q)| q.id == id)
-            .and_then(|(_, q)| q.request.clone())
-        {
-            if let Err(error) = self.answer_text(&request, picked) {
-                tracing::warn!(target: "pi::background", question = id, %error, "answer rejected");
-            }
+            .map(|(_, q)| (q.request.clone(), q.part));
+        if let Some((Some(request), part)) = asked {
+            self.answered_question(&request, part, id, why, picked);
             return None;
         }
         let waiting = self.answers.remove(&id);
@@ -175,6 +198,44 @@ impl Inner {
                 None
             }
             None => picked.filter(|_| !question.back),
+        }
+    }
+
+    // One question of a model input: its pick is kept until the last, whose
+    // answer completes the request's one response.
+    fn answered_question(
+        &mut self,
+        request: &message::MessageId,
+        part: Part,
+        id: u64,
+        why: &str,
+        picked: Option<String>,
+    ) {
+        let waiting = self.answers.remove(&id);
+        self.close(id, why);
+        let Some(pick) = picked else {
+            // Declining one question ends the whole input.
+            self.asking.remove(request);
+            if let Some(to) = waiting {
+                let _ = to.send(None);
+            }
+            if let Err(error) = self.answer_text(request, None) {
+                tracing::warn!(target: "pi::background", question = id, %error, "answer rejected");
+            }
+            return;
+        };
+        let complete = self.asking.get_mut(request).and_then(|group| {
+            group.picks[part.at] = Some(pick.clone());
+            group.answered()
+        });
+        if let Some(text) = complete {
+            self.asking.remove(request);
+            if let Err(error) = self.answer_text(request, Some(text)) {
+                tracing::warn!(target: "pi::background", question = id, %error, "answer rejected");
+            }
+        }
+        if let Some(to) = waiting {
+            let _ = to.send(Some(pick));
         }
     }
 
@@ -1682,25 +1743,28 @@ impl Commands {
             if owner.request.as_ref() != Some(id) {
                 return Err("model input does not match its invocation".into());
             }
-            let input = inner
-                .model_input(&owner.session, id)
-                .ok_or("model input has no response port")?;
-            root = input.root.clone();
-            let original = input.port.request();
-            let message::Kind::Request(message::Request::FromModel(message::ModelRequest::Ask {
-                options,
-            })) = original.kind()
-            else {
-                unreachable!("registered user input")
+            let (questions, answered) = {
+                let input = inner
+                    .model_input(&owner.session, id)
+                    .ok_or("model input has no response port")?;
+                let original = input.port.request();
+                let message::Kind::Request(message::Request::FromModel(
+                    message::ModelRequest::Ask { questions },
+                )) = original.kind()
+                else {
+                    unreachable!("registered user input")
+                };
+                root = input.root.clone();
+                let answered = input.port.response().map_err(|e| e.to_string())?;
+                (questions.clone(), answered)
             };
-            let text = super::text_of(original.body());
-            if !asked.back || options != &asked.options || text != asked.question {
-                return Err("user input display does not match its request".into());
-            }
-            if let Some(response) = input.port.response().map_err(|e| e.to_string())? {
+            if let Some(response) = answered {
                 let (to, answer) = oneshot::channel();
                 let _ = to.send(answers::text(&response));
                 return Ok(Some(answer));
+            }
+            if !asked.back {
+                return Err("user input display does not match its request".into());
             }
             if inner
                 .standing
@@ -1709,7 +1773,25 @@ impl Commands {
             {
                 return Err("user input is already waiting".into());
             }
+            let at = {
+                let group = inner
+                    .asking
+                    .entry(id.clone())
+                    .or_insert_with(|| Group::of(questions.len()));
+                (questions.iter().enumerate())
+                    .find(|(at, q)| {
+                        group.picks[*at].is_none()
+                            && q.text == asked.question
+                            && q.options == asked.options
+                    })
+                    .map(|(at, _)| at)
+                    .ok_or("user input display does not match its request")?
+            };
             question.request = Some(id.clone());
+            question.part = Part {
+                at,
+                of: questions.len(),
+            };
         }
         let question = inner.number(question);
         match &question.request {

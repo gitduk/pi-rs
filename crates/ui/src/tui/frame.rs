@@ -20,7 +20,7 @@ use super::statusline::Facts;
 use super::view::{Scroll, StreamKind, View, remember_first_ask};
 use crate::render;
 use crate::render::Paint;
-use pi_core::core::question::{Asker, Question};
+use pi_core::core::question::{Asker, Part, Question};
 use pi_store::icons;
 use pi_store::keys::{Action, Layers};
 
@@ -980,7 +980,12 @@ impl Ui {
             Asker::Background { name, .. } => format!("{name}{}", icons::PART_SEP),
             Asker::Tool { .. } => String::new(),
         };
-        let said = format!("{asker}{}", question.text);
+        // Alone, there is no place to count.
+        let part = match question.part {
+            Part { at, of } if of > 1 => format!("{}/{of}{}", at + 1, icons::PART_SEP),
+            _ => String::new(),
+        };
+        let said = format!("{asker}{part}{}", question.text);
         let mut room = width.saturating_sub(pi_store::text::width(&said));
         let hint: String = [
             (key(Action::MenuMark), "mark"),
@@ -1000,6 +1005,7 @@ impl Ui {
         .collect();
         Line::from(vec![
             self.paint.span(&theme.muted, asker),
+            self.paint.span(&theme.muted, part),
             self.paint.span(&theme.emphasis, question.text.clone()),
             self.paint.span(&theme.muted, hint),
         ])

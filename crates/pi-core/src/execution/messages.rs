@@ -18,6 +18,7 @@ pub(crate) const LIMITS: Limits = Limits {
     bytes: message::DEFAULT_MESSAGE_BYTES,
     blocks: 4096,
     options: 256,
+    questions: 16,
 };
 const CAPACITY: usize = 4096;
 const COMPLETED_CACHE: usize = 256;

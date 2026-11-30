@@ -14,37 +14,64 @@ pub struct AskUser(pub Arc<dyn Ask>);
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Args {
-    text: String,
-    #[serde(default)]
-    options: Vec<String>,
+    questions: Vec<message::Ask>,
 }
 
 fn arguments(value: Value) -> Result<Args, ToolError> {
     let mut args: Args = tool::parse_args(value).map_err(|e| ToolError::Invalid(e.to_string()))?;
-    args.text = args.text.trim().to_string();
-    args.options = args
-        .options
-        .into_iter()
-        .map(|s| s.trim().to_string())
-        .collect();
-    if args.text.is_empty()
-        || args.options.len() > super::question::MAX_OPTIONS
-        || args
+    for question in &mut args.questions {
+        question.text = question.text.trim().to_string();
+        question.options = question
             .options
-            .iter()
-            .any(|s| s.is_empty() || s.contains(['\n', '\r']))
-        || args
-            .options
-            .iter()
-            .collect::<std::collections::HashSet<_>>()
-            .len()
-            != args.options.len()
+            .drain(..)
+            .map(|s| s.trim().to_string())
+            .collect();
+    }
+    if !(1..=super::question::MAX_QUESTIONS).contains(&args.questions.len())
+        || args.questions.iter().any(|question| {
+            question.text.is_empty()
+                || question.options.len() > super::question::MAX_OPTIONS
+                || question
+                    .options
+                    .iter()
+                    .any(|s| s.is_empty() || s.contains(['\n', '\r']))
+                || question
+                    .options
+                    .iter()
+                    .collect::<std::collections::HashSet<_>>()
+                    .len()
+                    != question.options.len()
+        })
     {
-        return Err(ToolError::Invalid(
-            "provide a nonempty text and distinct nonempty single-line options".into(),
-        ));
+        return Err(ToolError::Invalid(format!(
+            "provide 1 to {} questions, each a nonempty text with distinct nonempty single-line options",
+            super::question::MAX_QUESTIONS
+        )));
     }
     Ok(args)
+}
+
+// The answer the session keeps, read back as the tool's result.
+fn stored_answer(response: Arc<message::Message>) -> Result<ToolOutput, ToolError> {
+    let message::Kind::Response { status, .. } = response.kind() else {
+        unreachable!("accepted user response")
+    };
+    match status {
+        message::Status::Stopped => return Err(ToolError::Cancelled),
+        message::Status::Failed(failure) => {
+            return Err(ToolError::Invalid(format!(
+                "{} [code: {}]",
+                failure.message, failure.code
+            )));
+        }
+        message::Status::Done => {}
+    }
+    Ok(ToolOutput {
+        content: crate::driver::input::answer_content(response.body()),
+        screen: None,
+        spent: Default::default(),
+        warned: false,
+    })
 }
 
 #[async_trait]
@@ -53,25 +80,30 @@ impl Tool for AskUser {
         "ask"
     }
     fn description(&self) -> &str {
-        "Ask the user for missing information or a choice and wait for their answer. Options are suggestions; free text is always accepted."
+        "Ask the user several questions at once and wait for their answers; the line puts them up one at a time. Options are suggestions; free text is always accepted."
     }
     fn tier(&self) -> Tier {
         Tier::Read
     }
     fn schema(&self) -> Value {
         json!({ "type": "object", "properties": {
-            "text": { "type": "string", "minLength": 1 },
-            "options": { "type": "array", "maxItems": super::question::MAX_OPTIONS, "uniqueItems": true,
-                "items": { "type": "string", "minLength": 1 } }
-        }, "required": ["text"], "additionalProperties": false })
+            "questions": { "type": "array", "minItems": 1, "maxItems": super::question::MAX_QUESTIONS,
+                "items": { "type": "object", "properties": {
+                    "text": { "type": "string", "minLength": 1 },
+                    "options": { "type": "array", "maxItems": super::question::MAX_OPTIONS, "uniqueItems": true,
+                        "items": { "type": "string", "minLength": 1 } }
+                }, "required": ["text"], "additionalProperties": false } }
+        }, "required": ["questions"], "additionalProperties": false })
     }
     fn model_request(&self, args: &Value) -> (ModelRequest, Vec<Block>) {
         match arguments(args.clone()) {
             Ok(args) => (
                 ModelRequest::Ask {
-                    options: args.options,
+                    questions: args.questions.clone(),
                 },
-                vec![Block::Text(args.text)],
+                (args.questions.iter())
+                    .map(|question| Block::Text(question.text.clone()))
+                    .collect(),
             ),
             // Malformed invocations return a native tool error without opening user input.
             Err(_) => (
@@ -96,51 +128,39 @@ impl Tool for AskUser {
                 )
             })
             .and_then(message::Message::request_id);
-        let asked = Asked {
-            question: args.text,
-            options: args.options,
-            back: true,
-        };
-        let answer = match &request {
-            Some(request) => self.0.user_input(ctx.into(), request, self.name(), asked),
-            None => self.0.ask(ctx.into(), self.name(), asked),
-        }
-        .map_err(ToolError::Invalid)?
-        .ok_or_else(|| ToolError::Invalid("user input handler returned no response port".into()))?;
-        let answer = tokio::select! {
-            _ = ctx.cancel.cancelled() => return Err(ToolError::Cancelled),
-            answer = answer => answer.map_err(|_| ToolError::Invalid("user input handler closed".into()))?,
-        };
-        match answer {
-            Some(text) if !text.trim().is_empty() => {
-                if let Some(request) = &request
-                    && let Some(response) = self.0.response(request).map_err(ToolError::Invalid)?
-                {
-                    let message::Kind::Response { status, .. } = response.kind() else {
-                        unreachable!("accepted user response")
-                    };
-                    match status {
-                        message::Status::Stopped => return Err(ToolError::Cancelled),
-                        message::Status::Failed(failure) => {
-                            return Err(ToolError::Invalid(format!(
-                                "{} [code: {}]",
-                                failure.message, failure.code
-                            )));
-                        }
-                        message::Status::Done => {}
-                    }
-                    return Ok(ToolOutput {
-                        content: crate::driver::input::answer_content(response.body()),
-                        screen: None,
-                        spent: Default::default(),
-                        warned: false,
-                    });
-                }
-                Ok(ToolOutput::text(text))
+        let mut answers = Vec::with_capacity(args.questions.len());
+        for question in args.questions {
+            let asked = Asked {
+                question: question.text,
+                options: question.options,
+                back: true,
+            };
+            let answer = match &request {
+                Some(request) => self.0.user_input(ctx.into(), request, self.name(), asked),
+                None => self.0.ask(ctx.into(), self.name(), asked),
             }
-            Some(_) => Err(ToolError::Invalid("user answer must not be blank".into())),
-            None => Err(ToolError::Cancelled),
+            .map_err(ToolError::Invalid)?
+            .ok_or_else(|| {
+                ToolError::Invalid("user input handler returned no response port".into())
+            })?;
+            let answer = tokio::select! {
+                _ = ctx.cancel.cancelled() => return Err(ToolError::Cancelled),
+                answer = answer => answer.map_err(|_| ToolError::Invalid("user input handler closed".into()))?,
+            };
+            match answer {
+                Some(text) if !text.trim().is_empty() => answers.push(text),
+                Some(_) => return Err(ToolError::Invalid("user answer must not be blank".into())),
+                None => return Err(ToolError::Cancelled),
+            }
+            // The whole input may have been answered before this question went
+            // up: that answer stands for every question after it too.
+            if let Some(request) = &request
+                && let Some(response) = self.0.response(request).map_err(ToolError::Invalid)?
+            {
+                return stored_answer(response);
+            }
         }
+        Ok(ToolOutput::text(answers.join("\n")))
     }
 }
 

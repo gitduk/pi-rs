@@ -63,11 +63,22 @@ pub enum InputKind {
     Automatic,
 }
 
+/// One question a model puts to the person: its text, and the lines that
+/// answer it — none when free text is the only answer.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Ask {
+    pub text: String,
+    /// The lines that answer it; none when free text is the only answer.
+    #[serde(default)]
+    pub options: Vec<String>,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case", deny_unknown_fields)]
 pub enum ModelRequest {
     Tool { name: String },
-    Ask { options: Vec<String> },
+    Ask { questions: Vec<Ask> },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -210,7 +221,10 @@ pub enum WireKind {
 pub struct Limits {
     pub bytes: usize,
     pub blocks: usize,
+    /// The most options one question offers.
     pub options: usize,
+    /// The most questions one ask carries.
+    pub questions: usize,
 }
 
 #[derive(Debug, thiserror::Error, PartialEq, Eq)]
@@ -332,16 +346,22 @@ fn validate_request(
         Request::FromModel(ModelRequest::Tool { name }) => {
             !name.trim().is_empty() && matches!(body, [Block::Data(_)])
         }
-        Request::FromModel(ModelRequest::Ask { options }) => {
-            if options.len() > limits.options {
+        Request::FromModel(ModelRequest::Ask { questions }) => {
+            if questions.len() > limits.questions {
                 return Err(InvalidMessage::Limit);
             }
-            options.iter().all(|s| !s.trim().is_empty())
-                && options
-                    .iter()
-                    .collect::<std::collections::HashSet<_>>()
-                    .len()
-                    == options.len()
+            !questions.is_empty()
+                && questions.iter().all(|question| {
+                    !question.text.trim().is_empty()
+                        && question.options.len() <= limits.options
+                        && question.options.iter().all(|s| !s.trim().is_empty())
+                        && question
+                            .options
+                            .iter()
+                            .collect::<std::collections::HashSet<_>>()
+                            .len()
+                            == question.options.len()
+                })
                 && body
                     .iter()
                     .any(|b| matches!(b, Block::Text(s) if !s.trim().is_empty()))
@@ -407,6 +427,7 @@ mod tests {
         bytes: 4096,
         blocks: 16,
         options: 8,
+        questions: 8,
     };
 
     fn wire(kind: WireKind) -> WireMessage {
@@ -449,7 +470,10 @@ mod tests {
     #[test]
     fn empty_answer_is_invalid_but_stopping_needs_no_answer() {
         let request = wire(WireKind::Request(Request::FromModel(ModelRequest::Ask {
-            options: vec![],
+            questions: vec![Ask {
+                text: "continue?".into(),
+                options: vec![],
+            }],
         })))
         .validate(None, LIMITS)
         .unwrap();
@@ -482,7 +506,10 @@ mod tests {
             Err(InvalidMessage::IdentifierLength)
         );
         let huge = wire(WireKind::Request(Request::FromModel(ModelRequest::Ask {
-            options: vec!["x".repeat(5000)],
+            questions: vec![Ask {
+                text: "which?".into(),
+                options: vec!["x".repeat(5000)],
+            }],
         })));
         assert_eq!(huge.validate(None, LIMITS), Err(InvalidMessage::Limit));
     }

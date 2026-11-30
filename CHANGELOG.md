@@ -7,6 +7,17 @@ session store or the tool script protocol changed shape.
 
 Releases before 3.0.0 are recorded in the commit history, not here.
 
+## Unreleased
+
+### Changed
+
+- The `ask` tool takes up to four questions in one call
+  (`questions: [{text, options}]`) and the input line puts them up one at a
+  time, counting each (`2/4`); the answers come back together, one line each,
+  in the order asked. The stored ask request changed shape, so a session saved
+  before this change that asked the person a question no longer resumes: this
+  is a major version.
+
 ## 3.1.1 - 2026-11-28
 
 ### Fixed

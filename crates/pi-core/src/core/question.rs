@@ -6,6 +6,9 @@
 /// The most options one question offers.
 pub const MAX_OPTIONS: usize = 9;
 
+/// The most questions one ask puts.
+pub const MAX_QUESTIONS: usize = 4;
+
 /// Who asks.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Asker {
@@ -13,6 +16,20 @@ pub enum Asker {
     Tool { name: String },
     /// A background command: its id, and its name as a person reads it.
     Background { id: u64, name: String },
+}
+
+/// Where a question stands among the ones one ask puts.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Part {
+    /// Its place, counted from 0.
+    pub at: usize,
+    pub of: usize,
+}
+
+impl Default for Part {
+    fn default() -> Self {
+        Self { at: 0, of: 1 }
+    }
 }
 
 impl Asker {
@@ -34,6 +51,8 @@ pub struct Question {
     pub session: Option<String>,
     /// Present only for a model-directed input request.
     pub request: Option<message::MessageId>,
+    /// Its place among the questions one ask puts; alone, 1 of 1.
+    pub part: Part,
     pub text: String,
     pub options: Vec<String>,
     /// The answer goes back to the asker, which waits on it, not out as typed.
@@ -53,6 +72,7 @@ impl Question {
                 from,
                 session: None,
                 request: None,
+                part: Part::default(),
                 text,
                 options: vec![],
                 back: true,
@@ -118,6 +138,7 @@ impl Question {
             from,
             session: None,
             request: None,
+            part: Part::default(),
             text,
             options,
             back: false,

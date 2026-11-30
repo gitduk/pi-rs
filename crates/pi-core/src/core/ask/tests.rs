@@ -8,9 +8,11 @@ async fn free_text_answers_the_same_request_without_parsing_commands() {
     let dir = tempfile::tempdir().unwrap();
     let table = Arc::new(Table::default());
     let tool = AskUser(Arc::new(Commands::new(table.clone())));
-    let args = json!({ "text": "Which branch?" });
+    let args = json!({"questions":[{"text":"Which branch?"}]});
     let (kind, body) = tool.model_request(&args);
-    assert!(matches!(&kind, ModelRequest::Ask { options } if options.is_empty()));
+    assert!(
+        matches!(&kind, ModelRequest::Ask { questions } if questions.len() == 1 && questions[0].options.is_empty())
+    );
     let messages = Messages::new(message::SessionId::new("ask-session".into()).unwrap());
     let prompt = agent::session::Prompt {
         text: "work".into(),
@@ -77,6 +79,70 @@ async fn free_text_answers_the_same_request_without_parsing_commands() {
     assert!(table.questions(dir.path()).is_empty());
 }
 
+// One call asks two questions: each goes up only after the one before it is
+// answered, and the answers land together as the request's one response.
+#[tokio::test]
+async fn questions_of_one_ask_are_shown_one_at_a_time() {
+    use crate::core::question::Part;
+    let setup = Setup::new();
+    let tool = AskUser(Arc::new(Commands::new(setup.table.clone())));
+    let args = json!({"questions":[
+        {"text":"Which branch?","options":["main","dev"]},
+        {"text":"How many?"}
+    ]});
+    let call = llm::message::ToolCall {
+        id: "native-ask".into(),
+        name: "ask".into(),
+        args: args.clone(),
+    };
+    let (kind, body) = tool.model_request(&args);
+    let request = setup
+        .input
+        .tool_request(&call, kind, body)
+        .unwrap()
+        .unwrap();
+    let ctx = setup.ctx().with_request(Some(request.clone()));
+    let task = tokio::spawn(async move { tool.execute(args, &ctx).await });
+
+    let wait = |setup: &Setup| {
+        let dir = setup.dir.path().to_path_buf();
+        let table = setup.table.clone();
+        async move {
+            loop {
+                if let Some(question) = table.questions(&dir).first() {
+                    break question.clone();
+                }
+                tokio::task::yield_now().await;
+            }
+        }
+    };
+    let first = tokio::time::timeout(std::time::Duration::from_secs(1), wait(&setup))
+        .await
+        .unwrap();
+    assert_eq!(first.part, Part { at: 0, of: 2 });
+    setup.table.answer(first.id, Some("main".into()));
+
+    let second = tokio::time::timeout(std::time::Duration::from_secs(1), wait(&setup))
+        .await
+        .unwrap();
+    assert_eq!(second.part, Part { at: 1, of: 2 });
+    assert_eq!(second.request.as_ref(), Some(request.id()));
+    setup.table.answer(second.id, Some("3".into()));
+
+    let result = task.await.unwrap().unwrap();
+    assert!(
+        matches!(&result.content[..], [llm::message::ToolResultContent::Text(text)] if text.text == "main\n3"),
+        "{result:?}"
+    );
+    assert!(setup.table.questions(setup.dir.path()).is_empty());
+    let response = setup
+        .messages
+        .response(&request.request_id().unwrap())
+        .unwrap()
+        .unwrap();
+    assert_eq!(response.body(), &[Block::Text("main\n3".into())]);
+}
+
 #[tokio::test]
 async fn cancelled_input_releases_its_pending_display() {
     let dir = tempfile::tempdir().unwrap();
@@ -85,8 +151,11 @@ async fn cancelled_input_releases_its_pending_display() {
     let ctx = Ctx::new(tool::Workspace::new(dir.path()).unwrap());
     let cancel = ctx.cancel.clone();
     let task = tokio::spawn(async move {
-        tool.execute(json!({"text": "Continue?", "options": ["yes", "no"]}), &ctx)
-            .await
+        tool.execute(
+            json!({"questions":[{"text":"Continue?","options":["yes","no"]}]}),
+            &ctx,
+        )
+        .await
     });
     tokio::time::timeout(std::time::Duration::from_secs(1), async {
         while table.questions(dir.path()).is_empty() {
@@ -180,7 +249,7 @@ impl Setup {
 async fn explicit_answer_can_arrive_before_display_and_keeps_its_original_message() {
     let mut setup = Setup::new();
     let tool = AskUser(Arc::new(Commands::new(setup.table.clone())));
-    let args = json!({"text":"Which?", "options":["yes", "no"]});
+    let args = json!({"questions":[{"text":"Which?","options":["yes","no"]}]});
     let call = llm::message::ToolCall {
         id: "native-ask".into(),
         name: "ask".into(),
@@ -266,7 +335,7 @@ impl llm::Transport for AskWire {
                 },
                 StreamEvent::ToolArgsDelta {
                     index: 0,
-                    delta: r#"{"text":"Which?","options":["yes","no"]}"#.into(),
+                    delta: r#"{"questions":[{"text":"Which?","options":["yes","no"]}]}"#.into(),
                 },
                 StreamEvent::Done {
                     stop: StopReason::ToolUse,
@@ -383,7 +452,7 @@ async fn accepted_answer_survives_cancellation_and_native_history_keeps_images()
 async fn dropping_the_native_owner_closes_the_user_port_and_its_parent() {
     let setup = Setup::new();
     let tool = AskUser(Arc::new(Commands::new(setup.table.clone())));
-    let args = json!({"text":"Continue?"});
+    let args = json!({"questions":[{"text":"Continue?"}]});
     let (kind, body) = tool.model_request(&args);
     let call = llm::message::ToolCall {
         id: "native-ask".into(),
@@ -419,7 +488,7 @@ async fn concurrent_channels_commit_one_answer_and_retries_survive_reload() {
     use ::execution::background::RunSink as _;
     let mut setup = Setup::new();
     let tool = AskUser(Arc::new(Commands::new(setup.table.clone())));
-    let args = json!({"text":"Choose"});
+    let args = json!({"questions":[{"text":"Choose"}]});
     let call = llm::message::ToolCall {
         id: "native-ask".into(),
         name: "ask".into(),
@@ -691,7 +760,7 @@ async fn an_internal_prompt_under_an_ask_invocation_does_not_answer_the_model_re
     let mut setup = Setup::new();
     let commands = Arc::new(Commands::new(setup.table.clone()));
     let tool = AskUser(commands.clone());
-    let args = json!({"text":"Which?"});
+    let args = json!({"questions":[{"text":"Which?"}]});
     let call = llm::message::ToolCall {
         id: "native-ask".into(),
         name: "ask".into(),
