@@ -197,12 +197,9 @@ impl Mask {
         let mut copied = 0;
         let mut from = 0;
         while let Some(start) = next_candidate(text, from, &self.value_buckets) {
-            let rest = &text[start..];
-            let entry = self
-                .entries_in(&self.value_buckets[text.as_bytes()[start] as usize])
-                .filter(|entry| rest.starts_with(&entry.value))
-                .max_by_key(|entry| entry.value.len());
-            let Some(entry) = entry else {
+            let Some(entry) =
+                self.longest_at(text, &self.value_buckets, start, |entry| &entry.value)
+            else {
                 from = start + 1;
                 continue;
             };
@@ -291,12 +288,9 @@ impl Mask {
         let mut spans: Vec<Range<usize>> = Vec::new();
         let mut from = 0;
         while let Some(start) = next_candidate(text, from, &self.token_buckets) {
-            let rest = &text[start..];
-            let entry = self
-                .entries_in(&self.token_buckets[text.as_bytes()[start] as usize])
-                .filter(|entry| rest.starts_with(&entry.token))
-                .max_by_key(|entry| entry.token.len());
-            let Some(entry) = entry else {
+            let Some(entry) =
+                self.longest_at(text, &self.token_buckets, start, |entry| &entry.token)
+            else {
                 from = start + 1;
                 continue;
             };
@@ -373,6 +367,21 @@ impl Mask {
             }
         }
         (finish_rewrite(text, out, copied), "")
+    }
+
+    // The longest entry whose `field` starts at `start`, a candidate position
+    // `next_candidate` gave: a bucket starts with a byte, so a boundary.
+    fn longest_at<'a>(
+        &'a self,
+        text: &'a str,
+        buckets: &'a Buckets,
+        start: usize,
+        field: fn(&'a Entry) -> &'a str,
+    ) -> Option<&'a Entry> {
+        let rest = &text[start..];
+        self.entries_in(&buckets[text.as_bytes()[start] as usize])
+            .filter(|entry| rest.starts_with(field(entry)))
+            .max_by_key(|entry| field(entry).len())
     }
 
     fn entries_in<'a>(&'a self, bucket: &'a [usize]) -> impl Iterator<Item = &'a Entry> {
