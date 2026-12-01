@@ -7,6 +7,20 @@ session store or the tool script protocol changed shape.
 
 Releases before 3.0.0 are recorded in the commit history, not here.
 
+## Unreleased
+
+### Fixed
+
+- A password holding a raw `?` or `#` is masked. The URL's authority ended at
+  that byte, so the login after it was not read as a credential at all and went
+  to the provider as written.
+
+- A fragment cut out of a token is no longer masked again. A masked credential
+  is rewritten to a token of the same shape, and the URL reader took the piece
+  between the token's `:` and `@` for a credential of its own, handing the wire
+  a token of a token. A value the mask already holds, and a token it issued,
+  are now left alone.
+
 ## 3.1.2 - 2026-11-30
 
 ### Changed

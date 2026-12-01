@@ -6,6 +6,7 @@
 
 use std::borrow::Cow;
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
+use std::ops::Range;
 use std::pin::Pin;
 use std::sync::{Arc, LazyLock, Mutex, PoisonError, RwLock};
 use std::task::{Context, Poll};
@@ -279,6 +280,40 @@ impl Mask {
                 .any(|entry| entry.token == value),
             None => false,
         }
+    }
+
+    // Spans of issued tokens in `text`, so fragments inside a token are not
+    // misread as secrets of their own while colliding secrets elsewhere stay masked.
+    fn token_spans(&self, text: &str) -> Vec<Range<usize>> {
+        if self.is_empty() {
+            return Vec::new();
+        }
+        let mut spans: Vec<Range<usize>> = Vec::new();
+        let mut from = 0;
+        while let Some(start) = next_candidate(text, from, &self.token_buckets) {
+            let rest = &text[start..];
+            let entry = self
+                .entries_in(&self.token_buckets[text.as_bytes()[start] as usize])
+                .filter(|entry| rest.starts_with(&entry.token))
+                .max_by_key(|entry| entry.token.len());
+            let Some(entry) = entry else {
+                from = start + 1;
+                continue;
+            };
+            let end = start + entry.token.len();
+            if let Some(last) = spans.last_mut().filter(|last| last.end == start) {
+                last.end = end;
+            } else {
+                spans.push(start..end);
+            }
+            from = end;
+        }
+        spans
+    }
+
+    fn secrets_in(&self, text: &str) -> Vec<crate::secret::Found> {
+        let spans = self.token_spans(text);
+        crate::secret::secrets_in_except(text, &spans)
     }
 
     /// Every value as the listing shows it, in the order they were found.
@@ -641,8 +676,17 @@ impl Armed {
     ///
     /// Returns an error if a newly found value has no free token of its shape.
     pub fn absorb(&self, mut found: Vec<crate::secret::Found>) -> Result<Option<Arc<Mask>>> {
+        let mut seen = HashSet::new();
+        found.retain(|(_, value)| seen.insert(value.clone()));
         if found.is_empty() {
             return Ok(self.current());
+        }
+        let Some(current) = self.current() else {
+            return Ok(None);
+        };
+        found.retain(|(_, value)| !current.contains(value) && !current.is_token(value));
+        if found.is_empty() {
+            return Ok(Some(current));
         }
         let mut slot = self.0.write().unwrap_or_else(PoisonError::into_inner);
         let Some(current) = slot.as_ref() else {
@@ -678,9 +722,19 @@ impl Armed {
 }
 
 // Every text a request carries, read for what only a credential looks like.
-fn secrets_in_request(req: &Request) -> Vec<crate::secret::Found> {
+fn secrets_in_request(req: &Request, current: &Mask) -> Vec<crate::secret::Found> {
     let mut found = Vec::new();
-    let mut take = |value: &str| found.extend(crate::secret::secrets_in(value));
+    let mut seen = HashSet::new();
+    let mut take = |value: &str| {
+        for (name, secret) in current.secrets_in(value) {
+            if !current.contains(&secret)
+                && !current.is_token(&secret)
+                && seen.insert(secret.clone())
+            {
+                found.push((name, secret));
+            }
+        }
+    };
     visit_request_text!(req, take, |value| for_json_text(value, &mut take));
     found
 }
@@ -727,8 +781,13 @@ impl Transport for Masked {
         spec: &ModelSpec,
         req: &Request,
     ) -> Result<BoxStream<'static, Result<StreamEvent>>> {
-        let mask = if self.armed.is_armed() {
-            self.armed.absorb(secrets_in_request(req))?
+        let mask = if let Some(current) = self.armed.current() {
+            let found = secrets_in_request(req, &current);
+            if found.is_empty() {
+                Some(current)
+            } else {
+                self.armed.absorb(found)?
+            }
         } else {
             None
         };
@@ -1404,7 +1463,9 @@ mod tests {
     }
 
     // A token seen again in the text is still a token: finding it would mask
-    // the mask and hand the wire a token of a token.
+    // the mask and hand the wire a token of a token. So is a piece cut out of
+    // one: the URL fallback can read a fragment between a token's `:` and `@`
+    // as a credential of its own.
     #[test]
     fn a_token_seen_again_is_not_a_secret() {
         let mut set = Mask::new(KEY);
@@ -1417,6 +1478,38 @@ mod tests {
             .expect("valid")
             .expect("armed");
         assert_eq!(after.len(), 1);
+
+        let mut set = Mask::new(KEY);
+        set.add(None, "register:abcdef@gh-9M").expect("a token");
+        let token = set.cover("register:abcdef@gh-9M");
+        // The token keeps the value's shape, so the piece between its `:` and
+        // its `@` sits at the same byte span it does in the token.
+        let piece = token[9..15].to_owned();
+        let seen = Arc::new(Mutex::new(None));
+        let wire = Canned {
+            events: Vec::new(),
+            seen: Arc::clone(&seen),
+        };
+        let armed = Arc::new(Armed::default());
+        armed.arm(Some(Arc::new(set)));
+        let masked = Masked::new(Arc::new(wire), Arc::clone(&armed));
+        let req = Request {
+            system: Some(format!("postgres://{token}")),
+            ..Request::default()
+        };
+        let _ = block_on(masked.stream(&ModelSpec::test(), &req)).expect("stream");
+        assert_eq!(armed.current().expect("armed").len(), 1);
+
+        // The same fragment appearing outside a token is a real credential and
+        // still gets masked.
+        let req = Request {
+            system: Some(format!("postgres://user:{piece}@db")),
+            ..Request::default()
+        };
+        let _ = block_on(masked.stream(&ModelSpec::test(), &req)).expect("stream");
+        assert_eq!(armed.current().expect("armed").len(), 2);
+        let wire = wire_json(seen.lock().expect("unpoisoned").as_ref().expect("sent"));
+        assert!(!wire.contains(&piece), "{wire}");
     }
 
     // The body a wire builds from a request, as the one string its parts

@@ -6,6 +6,7 @@
 //! and a name catches the short values a shape cannot tell from prose.
 
 use std::collections::HashSet;
+use std::ops::Range;
 
 /// A secret found in text: the name its context gave it, if any, and the
 /// value itself.
@@ -15,15 +16,27 @@ type Match<'a> = (Option<&'a str>, &'a str);
 
 /// The distinct credentials found in `text`, with the first match for each value.
 pub fn secrets_in(text: &str) -> Vec<Found> {
+    secrets_in_except(text, &[])
+}
+
+pub(crate) fn secrets_in_except(text: &str, ignored: &[Range<usize>]) -> Vec<Found> {
     let mut found = Vec::new();
     url_credentials(text, &mut found);
     named(text, &mut found);
     shaped(text, &mut found);
 
+    let base = text.as_ptr() as usize;
     let mut seen = HashSet::new();
     found
         .into_iter()
-        .filter(|(_, value)| seen.insert(*value))
+        .filter(|(_, value)| {
+            let start = value.as_ptr() as usize - base;
+            let end = start + value.len();
+            !ignored
+                .iter()
+                .any(|span| span.start <= start && end <= span.end)
+                && seen.insert(*value)
+        })
         .map(|(name, value)| (name.map(str::to_owned), value.to_owned()))
         .collect()
 }
@@ -78,25 +91,64 @@ fn url_credentials<'a>(mut text: &'a str, out: &mut Vec<Match<'a>>) {
 // The login, and any credential a query or fragment names, but not the host:
 // the model still has to read the connection it is looking at.
 fn credentials_of_url<'a>(after: &'a str, out: &mut Vec<Match<'a>>) {
-    let authority_end = after.find(['/', '?', '#']).unwrap_or(after.len());
-    let authority = &after[..authority_end];
-    // A password may hold an `@`; the last one is the host's.
-    if let Some((login, _)) = authority.rsplit_once('@') {
+    let tail = if let Some((login, rest)) = login_of(after) {
         let secret = login
             .split_once(':')
             .map_or(login, |(_, password)| password);
         if plausible(secret) {
             out.push((None, secret));
         }
-    }
-    if let Some(at) = after.find(['?', '#']) {
-        for pair in after[at + 1..].split('&') {
+        rest
+    } else {
+        after
+    };
+    if let Some(at) = tail.find(['?', '#']) {
+        for pair in tail[at + 1..].split('&') {
             let (name, value) = pair.split_once('=').unwrap_or((pair, ""));
             if names_a_credential(name) && plausible(value) {
                 out.push((None, value));
             }
         }
     }
+}
+
+// A raw `? #` inside a password takes the login's `@` with it; read past
+// the break, trusting a login that does not read as a query, a path, or a port.
+fn login_of(after: &str) -> Option<(&str, &str)> {
+    let authority = &after[..after.find(['/', '?', '#']).unwrap_or(after.len())];
+    if let Some((login, _)) = authority.rsplit_once('@') {
+        return Some((login, &after[login.len() + 1..]));
+    }
+    // Only the 16 rightmost `@`s are read: a login buried deeper is missed.
+    after.rmatch_indices('@').take(16).find_map(|(at, _)| {
+        let (login, host) = (&after[..at], &after[at + 1..]);
+        (!login.contains('/')
+            && reads_as_host(host)
+            && login.split_once(':').is_some_and(|(username, password)| {
+                !username.contains(['?', '#'])
+                    && !password.contains('=')
+                    && !password.split(['?', '#']).next().is_some_and(|head| {
+                        !head.is_empty() && head.bytes().all(|b| b.is_ascii_digit())
+                    })
+            }))
+        .then_some((login, host))
+    })
+}
+
+// A host is a run of host bytes with an optional port, then the URL moves on.
+fn reads_as_host(host: &str) -> bool {
+    let run = host
+        .bytes()
+        .position(|b| !is_host_byte(b))
+        .unwrap_or(host.len());
+    if run == 0 {
+        return false;
+    }
+    let rest = &host[run..];
+    let rest = rest.strip_prefix(':').map_or(rest, |port| {
+        &port[port.bytes().take_while(|b| b.is_ascii_digit()).count()..]
+    });
+    rest.is_empty() || rest.starts_with(['/', '?', '#'])
 }
 
 fn named<'a>(text: &'a str, out: &mut Vec<Match<'a>>) {
@@ -287,6 +339,10 @@ fn is_url(value: &str) -> bool {
 
 fn is_scheme_byte(byte: u8) -> bool {
     byte.is_ascii_alphanumeric() || matches!(byte, b'+' | b'.' | b'-')
+}
+
+fn is_host_byte(byte: u8) -> bool {
+    byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'-' | b'_')
 }
 
 fn shaped<'a>(text: &'a str, out: &mut Vec<Match<'a>>) {
@@ -547,6 +603,44 @@ mod tests {
             &["hunter2", "another1"],
         );
         check("https://api.example.com/v1?limit=1", &[]);
+    }
+
+    // A raw `#` or `?` inside a password ends the authority by syntax; the login
+    // is read back past the break.
+    #[test]
+    fn a_raw_special_in_a_password_keeps_its_login() {
+        check(
+            "DATABASE_URL=postgres://app:p#ss%40w0rd@my-postgres.pg.rds.aliyuncs.com:5432/trading",
+            &["p#ss%40w0rd"],
+        );
+        check("postgres://app:hunter2?1@db:5432/x", &["hunter2?1"]);
+        check(
+            "postgres://app:hunter2?1@db:5432/x?pwd=ab12",
+            &["hunter2?1", "ab12"],
+        );
+        check(
+            "postgres://app:p#ss@my-key-db:5432/x?page=dashboard",
+            &["p#ss"],
+        );
+    }
+
+    // An `@` in a path, query, or fragment is an email or an anchor, not a
+    // login: without a host-like tail and a `:` to rest on, nothing is taken.
+    #[test]
+    fn an_at_in_a_query_is_not_a_login() {
+        check("https://example.com/path?email=a@b.com", &[]);
+        check("https://example.com?email=a@b.com", &[]);
+        check("https://example.com:443?email=a@b.com", &[]);
+        check("https://example.com/#contact@example.com", &[]);
+        check("https://example.com:443#contact@example.com", &[]);
+        check("https://example.com?contact:alice@b.com", &[]);
+        check("https://app.com?next=mailto:support@corp.com", &[]);
+    }
+
+    // A host starting off the host bytes is no host: no login is read.
+    #[test]
+    fn a_multibyte_host_is_not_host_like() {
+        check("postgres://u:p?1@ünicode.example.com:5432/x", &[]);
     }
 
     // The same value twice in one text is reported once.
