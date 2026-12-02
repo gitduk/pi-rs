@@ -925,10 +925,9 @@ fn a_long_argument_takes_no_rows_of_its_own() {
     let rows: Vec<String> = (0..call.height())
         .map(|j| call.line(j, usize::MAX, None, &paint, 80).0.to_string())
         .collect();
-    // Its line, a blank, then the change: none of the script under the line.
+    // Its line, then the change: none of the script under the line.
     let change = sketch.lines().next().expect("a change row");
-    assert_eq!(rows[1], "", "{rows:?}");
-    assert_eq!(rows[2], change, "{rows:?}");
+    assert_eq!(rows[1], change, "{rows:?}");
     let under = rows[1..].join("\n");
     for hidden in command.lines().skip(1).filter(|line| !line.is_empty()) {
         assert!(!under.contains(hidden), "{rows:?}");

@@ -519,16 +519,16 @@ impl Row {
         rows
     }
 
-    /// A group whose first step is `first`, folded the way it is born.
-    pub fn steps(first: Step, folded: bool) -> Self {
-        Self::new(Kind::Steps(Group::new(first, folded)))
+    /// A group whose first step is `first`.
+    pub fn steps(first: Step, show_thinking: bool) -> Self {
+        Self::new(Kind::Steps(Group::new(first, show_thinking)))
     }
 
     /// A lone block of reasoning, as a group of one.
     #[cfg(test)]
-    pub fn thinking(block: u64, lines: Vec<Line<'static>>, folded: bool) -> Self {
+    pub fn thinking(block: u64, lines: Vec<Line<'static>>, show_thinking: bool) -> Self {
         let step = Step::thinking(block, lines, false, &Paint::new(false));
-        Self::steps(step, folded)
+        Self::steps(step, show_thinking)
     }
 
     /// Add a step to this row if it is a group; the step comes back if not.
@@ -556,6 +556,7 @@ impl Row {
     }
 
     /// Whether this row is an expandable row.
+    #[cfg(test)]
     pub fn is_expandable(&self) -> bool {
         self.fold().is_some_and(|f| f.expandable())
     }
@@ -1198,7 +1199,8 @@ impl Row {
         matches!(&self.0, Kind::Steps(g) if g.holds_block(id))
     }
 
-    /// Whether this row is folded, and the handle to change it.
+    /// Whether this row has no open visible step.
+    #[cfg(test)]
     pub fn folded(&self) -> Option<bool> {
         match &self.0 {
             Kind::Steps(g) => Some(g.folded()),
@@ -1206,9 +1208,10 @@ impl Row {
         }
     }
 
-    pub fn set_folded(&mut self, to: bool) {
-        if let Kind::Steps(g) = &mut self.0 {
-            g.set_folded(to);
+    pub fn set_show_thinking(&mut self, show: bool) {
+        if let Kind::Steps(g) = &mut self.0
+            && g.set_show_thinking(show)
+        {
             self.1.clear();
         }
     }

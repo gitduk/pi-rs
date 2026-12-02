@@ -55,9 +55,9 @@ impl Replies {
 impl Tui {
     // Hands the view to a run about to start: clock running, run figures
     // at zero.
-    pub(super) fn arm_view(&mut self, doing: Doing) {
+    pub(super) fn arm_view(&mut self, doing: Doing, input_chars: usize) {
         let view = front_view(&mut self.views, self.core.lane());
-        view.state.work = Some(Work::new(doing));
+        view.state.work = Some(Work::new(doing).with_input_len(input_chars));
         self.core.lane_mut().seed_meter();
     }
 
@@ -180,13 +180,24 @@ impl Tui {
         let view = super::view::opened(&mut self.views, lane, &self.ui.paint);
         view.queued = lane.queue().clone();
         view.surface.scrollback.bind_prompt(started.input);
+        let input_chars = started
+            .entries
+            .iter()
+            .find_map(|entry| match entry {
+                LogEntry::Ask { ask, .. } if entry.id() == started.input => {
+                    Some(ask.text.chars().count())
+                }
+                _ => None,
+            })
+            .unwrap_or(0);
         let fresh: Vec<_> = started
             .entries
             .into_iter()
             .filter(|entry| !matches!(entry, LogEntry::Ask { .. }))
             .collect();
         self.ui.adopt(view, &fresh);
-        view.state.work = Some(Work::new(Doing::Turn { committed: false }));
+        view.state.work =
+            Some(Work::new(Doing::Turn { committed: false }).with_input_len(input_chars));
         self.drivers.started(request, true);
     }
 
@@ -248,8 +259,9 @@ impl Tui {
     // Runs a `!` command off the loop, so the screen stays live. Borrows
     // the transcript like a turn — the result is filed in it meanwhile.
     pub(super) fn start_bash(&mut self, command: String, request: Request) {
+        let chars = command.chars().count();
         match self.core.start_bash(request, command) {
-            Ok(()) => self.arm_view(Doing::Bash),
+            Ok(()) => self.arm_view(Doing::Bash, chars),
             Err(why) => self.complete(request, Output::Notice(String::new()), Outcome::Failed(why)),
         }
     }
@@ -417,8 +429,9 @@ impl Tui {
     // Runs `/compact` off the loop — summarizing what it drops is a model
     // call — while the lane keeps drawing and serving the others.
     pub(super) fn start_compact(&mut self, focus: Option<String>, request: Request) {
+        let chars = focus.as_deref().map_or(0, |s| s.chars().count());
         match self.core.start_compact(request, focus) {
-            Ok(()) => self.arm_view(Doing::Compact),
+            Ok(()) => self.arm_view(Doing::Compact, chars),
             Err(why) => self.complete(request, Output::Notice(String::new()), Outcome::Failed(why)),
         }
     }

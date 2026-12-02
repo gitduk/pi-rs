@@ -42,16 +42,14 @@ impl Relayed {
         }
     }
 
-    // The rows it takes once opened: its own line, the blank under it, and
-    // the text.
+    // The rows it takes once opened: its own line and the text.
     fn opened_len(&self) -> usize {
-        2 + self.body.len()
+        1 + self.body.len()
     }
 
-    // The row of its text window line `i` reads, past its own line and the
-    // blank that sets the text off it.
+    // The row of its text window line `i` reads, past its own line.
     fn body_at(&self, i: usize) -> Option<&render::Rendered> {
-        self.body.get(i.checked_sub(2)?)
+        self.body.get(i.checked_sub(1)?)
     }
 
     pub(super) fn line(

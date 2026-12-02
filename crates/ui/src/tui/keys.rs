@@ -480,18 +480,23 @@ impl Ui {
                 self.search_step(action == Action::PageSearchNext);
             }
             Action::Search => self.search_open(view),
-            // The last group only. The switch is left alone, so the
-            // groups no one is touching keep what they had.
-            Action::ThinkFold => view
-                .surface
-                .folds
-                .toggle_current(&mut view.surface.scrollback),
-            // Every group in the scrollback, last one included, and
-            // the switch with them: one key resets the whole screen.
-            Action::ThinkFoldAll => view.surface.folds.flip_all(&mut view.surface.scrollback),
+            Action::ThinkFold => self.toggle_thinking(view),
             _ => return false,
         }
         true
+    }
+
+    pub(super) fn toggle_thinking(&mut self, view: &mut View) {
+        self.show_thinking = !self.show_thinking;
+        view.surface.set_show_thinking(self.show_thinking);
+        if self.persist_thinking {
+            pi_store::state::set_show_thinking(self.show_thinking);
+        }
+        self.flash(if self.show_thinking {
+            "thinking shown"
+        } else {
+            "thinking hidden"
+        });
     }
 
     fn menu_accept(&mut self, view: &mut View) {

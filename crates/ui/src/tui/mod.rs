@@ -233,6 +233,8 @@ impl Tui {
         ui.editor.insert_str(&answer.typed);
         ui.at_root = core.lane().root().to_path_buf();
         ui.set_vim(&core.config().vim);
+        ui.show_thinking = pi_store::state::show_thinking();
+        ui.persist_thinking = true;
         core.store.drop_stale_history();
         // Every lane, not just the front: a restart carries them all over.
         let mut views = Views::new();
@@ -911,11 +913,13 @@ impl Tui {
         // handle per lane: the loop waits on it like any other source.
         let (replies, mut inb) = Replies::channels();
         let mut tick = tokio::time::interval(status::SPIN);
+        let mut shimmer = tokio::time::interval(std::time::Duration::from_millis(25));
         let mut hangup = term::Hangup::new()?;
         let mut looked = std::time::Instant::now();
         // Off while nothing runs, so the interval falls behind; one
         // late tick then ordinary cadence avoids a catch-up spin.
         tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        shimmer.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         let update = core::update::changed();
         let leaving = loop {
             self.serve_lanes();
@@ -977,6 +981,7 @@ impl Tui {
             }
             let running = self.core.lane().is_running();
             let anywhere = self.core.lanes.all().iter().any(|lane| lane.is_running());
+            let shimmering = view.state.work.is_some();
             let waiting = !view.queued.is_empty();
             let host_waiting = view.queued.has_host_operation();
             // Who sent what is carried out this pass.
@@ -1042,6 +1047,7 @@ impl Tui {
                         self.ui.spinner += 1;
                         Wake::Nothing
                     }
+                    _ = shimmer.tick(), if shimmering => Wake::Nothing,
                     _ = tokio::time::sleep_until(held.unwrap_or_else(tokio::time::Instant::now)),
                         if held.is_some() => Wake::Nothing,
                     // Something was left, cancelled or finished: look again.

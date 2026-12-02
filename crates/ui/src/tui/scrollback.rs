@@ -113,62 +113,52 @@ impl From<Vec<Row>> for Scrollback {
     }
 }
 
-// Whether groups are folded, and which reasoning block streams now. A
-// group's fold state resets to `folded` once it stops being last.
+// Whether reasoning blocks are shown, and which reasoning block streams now.
 pub(super) struct Folds {
     // The next block id; a block keeps the id it was born with, so `land`
     // appends only to the open block.
     pub(super) next: u64,
     // The block streaming right now, if any.
     pub(super) streaming: Option<u64>,
-    // What untouched groups are folded to: the value a group that stops being
-    // last folds back to, and the target a global flip is measured from.
-    pub(super) folded: bool,
-    // How the last group — the one `ctrl+t` names — is folded; survives
-    // the group itself until the key flips it again.
-    pub(super) last: bool,
+    // Whether reasoning steps and streaming reasoning are shown.
+    pub(super) show_thinking: bool,
     // Each call's leading argument and non-root cwd, by call id, until its
     // result lands: the result does not carry them.
     pub(super) arguments: HashMap<String, (String, Option<String>)>,
 }
 
-// Default is folded=true: results are rarely worth the scrollback space.
-// Hand-written because `derive` would give `false` here.
+// Default is show_thinking=false: thinking stays hidden unless toggled on.
+// Hand-written because `derive` would give `next=0`.
 impl Default for Folds {
     fn default() -> Self {
         Self {
             next: 1,
             streaming: None,
-            folded: true,
-            last: true,
+            show_thinking: false,
             arguments: HashMap::new(),
         }
     }
 }
 
 impl Folds {
-    // Whether the reasoning streaming now is hidden behind a line: its
-    // group's, or its own inside an unfolded one.
+    // Whether the reasoning streaming now is hidden: thinking is off, or no
+    // open step holds the stream.
+    #[cfg_attr(not(test), allow(dead_code))]
     pub(super) fn holds(&self, reasoning: bool, scrollback: &[Row]) -> bool {
         reasoning && self.stream_indent(scrollback).is_none()
     }
 
     // The indent the streaming block shows its lines under, if they show.
     pub(super) fn stream_indent(&self, scrollback: &[Row]) -> Option<&'static str> {
-        let Some(id) = self.streaming else {
-            return (!self.last).then_some("");
-        };
-        match scrollback.iter().rev().find(|r| r.holds_block(id)) {
-            Some(row) => row.shows_block(id),
-            None => (!self.last).then_some(""),
+        if !self.show_thinking {
+            return None;
         }
-    }
-
-    // The group that was last stops being so: it folds back to the switch.
-    fn retire_last(&mut self, scrollback: &mut [Row]) {
-        if let Some(row) = last_group(scrollback) {
-            row.set_folded(self.folded);
-        }
+        let id = self.streaming?;
+        scrollback
+            .iter()
+            .rev()
+            .find(|r| r.holds_block(id))
+            .and_then(|row| row.shows_block(id))
     }
 
     // Keep the argument call `id` was made with, for the step it lands as;
@@ -209,8 +199,8 @@ impl Folds {
         id
     }
 
-    // A step joins the last row's group, or opens a new one that retires the
-    // old last group and is born the way `ctrl+t` left it.
+    // A step joins the last row's group, or opens a new one showing thinking
+    // according to the current toggle.
     pub(super) fn join(&mut self, scrollback: &mut Scrollback, step: Step) {
         let step = match scrollback.last_mut() {
             Some(last) => match last.join(step) {
@@ -219,8 +209,7 @@ impl Folds {
             },
             None => step,
         };
-        self.retire_last(scrollback);
-        scrollback.push(Row::steps(step, self.birth_fold()));
+        scrollback.push(Row::steps(step, self.show_thinking));
     }
 
     // A new block of reasoning starts, in a group from its first delta: the
@@ -230,8 +219,8 @@ impl Folds {
         self.streaming = Some(block);
         self.join(
             scrollback,
-            // Shut like any other step: an unfolded group lists its steps one
-            // line each, and a click opens the one worth reading.
+            // Shut once finished: an active stream opens while thinking is shown,
+            // and settled blocks list one line each unless clicked open.
             Step::Thinking {
                 block,
                 lines: Vec::new(),
@@ -248,15 +237,9 @@ impl Folds {
         scrollback.iter_mut().rev().find(|r| r.holds_block(id))
     }
 
-    // The last group stops being so the moment a new input is submitted: it
-    // folds to the switch, its unfold lasting only while it was last.
-    pub(super) fn fold_previous(&mut self, scrollback: &mut [Row]) {
-        self.retire_last(scrollback);
-    }
-
-    // The streaming block is over, folded if its group is. One that never
-    // had a line leaves nothing, and neither does a group it was alone in:
-    // the group's place stays, holding no line.
+    // The streaming block is over: settles to its first line when thinking
+    // is shown. One that never had a line leaves nothing, and neither does a
+    // group it was alone in: the group's place stays, holding no line.
     pub(super) fn close_block(&mut self, scrollback: &mut Scrollback, paint: &Paint) {
         let Some(id) = self.streaming.take() else {
             return;
@@ -267,40 +250,6 @@ impl Folds {
             scrollback[at] = Row::lines(Vec::new());
         }
     }
-
-    // The value the next group is born with: however `ctrl+t` last left the
-    // last group.
-    pub(super) fn birth_fold(&self) -> bool {
-        self.last
-    }
-
-    // Folds/unfolds every group and moves the switch with them: rows and
-    // switch must never disagree, or the next group is born stale.
-    pub(super) fn flip_all(&mut self, scrollback: &mut [Row]) {
-        self.folded = !self.folded;
-        self.last = self.folded;
-        for row in scrollback.iter_mut() {
-            row.set_folded(self.folded);
-        }
-    }
-
-    // Flip the last group only; the switch is left alone. Flipped from what
-    // the group shows, which a click or a lost call may have moved.
-    pub(super) fn toggle_current(&mut self, scrollback: &mut [Row]) {
-        let row = last_group(scrollback);
-        self.last = match row.as_deref() {
-            Some(r) => r.folded() == Some(false) && r.is_expandable(),
-            None => !self.last,
-        };
-        if let Some(row) = row {
-            row.set_folded(self.last);
-        }
-    }
-}
-
-// The newest group in the scrollback, if any.
-fn last_group(scrollback: &mut [Row]) -> Option<&mut Row> {
-    scrollback.iter_mut().rev().find(|r| r.is_steps())
 }
 
 // The scrollback as rows, walked from either end without flattening:
@@ -517,16 +466,29 @@ pub(super) fn body(
     width: usize,
     paint: &Paint,
 ) -> Vec<Line<'static>> {
-    // Folded, the group's own line in the scrollback is all it shows.
-    if folds.holds(reasoning, scrollback) || partial.is_empty() {
+    if partial.is_empty() {
         return Vec::new();
     }
     if reasoning {
-        // Indented like the lines it will join, and one row: an unfinished line
-        // that wraps and unwraps as it grows moves everything under it.
-        let indent = folds.stream_indent(scrollback).unwrap_or_default();
-        let line = Row::reasoning_line(&format!("{indent}{partial}"), paint);
-        vec![screen::clip_tail(&line, width)]
+        if partial.trim().is_empty() {
+            return Vec::new();
+        }
+        // Only show live reasoning while an open step holds the stream.
+        let Some(indent) = folds.stream_indent(scrollback) else {
+            return Vec::new();
+        };
+        // Wrap with the same indent as the settled lines above so a line does
+        // not jump when a newline lands it, keeping only its newest rows.
+        const MAX_LIVE_ROWS: usize = 3;
+        let line = Row::reasoning_line(partial, paint);
+        let prefix =
+            render::Prefix::hanging(Line::from(paint.span(&paint.reasoning_style(), indent)));
+        let mut rows =
+            screen::wrap_continued(Some(&prefix.first), Some(&prefix.rest), &line, width);
+        if rows.len() > MAX_LIVE_ROWS {
+            rows.drain(..rows.len() - MAX_LIVE_ROWS);
+        }
+        rows
     } else {
         // The code lines, all of them: this is the only copy until `close`
         // lands it, and scrolling up must reach its head.

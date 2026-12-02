@@ -19,7 +19,7 @@ fn text_at(ui: &crate::tui::Ui, row: u16) -> String {
 }
 
 fn one_line_row(i: u64) -> Row {
-    Row::thinking(i, vec![Line::from(format!("thought {i}"))], false)
+    Row::thinking(i, vec![Line::from(format!("thought {i}"))], true)
 }
 
 // Output landing moves the rows under a still pointer: the frame painted
@@ -27,6 +27,7 @@ fn one_line_row(i: u64) -> Row {
 #[test]
 fn a_row_landing_under_a_still_pointer_paints_the_hover_where_the_pointer_is() {
     let mut ui = test_ui(40, 12);
+    ui.show_thinking = true;
     let (_dir, lane) = a_running_lane();
     let mut view = View::default();
     for i in 0..12 {

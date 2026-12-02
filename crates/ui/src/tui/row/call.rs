@@ -121,9 +121,11 @@ fn block(
         return 0..0;
     }
     let at = body.len();
-    body.push(Part::Gap);
+    if !body.is_empty() {
+        body.push(Part::Gap);
+    }
     for &line in rows {
-        if heads(line) && !matches!(body.last(), Some(Part::Gap)) {
+        if heads(line) && !body.is_empty() && !matches!(body.last(), Some(Part::Gap)) {
             body.push(Part::Gap);
         }
         body.push(part(line.to_owned()));
@@ -203,12 +205,15 @@ impl Call {
         }
         // The row keeps what the call found — a change before what it printed —
         // and the argument's leading line, unless the call's line reads it.
-        let shown = [&change_at, &result_at, &output_at]
+        let lead = !receipt && !head_reads && !argument.is_empty();
+        let mut shown = [&change_at, &result_at, &output_at]
             .into_iter()
             .find(|at| !at.is_empty())
             .cloned()
             .unwrap_or_default();
-        let lead = !receipt && !head_reads && !argument.is_empty();
+        if !lead && matches!(body.get(shown.start), Some(Part::Gap)) {
+            shown.start += 1;
+        }
         Self {
             outcome,
             name: name.to_string(),
@@ -323,7 +328,7 @@ impl Call {
             return (0, 0);
         }
         let drawn = self.glimpse.len();
-        let short = drawn < self.body.len();
+        let short = drawn < self.body.len() || drawn > room;
         let body = drawn.min(room.saturating_sub(usize::from(short)));
         (body, self.body.len().saturating_sub(body))
     }

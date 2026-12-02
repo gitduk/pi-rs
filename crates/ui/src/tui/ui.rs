@@ -163,6 +163,10 @@ pub(super) struct Ui {
     // Whether the live block lists every call in flight or just the newest
     // with a count; a click flips it. Outlives the calls themselves.
     pub(super) live_tools_shown: bool,
+    // Whether reasoning blocks and live thinking preview are shown.
+    pub(super) show_thinking: bool,
+    // Persist `show_thinking` to shared pi state when toggled interactively.
+    pub(super) persist_thinking: bool,
     // Whether the background jobs drawer above the input line is open.
     pub(super) jobs_open: bool,
     // Keep stopped rows available for restart while the drawer is open.
@@ -327,6 +331,8 @@ impl Ui {
             selection: None,
             press: None,
             live_tools_shown: false,
+            show_thinking: false,
+            persist_thinking: false,
             regions: Regions::default(),
         }
     }

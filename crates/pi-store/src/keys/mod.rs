@@ -174,7 +174,6 @@ pub enum Action {
     LaneNext,
     LaneClose,
     ThinkFold,
-    ThinkFoldAll,
     // Into Normal from Insert; the sequence's first character comes back off
     // the line.
     ModeNormal,
@@ -470,14 +469,7 @@ const BINDINGS: &[Binding] = &[
         action: A::ThinkFold,
         when: LINE,
         keys: &["ctrl+t"],
-        note: "the last group of calls and reasoning in full, or on one line",
-    },
-    Binding {
-        id: "think.fold-all",
-        action: A::ThinkFoldAll,
-        when: LINE,
-        keys: &["ctrl+shift+t", "alt+t"],
-        note: "every group of calls and reasoning, the last one included",
+        note: "show or hide thinking",
     },
     // Normal mode from here down: every key is a bare character, since this
     // layer only adds atop `Editor`. `normal.` prefixes an id only where needed.
@@ -1569,27 +1561,12 @@ mod tests {
         );
         // A binding that owns the shift press wins over the fallback.
         assert_eq!(
-            keys.action(press("ctrl+shift+t"), Layers::default()),
-            Some(Action::ThinkFoldAll)
-        );
-    }
-
-    #[test]
-    fn the_global_fold_is_reachable_on_the_terminals_that_report_shift() {
-        // ctrl+shift+t degrades to ctrl+t where terminals swallow shift, so
-        // alt+t stays bound as a reachable alternate either way.
-        let keys = Keys::default();
-        assert_eq!(
-            keys.action(press("ctrl+shift+t"), Layers::default()),
-            Some(Action::ThinkFoldAll)
+            keys.action(press("shift+enter"), Layers::default()),
+            Some(Action::InsertNewline)
         );
         assert_eq!(
-            keys.action(press("alt+t"), Layers::default()),
-            Some(Action::ThinkFoldAll)
-        );
-        assert_eq!(
-            keys.action(press("ctrl+t"), Layers::default()),
-            Some(Action::ThinkFold)
+            keys.action(press("enter"), Layers::default()),
+            Some(Action::LineSubmit)
         );
     }
 

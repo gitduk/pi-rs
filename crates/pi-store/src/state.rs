@@ -33,6 +33,9 @@ pub struct State {
         deserialize_with = "crate::model_cache::deserialize_catalogs"
     )]
     pub models: Option<BTreeMap<String, crate::model_cache::Catalogs>>,
+    /// Whether reasoning blocks are shown (defaults to `false`).
+    #[serde(default)]
+    pub show_thinking: bool,
     /// Sections this run has no field for: writing must not drop them.
     #[serde(flatten)]
     pub rest: BTreeMap<String, Value>,
@@ -142,6 +145,22 @@ pub fn skill_loaded(name: &str, bytes: usize) {
             skill = name,
             error = %error,
             "skill load not counted"
+        );
+    }
+}
+
+/// Whether reasoning blocks are shown (defaults to `false`).
+pub fn show_thinking() -> bool {
+    read().show_thinking
+}
+
+/// Persist whether reasoning blocks are shown across runs.
+pub fn set_show_thinking(shown: bool) {
+    if let Err(error) = update(|state| state.show_thinking = shown) {
+        tracing::warn!(
+            target: "pi::session",
+            error = %error,
+            "show_thinking state not saved"
         );
     }
 }

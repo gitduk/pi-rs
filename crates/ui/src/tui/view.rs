@@ -2,6 +2,7 @@
 //! settled rows, the stream still writing them, the queue of what arrived while
 //! nobody was looking, and the map from a lane's token to its screen.
 
+use std::cell::Cell;
 use std::time::Instant;
 
 use agent::session::EntryId;
@@ -120,19 +121,55 @@ pub(super) struct Work {
     pub(super) stopping: bool,
     // The retry it is waiting out; any other event ends the wait.
     pub(super) retry: Option<Retry>,
+    // Character count of the submitted input driving this run, used to cap
+    // the input firefly's wander speed.
+    pub(super) input_chars: usize,
+    // Per-run random seed and current segment endpoints for the firefly walk.
+    pub(super) seed: u64,
+    pub(super) firefly: Cell<FireflySeg>,
+}
+
+#[derive(Clone, Copy)]
+pub(super) struct FireflySeg {
+    pub(super) k: u64,
+    pub(super) x0: f64,
+    pub(super) x1: f64,
+    pub(super) y0: f64,
+    pub(super) y1: f64,
+    pub(super) init: bool,
 }
 
 impl Work {
     pub(super) fn new(doing: Doing) -> Self {
+        use std::hash::{BuildHasher, Hasher};
+
         // One clock: a fresh run has been still as long as it has run.
         let now = Instant::now();
+        let seed = std::collections::hash_map::RandomState::new()
+            .build_hasher()
+            .finish();
         Self {
             since: now,
             quiet: now,
             doing,
             stopping: false,
             retry: None,
+            input_chars: 0,
+            seed,
+            firefly: Cell::new(FireflySeg {
+                k: 0,
+                x0: 0.0,
+                x1: 0.0,
+                y0: 0.0,
+                y1: 0.0,
+                init: false,
+            }),
         }
+    }
+
+    pub(super) fn with_input_len(mut self, chars: usize) -> Self {
+        self.input_chars = chars;
+        self
     }
 
     // The retry whose delay is still running.
@@ -345,17 +382,23 @@ impl Surface {
         self.scroll = Scroll::newest();
     }
 
-    // The screen a session rebuilds to: the transcript as rows, the fold
-    // switch where the user left it, and nothing streaming yet.
+    pub(super) fn set_show_thinking(&mut self, show: bool) {
+        self.folds.show_thinking = show;
+        for row in self.scrollback.iter_mut() {
+            row.set_show_thinking(show);
+        }
+    }
+
+    // The screen a session rebuilds to: the transcript as rows, the thinking
+    // visibility where the user left it, and nothing streaming yet.
     pub(super) fn from(
         session: &agent::session::Session,
         paint: &Paint,
-        folded: bool,
+        show_thinking: bool,
         root: &std::path::Path,
     ) -> Self {
         let mut folds = Folds {
-            folded,
-            last: folded,
+            show_thinking,
             ..Default::default()
         };
         Self {

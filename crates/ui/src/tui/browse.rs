@@ -38,8 +38,10 @@ impl PageLayout {
         let covers_editor = matches!(input, PageInput::Empty) && !top_line;
         let bottom = if covers_editor {
             base.editor.bottom()
-        } else {
+        } else if top_line {
             base.statusline_top.y
+        } else {
+            base.editor.y
         };
         let height = bottom.saturating_sub(base.history.y);
         let surface = Rect {

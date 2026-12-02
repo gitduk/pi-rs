@@ -109,6 +109,7 @@ impl Default for Layout {
                         field: Field::Spent,
                         style: Look::Tone(Tone::Muted),
                     }),
+                    Item::Field(Field::Elapsed),
                 ],
                 right: vec![
                     Item::Field(Field::Jobs),

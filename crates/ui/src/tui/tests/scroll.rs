@@ -361,9 +361,11 @@ fn an_empty_scrollback_iterates_to_nothing() {
 
 #[test]
 fn scrollback_rows_walk_from_both_ends() {
+    let mut middle = block(1, 2, true);
+    assert!(middle.toggle_expand());
     let rows = vec![
         Row::notice("a".to_string()),
-        block(1, 2, false),
+        middle,
         Row::notice("d".to_string()),
     ];
     let paint = Paint::new(false);
@@ -403,59 +405,52 @@ fn streamed(t: &mut Folds, scrollback: &mut Scrollback) {
 }
 
 #[test]
-fn toggling_moves_the_last_group_and_nothing_else() {
-    // `ctrl+t` flips the group that is last now, and only it: the group
-    // pushed out of last by the new one folds back to the switch.
-    let mut t = Folds::default();
-    let mut scrollback = vec![
-        Row::thinking(9, vec![Line::from("old")], false),
-        Row::notice("an answer"),
-    ]
-    .into();
-    t.start(&mut scrollback);
-    t.toggle_current(&mut scrollback);
-    assert!(t.folded);
-    assert_eq!(scrollback[0].folded(), Some(true));
-    assert_eq!(scrollback[2].folded(), Some(false));
-}
+fn ctrl_t_toggles_thinking_visibility_and_tally() {
+    let mut ui = test_ui(80, 16);
+    let (_dir, lane) = a_running_lane();
+    let mut view = View::default();
 
-#[test]
-fn a_finished_group_keeps_its_fold_until_the_next_question() {
-    // An unfold survives the answer — a finished group is still last —
-    // and folds back to the switch the moment a new input is submitted.
-    let mut t = Folds::default();
-    let mut scrollback = Scrollback::default();
-    streamed(&mut t, &mut scrollback);
-    t.toggle_current(&mut scrollback);
-    assert_eq!(scrollback[0].folded(), Some(false));
-    t.close_block(&mut scrollback, &Paint::new(false));
-    // Still last until the next question is asked.
-    assert_eq!(scrollback[0].folded(), Some(false));
-    t.fold_previous(&mut scrollback);
-    // The submitted question pushes it out of last: it folds to the switch.
-    assert_eq!(scrollback[0].folded(), Some(true));
-    assert!(!t.birth_fold());
-}
+    // Default is thinking hidden: thinking steps and live stream take no space,
+    // and tally omits thinking line counts.
+    assert!(!ui.show_thinking);
+    streamed(&mut view.surface.folds, &mut view.surface.scrollback);
+    assert!(view.surface.folds.holds(true, &view.surface.scrollback));
+    view.surface
+        .folds
+        .close_block(&mut view.surface.scrollback, &ui.paint);
+    for i in 1..=8 {
+        view.surface.folds.join(
+            &mut view.surface.scrollback,
+            Step::Tool(call("bash", &format!("cmd {i}"), "", "")),
+        );
+    }
+    ui.flush(&lane, &mut view);
+    let hidden = ui.drawn.join("\n");
+    assert!(!hidden.contains("thought"), "{hidden}");
+    assert!(hidden.contains("8 bash"), "{hidden}");
+    assert!(!hidden.contains("thinking line"), "{hidden}");
 
-#[test]
-fn a_finished_group_follows_a_global_unfold() {
-    // The fold follows the switch both ways: a screen the global key
-    // opened keeps its group open once the next question takes over.
-    let mut t = Folds {
-        folded: false,
-        ..Default::default()
-    };
-    let mut scrollback = Scrollback::default();
-    streamed(&mut t, &mut scrollback);
-    t.close_block(&mut scrollback, &Paint::new(false));
-    t.fold_previous(&mut scrollback);
-    assert_eq!(scrollback[0].folded(), Some(false));
+    // `ctrl+t` shows thinking lines and includes their tally.
+    ui.key(&lane, &mut view, ctrl('t'), false);
+    assert!(ui.show_thinking);
+    ui.flush(&lane, &mut view);
+    let shown = ui.drawn.join("\n");
+    assert!(shown.contains("1 thinking line"), "{shown}");
+    assert!(shown.contains("8 bash"), "{shown}");
+
+    // A second `ctrl+t` hides thinking again.
+    ui.key(&lane, &mut view, ctrl('t'), false);
+    assert!(!ui.show_thinking);
+    ui.flush(&lane, &mut view);
+    let hidden_again = ui.drawn.join("\n");
+    assert!(!hidden_again.contains("thought"), "{hidden_again}");
+    assert!(!hidden_again.contains("thinking line"), "{hidden_again}");
 }
 
 #[test]
 fn a_block_after_a_call_joins_its_group() {
     // The run's working between two answers is one group: a call and the
-    // blocks on either side of it fold behind one line.
+    // blocks on either side of it stay together.
     let mut t = Folds::default();
     let mut scrollback = Scrollback::default();
     streamed(&mut t, &mut scrollback);
@@ -468,118 +463,28 @@ fn a_block_after_a_call_joins_its_group() {
 }
 
 #[test]
-fn a_block_after_an_answer_starts_a_group_and_inherits_the_flip() {
-    // Past an answer the next block is a new group and new last: the one
-    // before folds back, and the new one is born the way `ctrl+t` left it.
-    let mut t = Folds::default();
-    let mut scrollback = Scrollback::default();
-    streamed(&mut t, &mut scrollback);
-    t.toggle_current(&mut scrollback);
-    t.close_block(&mut scrollback, &Paint::new(false));
-    scrollback.push(Row::notice("an answer"));
-    streamed(&mut t, &mut scrollback);
-    assert_eq!(scrollback[0].folded(), Some(true));
-    assert_eq!(scrollback[2].folded(), Some(false));
-}
-
-#[test]
 fn a_block_that_ends_without_a_line_leaves_nothing() {
-    // `ctrl+t` before the first line flips the group `start` made, and the
-    // flip outlives it: a block with no line takes its lone group with it.
-    let mut t = Folds::default();
+    let mut t = Folds {
+        show_thinking: true,
+        ..Default::default()
+    };
     let mut scrollback = Scrollback::default();
     t.start(&mut scrollback);
-    t.toggle_current(&mut scrollback);
-    assert!(t.folded, "the switch itself is not touched");
-    assert_eq!(scrollback[0].folded(), Some(false));
     t.close_block(&mut scrollback, &Paint::new(false));
     let drawn = ScrollbackRows::new(&scrollback, &Paint::new(false), 80).count();
     assert_eq!(drawn, 0, "nothing drawn");
     assert!(!scrollback.iter().any(Row::is_steps), "no group left");
-    assert!(!t.birth_fold());
 }
 
 #[test]
-fn the_live_text_follows_the_streaming_group() {
-    // The live region reads the group's own state, not the switch: a group
-    // the user unfolded streams even though the switch still says folded.
+fn the_live_text_follows_show_thinking() {
     let mut t = Folds::default();
     let mut scrollback = Scrollback::default();
     t.start(&mut scrollback);
     assert!(t.holds(true, &scrollback));
-    scrollback[0].set_folded(false);
+    t.show_thinking = true;
+    scrollback[0].set_show_thinking(true);
     assert!(!t.holds(true, &scrollback));
-}
-
-#[test]
-fn a_global_flip_takes_the_current_group_with_it() {
-    // Everything else unfolded, the current group folded on its own; the
-    // global key still folds it too, since the fold is where the rest go.
-    let mut t = Folds {
-        folded: false,
-        ..Default::default()
-    };
-    let mut scrollback = Scrollback::default();
-    streamed(&mut t, &mut scrollback);
-    assert_eq!(scrollback[0].folded(), Some(true));
-    t.flip_all(&mut scrollback);
-    assert!(t.folded);
-    assert_eq!(scrollback[0].folded(), Some(true));
-}
-
-#[test]
-fn flipping_every_group_moves_the_switch_with_them() {
-    // The global key folds every group, current one included, and moves
-    // the switch with them: rows and switch never disagree.
-    let mut t = Folds::default();
-    let mut scrollback = Scrollback::default();
-    streamed(&mut t, &mut scrollback);
-    t.toggle_current(&mut scrollback); // unfold the current group on its own
-    t.close_block(&mut scrollback, &Paint::new(false));
-    t.flip_all(&mut scrollback); // global fold
-    assert!(!t.folded);
-    assert!(scrollback.iter().all(|e| e.folded() == Some(false)));
-    // The switch moved with them, so the next group is born unfolded.
-    assert!(!t.birth_fold());
-    // And a second global press folds the whole screen back.
-    t.flip_all(&mut scrollback);
-    assert!(t.folded);
-    assert!(scrollback.iter().all(|e| e.folded() == Some(true)));
-}
-
-#[test]
-fn a_flip_applies_to_each_new_last_group_until_flipped_back() {
-    // `ctrl+t` controls whichever group is last: each new one is born
-    // unfolded, and the one it displaces folds back to the switch.
-    let mut t = Folds::default();
-
-    // Startup: the key names a group that does not exist yet.
-    t.toggle_current(&mut []);
-    assert!(!t.birth_fold());
-
-    let mut scrollback = Scrollback::default();
-    streamed(&mut t, &mut scrollback);
-    assert_eq!(scrollback[0].folded(), Some(false));
-    t.close_block(&mut scrollback, &Paint::new(false));
-
-    // An answer ends the group; the next one is the new last, born
-    // unfolded, and the first folds back to the switch.
-    scrollback.push(Row::notice("an answer"));
-    streamed(&mut t, &mut scrollback);
-    assert_eq!(scrollback[0].folded(), Some(true));
-    assert_eq!(scrollback[2].folded(), Some(false));
-}
-
-// A click moves a group without the key knowing; the key then flips what
-// the group shows, rather than a remembered value it no longer matches.
-#[test]
-fn the_key_flips_what_a_click_left() {
-    let mut t = Folds::default();
-    let mut scrollback = Scrollback::default();
-    streamed(&mut t, &mut scrollback);
-    assert!(scrollback[0].toggle_expand(), "a click unfolds it");
-    t.toggle_current(&mut scrollback);
-    assert_eq!(scrollback[0].folded(), Some(true));
 }
 
 #[test]
@@ -648,14 +553,15 @@ fn a_wrapped_row_landing_below_moves_the_scroll_by_its_rows() {
     assert_eq!(view.surface.scroll.by, scrolled + 2, "on both wrapped rows");
 }
 
-// Groups folding above the window take their rows with them; the line at
+// Hiding thinking above the window takes its rows with it; the line at
 // the top stays at the top.
 #[test]
 fn folding_above_the_window_leaves_its_top_line_put() {
     let mut ui = test_ui(30, 8);
+    ui.show_thinking = true;
     let (_dir, lane) = a_running_lane();
     let mut view = View::default();
-    view.surface.scrollback = vec![block(1, 6, false)].into();
+    view.surface.scrollback = vec![block(1, 6, true)].into();
     view.surface
         .scrollback
         .extend((1..=12).map(|n| Row::notice(format!("row {n}"))));
@@ -664,20 +570,9 @@ fn folding_above_the_window_leaves_its_top_line_put() {
     ui.flush(&lane, &mut view);
     let top = ui.drawn[0].clone();
     assert!(top.contains("row"), "{top:?}");
-    view.surface.folds.flip_all(&mut view.surface.scrollback);
+    ui.toggle_thinking(&mut view);
     ui.flush(&lane, &mut view);
     assert_eq!(ui.drawn[0], top);
-}
-
-// A group can stop being unfoldable while unfolded — a call it held failed
-// and left — so the key reads it as shown, folded, and opens the next one.
-#[test]
-fn the_key_reads_a_group_with_nothing_to_unfold_as_folded() {
-    let mut t = Folds::default();
-    let mut scrollback: Scrollback =
-        vec![Row::steps(Step::Tool(call("read", "a.rs", "", "")), false)].into();
-    t.toggle_current(&mut scrollback);
-    assert!(!t.birth_fold(), "the next group is born open");
 }
 
 // A page has its own window: scrolling it leaves the transcript's where it
@@ -1013,6 +908,7 @@ fn a_clicked_fold_opens_under_the_line_clicked() {
     use crate::tui::mouse::Target;
     use crossterm::event::{Event, KeyModifiers, MouseButton, MouseEvent, MouseEventKind};
     let mut ui = test_ui(30, 24);
+    ui.show_thinking = true;
     let (_dir, lane) = a_running_lane();
     let mut view = View::default();
     view.surface.scrollback = (1..=20).map(|n| Row::notice(format!("row {n}"))).collect();
@@ -1432,28 +1328,9 @@ fn step_calls(n: usize) -> Row {
     row
 }
 
-// The bar's cells, as the colour each is drawn in: lit, then gone grey.
-fn bar_cells(row: &Row, i: usize, paint: &Paint, width: usize) -> (usize, usize) {
-    let line = row.line(i, paint, width).0;
-    let lit = crate::sgr::style_to_ratatui(&paint.theme.heading).fg;
-    let dim = crate::sgr::style_to_ratatui(&paint.theme.muted).fg;
-    let cell = icons::BAR_CELL.chars().next().expect("a cell");
-    let (mut on, mut off) = (0, 0);
-    for span in &line.spans {
-        let n = span.content.chars().filter(|c| *c == cell).count();
-        if span.style.fg == lit {
-            on += n;
-        } else if span.style.fg == dim {
-            off += n;
-        }
-    }
-    (on, off)
-}
-
-// Whether any of the row's lines carries a bar cell.
-fn carries_bar(row: &Row, paint: &Paint, width: usize) -> bool {
-    let text = |i| row.line(i, paint, width).0.to_string();
-    (0..row.len()).any(|i| text(i).contains(icons::BAR_CELL))
+// Whether any of the row's lines is the group's summary bar.
+fn carries_bar(row: &Row) -> bool {
+    (0..row.len()).any(|i| row.is_bar(i))
 }
 
 // A group taller than its window shows its newest steps over a bar that
@@ -1470,10 +1347,10 @@ fn a_window_shows_its_newest_steps_over_its_bar() {
         .collect();
     let bar = row.len() - 1;
     assert!(lines[bar].contains("30"), "the bar says what it holds");
-    assert_eq!(
-        bar_cells(&row, bar, &paint, width),
-        (10, 0),
-        "at the bottom"
+    assert!(
+        lines[bar].starts_with(&format!("{} 23 more", icons::ELLIPSIS)),
+        "at the bottom: {:?}",
+        lines[bar]
     );
     assert!(
         lines[bar - 1].contains("file30.rs"),
@@ -1490,28 +1367,36 @@ fn a_window_shows_its_newest_steps_over_its_bar() {
         "the bar's row comes out of the history's, not the window's"
     );
 
-    // Scrolled to the top, every cell has gone grey.
+    // Scrolled to the top, it shows the range at the head of the group.
     for _ in 0..64 {
         if !row.scroll_window(true, 1) {
             break;
         }
     }
-    assert_eq!(bar_cells(&row, bar, &paint, width), (0, 10), "at the top");
+    let top_bar = row.line(bar, &paint, width).0.to_string();
+    assert!(
+        top_bar.starts_with(&format!("{} 1-7", icons::ELLIPSIS)),
+        "at the top: {top_bar:?}"
+    );
 
-    // One step up from the bottom greys the last cell alone.
+    // One step up from the bottom shows the shifted range.
     for _ in 0..64 {
         if !row.scroll_window(false, 1) {
             break;
         }
     }
     assert!(row.scroll_window(true, 1));
-    assert_eq!(bar_cells(&row, bar, &paint, width), (9, 1));
+    let mid_bar = row.line(bar, &paint, width).0.to_string();
+    assert!(
+        mid_bar.starts_with(&format!("{} 23-29", icons::ELLIPSIS)),
+        "one step up: {mid_bar:?}"
+    );
 
     // A group that fits the window has no bar under it.
     let mut short = step_calls(5);
     short.prepare_layout(&paint, width, 40);
     assert_eq!(short.len(), 5);
-    assert!(!carries_bar(&short, &paint, width));
+    assert!(!carries_bar(&short));
 }
 
 // The wheel turns the window while it can move and says so, so the frame
@@ -1579,10 +1464,9 @@ fn a_step_that_fits_opens_in_the_window() {
         .iter()
         .position(|line| line.contains("cat a"))
         .expect("the opened call keeps its line");
-    assert!(lines[head + 1].is_empty(), "a blank under it: {lines:?}");
     assert!(
-        lines[head + 2].contains("one"),
-        "its output sits under the blank: {lines:?}"
+        lines[head + 1].contains("one"),
+        "its output sits right under its line: {lines:?}"
     );
 }
 
@@ -1607,7 +1491,7 @@ fn a_step_too_tall_for_the_window_opens_on_a_page() {
     let page = row
         .page_at(head, &paint, width, usize::MAX)
         .expect("the page reads it");
-    assert_eq!(page.len(), 17, "its own line, a blank, and what it printed");
+    assert_eq!(page.len(), 16, "its own line and what it printed");
     assert!(
         row.line(head, &paint, width)
             .0
@@ -1669,11 +1553,11 @@ fn an_opened_turn_reads_its_own_line_plain() {
     assert_eq!(row.line(0, &paint, 80).0.spans[0].style, plain, "opened");
     assert_eq!(
         row.line(1, &paint, 80).0.to_string(),
-        "",
-        "a blank under it"
+        "line 1",
+        "text starts right under its line"
     );
     let page = row.opening(0, &paint).expect("a page");
-    assert_eq!(page[1].line.to_string(), "", "a blank under it there too");
+    assert_eq!(page[1].line.to_string(), "line 1", "there too");
     assert_eq!(page[0].line.spans[0].style, plain, "read on its page");
 }
 
@@ -1855,7 +1739,7 @@ fn a_window_that_fits_exactly_carries_no_bar() {
     let mut exact = step_calls(7);
     exact.prepare_layout(&paint, width, 40);
     assert_eq!(exact.len(), 7, "seven steps fill the window");
-    assert!(!carries_bar(&exact, &paint, width));
+    assert!(!carries_bar(&exact));
 
     // A frame shorter than the window gives the window its rows alone.
     let mut short = step_calls(10);

@@ -7,6 +7,30 @@ session store or the tool script protocol changed shape.
 
 Releases before 3.0.0 are recorded in the commit history, not here.
 
+## Unreleased
+
+### Added
+
+- The input line carries a firefly while a run works: a dot with a halo that
+  drifts faster the more was typed, glowing warm while a retry is waited out.
+
+### Changed
+
+- `ctrl+t` shows or hides every reasoning block, and the choice is remembered
+  across runs; the separate `ctrl+shift+t`/`alt+t` all-groups binding is gone.
+  With thinking hidden a reasoning block takes no rows at all, and the live
+  reasoning preview appears only while it is shown, wrapping its newest lines
+  over up to three rows.
+
+- A group taller than its window says where the window sits instead of drawing
+  a ten-cell bar: `… 23 more` under it, `… 1-7` once scrolled up.
+
+- An opened call or read row puts its text directly under its line, with no
+  blank row between.
+
+- The default statusline adds the run's elapsed time after the token spend, and
+  a file under the pointer no longer grows a `right-click to open` hint.
+
 ## 3.1.3 - 2026-12-01
 
 ### Fixed

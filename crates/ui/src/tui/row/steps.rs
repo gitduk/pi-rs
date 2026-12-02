@@ -100,17 +100,38 @@ fn cut_line(line: Line<'static>, room: usize) -> Line<'static> {
     screen::cut(&line, room, Some(Span::raw(icons::ELLIPSIS)))
 }
 
-// An opened block of reasoning still streaming shows this many of its first
-// and newest lines, with a count of the rest between.
-const FOLD_HEAD: usize = 2;
-const FOLD_TAIL: usize = 3;
-// The rows that takes: the head, the count, the tail.
-const FOLD_ROWS: usize = FOLD_HEAD + 1 + FOLD_TAIL;
+fn cap_wrapped(line: Line<'static>, room: usize, max_rows: usize) -> Line<'static> {
+    if room == 0 || screen::rows(&line, room) <= max_rows {
+        return line;
+    }
+    let mut rows = screen::fit(&line, room);
+    rows.truncate(max_rows);
+    if let Some(last) = rows.pop() {
+        rows.push(screen::cut(&last, room, Some(Span::raw(icons::ELLIPSIS))));
+    }
+    let style = line.style;
+    let spans: Vec<_> = rows.into_iter().flat_map(|row| row.spans).collect();
+    Line::from(spans).style(style)
+}
 
-// Whether a block of `n` lines has a middle to fold, the count's row standing
-// in for it.
-fn folds_middle(n: usize) -> bool {
-    n > FOLD_ROWS
+// An opened block of reasoning still streaming shows its first non-blank line
+// and up to this many of its newest non-blank lines, skipping empty markdown
+// separators that would waste preview slots.
+const LIVE_TAIL: usize = 4;
+const LIVE_ROWS: usize = 1 + LIVE_TAIL;
+// Maximum wrapped screen rows any single completed live reasoning line takes.
+const MAX_LIVE_LINE_ROWS: usize = 3;
+
+fn is_blank(line: &Line<'_>) -> bool {
+    line.spans.iter().all(|s| s.content.trim().is_empty())
+}
+
+fn non_blank<'a>(lines: &'a [Line<'_>]) -> impl DoubleEndedIterator<Item = usize> + 'a {
+    lines
+        .iter()
+        .enumerate()
+        .filter(|(_, line)| !is_blank(line))
+        .map(|(i, _)| i)
 }
 
 /// One step of a group, in the order the run took it: a read-only call that
@@ -271,6 +292,10 @@ impl Step {
         }
     }
 
+    fn visible(&self, show_thinking: bool) -> bool {
+        show_thinking || matches!(self, Step::Tool(_))
+    }
+
     fn is_open(&self) -> bool {
         match self {
             Step::Tool(call) => call.open(),
@@ -293,51 +318,76 @@ impl Step {
     }
 
     // The lines it shows opened: its own, then what it holds. A live block
-    // keeps its head and newest lines around a count, not every line.
+    // keeps its first and newest non-blank lines, not empty gaps.
     fn opened_len(&self) -> usize {
         match self {
             Step::Tool(call) => call.height(),
             Step::Thinking {
                 lines, live: true, ..
-            } if folds_middle(lines.len()) => FOLD_ROWS,
-            Step::Thinking {
-                lines, live: true, ..
-            } => lines.len().max(1),
+            } => non_blank(lines).count().clamp(1, LIVE_ROWS),
             Step::Thinking { shown, .. } => shown.len().max(1),
         }
     }
 
+    // Whether a live reasoning line wraps across screen rows rather than
+    // clipping to a single row.
+    fn wraps_live(&self, j: usize) -> bool {
+        let Step::Thinking {
+            lines, live: true, ..
+        } = self
+        else {
+            return false;
+        };
+        let mut visible = non_blank(lines);
+        if visible.next().is_none() {
+            return false;
+        }
+        j > 0 || visible.take(LIVE_ROWS).count() < LIVE_ROWS
+    }
+
     // Line `j` opened, whole, less the border its place gives: its own line,
     // then what it holds; a finished block's lines as markdown.
-    fn opened_content(&self, j: usize, hovered: bool, tick: usize, paint: &Paint) -> PageLine {
+    fn opened_content(
+        &self,
+        j: usize,
+        hovered: bool,
+        tick: usize,
+        paint: &Paint,
+        width: usize,
+    ) -> PageLine {
         let mut page: PageLine = match (self, j) {
             (
                 Step::Thinking {
                     lines, live: true, ..
                 },
                 _,
-            ) if folds_middle(lines.len()) => {
-                debug_assert!(j < FOLD_ROWS, "a folded row asks for its own line");
-                let n = lines.len();
-                match j {
-                    j if j < FOLD_HEAD => lines[j].clone().into(),
-                    j if j == FOLD_HEAD => Line::from(paint.span(
-                        &paint.theme.muted,
-                        format!("{} {} more", icons::ELLIPSIS, n - FOLD_HEAD - FOLD_TAIL),
-                    ))
-                    .into(),
-                    j => lines[n - (FOLD_ROWS - j)].clone().into(),
+            ) => {
+                let n = non_blank(lines).count();
+                if n > LIVE_ROWS {
+                    debug_assert!(j < LIVE_ROWS, "a live row asks for its own line");
+                    let skipped = n - LIVE_ROWS;
+                    if j == 0 {
+                        let first = non_blank(lines).next().expect("non-empty above");
+                        let head = Head {
+                            tool: None,
+                            mark: StepMark::Thinking(tick),
+                            text: screen::plain(&lines[first]),
+                            tail: format!("{}{skipped} more", icons::PART_SEP),
+                            more: false,
+                        };
+                        return head.content(false, hovered, paint, width).into();
+                    }
+                    let idx = non_blank(lines)
+                        .nth_back(LIVE_ROWS - 1 - j)
+                        .expect("j < LIVE_ROWS < n");
+                    lines[idx].clone().into()
+                } else {
+                    non_blank(lines)
+                        .nth(j)
+                        .map(|idx| lines[idx].clone())
+                        .map_or_else(|| self.head_line(tick, paint), PageLine::from)
                 }
             }
-            (
-                Step::Thinking {
-                    lines, live: true, ..
-                },
-                _,
-            ) => lines
-                .get(j)
-                .cloned()
-                .map_or_else(|| self.head_line(tick, paint), PageLine::from),
             (
                 Step::Thinking {
                     shown, live: false, ..
@@ -358,8 +408,9 @@ impl Step {
         hovered: bool,
         tick: usize,
         paint: &Paint,
+        width: usize,
     ) -> (PageLine, Option<Line<'static>>) {
-        let mut page = self.opened_content(j, hovered, tick, paint);
+        let mut page = self.opened_content(j, hovered, tick, paint, width);
         let mut border = opened_border(j).unwrap_or_default();
         if j == 0 {
             border
@@ -389,10 +440,17 @@ impl Step {
         self.opened_len() < rows
     }
 
-    // Whether its lines show inside the window: open, and no taller than
-    // the window holds.
-    fn shows_open(&self, rows: usize) -> bool {
-        self.is_open() && self.fits(rows)
+    // Whether its lines show inside the window: visible, open (or actively
+    // streaming), and no taller than the window holds.
+    fn shows_open(&self, rows: usize, show_thinking: bool) -> bool {
+        if !self.visible(show_thinking) {
+            return false;
+        }
+        let active = match self {
+            Step::Thinking { open, live, .. } => *open || *live,
+            Step::Tool(_) => self.is_open(),
+        };
+        active && self.fits(rows)
     }
 
     // Whether a click on it reads it on a page: read in place it would be
@@ -412,9 +470,12 @@ impl Step {
     }
 
     // The lines it takes in the list, `rows` being what the window may show:
-    // one when it is closed or taller than the window.
-    fn len_in(&self, rows: usize) -> usize {
-        match self.shows_open(rows) {
+    // zero when hidden, one when closed or taller than the window.
+    fn len_in(&self, rows: usize, show_thinking: bool) -> usize {
+        if !self.visible(show_thinking) {
+            return 0;
+        }
+        match self.shows_open(rows, show_thinking) {
             true => self.opened_len(),
             false => 1,
         }
@@ -431,18 +492,24 @@ impl Step {
     fn head(&self, tick: usize) -> Head {
         match self {
             Step::Tool(_) => unreachable!("a call draws its own line"),
-            Step::Thinking { lines, live, .. } => Head {
-                tool: None,
-                mark: match live {
-                    true => StepMark::Thinking(tick),
-                    false => StepMark::Thought,
-                },
-                text: lines
-                    .first()
-                    .map_or_else(|| THINKING.to_string(), screen::plain),
-                tail: String::new(),
-                more: lines.len() > 1,
-            },
+            Step::Thinking {
+                lines, shown, live, ..
+            } => {
+                let mut visible = non_blank(lines);
+                let first = visible.next();
+                let has_more = visible.next().is_some();
+                Head {
+                    tool: None,
+                    mark: match live {
+                        true => StepMark::Thinking(tick),
+                        false => StepMark::Thought,
+                    },
+                    text: first
+                        .map_or_else(|| THINKING.to_string(), |idx| screen::plain(&lines[idx])),
+                    tail: String::new(),
+                    more: has_more || (!live && shown.len() > 1),
+                }
+            }
         }
     }
 
@@ -471,7 +538,10 @@ impl Step {
         if let Step::Tool(call) = self {
             return call.click_line(0, width).is_some();
         }
-        if matches!(self, Step::Thinking { lines, .. } if lines.is_empty()) {
+        if matches!(
+            self,
+            Step::Thinking { lines, live, .. } if *live || lines.is_empty()
+        ) {
             return false;
         }
         self.is_open()
@@ -491,9 +561,10 @@ fn unit_at<'a>(
     steps: &'a [Step],
     pending: &'a [PendingTool],
     rows: usize,
+    show_thinking: bool,
     i: usize,
 ) -> Option<(Unit<'a>, usize)> {
-    match walk(steps, rows, i) {
+    match walk(steps, rows, show_thinking, i) {
         Ok((k, at)) => Some((Unit::Step(&steps[k]), at)),
         Err(rest) => pending.get(rest).map(|p| (Unit::Pending(p), 0)),
     }
@@ -501,9 +572,14 @@ fn unit_at<'a>(
 
 // Which step line `i` of the list falls in and how far into it, or how far
 // past the last step it lies.
-fn walk(steps: &[Step], rows: usize, mut i: usize) -> Result<(usize, usize), usize> {
+fn walk(
+    steps: &[Step],
+    rows: usize,
+    show_thinking: bool,
+    mut i: usize,
+) -> Result<(usize, usize), usize> {
     for (k, step) in steps.iter().enumerate() {
-        match i.checked_sub(step.len_in(rows)) {
+        match i.checked_sub(step.len_in(rows, show_thinking)) {
             Some(rest) => i = rest,
             None => return Ok((k, i)),
         }
@@ -512,8 +588,8 @@ fn walk(steps: &[Step], rows: usize, mut i: usize) -> Result<(usize, usize), usi
 }
 
 // The step whose own line is line `i` of the list.
-fn step_index(steps: &[Step], rows: usize, i: usize) -> Option<usize> {
-    match walk(steps, rows, i) {
+fn step_index(steps: &[Step], rows: usize, show_thinking: bool, i: usize) -> Option<usize> {
+    match walk(steps, rows, show_thinking, i) {
         Ok((k, 0)) => Some(k),
         _ => None,
     }
@@ -593,11 +669,12 @@ pub(super) struct Group {
     hovered: Option<usize>,
     // The tick the marks of calls still out turn at.
     spinner: usize,
+    // Whether reasoning steps and tally are shown.
+    show_thinking: bool,
 }
 
 impl Group {
-    pub(super) fn new(mut first: Step, folded: bool) -> Self {
-        first.set_open(!folded);
+    pub(super) fn new(first: Step, show_thinking: bool) -> Self {
         Self {
             steps: vec![first],
             pending: Vec::new(),
@@ -606,28 +683,34 @@ impl Group {
             grown: 0,
             hovered: None,
             spinner: 0,
+            show_thinking,
         }
     }
 
-    /// Whether every step is closed. Answered from the steps: a group is
+    /// Whether every visible step is closed. Answered from the steps: a group is
     /// folded while none of them shows open, however they came to be closed.
+    #[cfg(test)]
     pub(super) fn folded(&self) -> bool {
         let rows = self.height();
-        !self.steps.iter().any(|step| step.shows_open(rows))
+        !self
+            .steps
+            .iter()
+            .any(|step| step.shows_open(rows, self.show_thinking))
     }
 
     pub(super) fn join(&mut self, step: Step) {
         self.steps.push(step);
     }
 
-    pub(super) fn set_folded(&mut self, to: bool) {
-        for step in &mut self.steps {
-            step.set_open(!to);
+    pub(super) fn set_show_thinking(&mut self, show: bool) -> bool {
+        if self.show_thinking == show {
+            return false;
         }
-        // Folded is the frame's slice again, however the reader left it.
+        self.show_thinking = show;
         self.whole = false;
         self.grown = 0;
         self.follow_newest();
+        true
     }
 
     // Start over at the newest line, keeping the height the frame allowed.
@@ -668,7 +751,7 @@ impl Group {
 
     // The step content line `i` falls in, head or not.
     fn page_step(&self, i: usize) -> Option<&Step> {
-        walk(&self.steps, self.height(), i)
+        walk(&self.steps, self.height(), self.show_thinking, i)
             .ok()
             .and_then(|(k, _)| self.steps.get(k))
     }
@@ -690,7 +773,7 @@ impl Group {
         if step.pages_row(j) {
             return Some(step_page(step, paint));
         }
-        if j != 0 || step.shows_open(self.height()) {
+        if j != 0 || step.shows_open(self.height(), self.show_thinking) {
             return None;
         }
         if !step.opens_on_a_page(self.page_rows(screen), width) {
@@ -701,13 +784,24 @@ impl Group {
 
     // The step whose own line window row `i` is, the bar row naming none.
     fn step_at(&self, i: usize) -> Option<usize> {
-        step_index(&self.steps, self.height(), self.framed().at(i)?)
+        step_index(
+            &self.steps,
+            self.height(),
+            self.show_thinking,
+            self.framed().at(i)?,
+        )
     }
 
     // The file the call on window row `i` works on, when it names one.
     pub(super) fn file(&self, i: usize) -> Option<&std::path::Path> {
         let at = self.framed().at(i)?;
-        match unit_at(&self.steps, &self.pending, self.height(), at)? {
+        match unit_at(
+            &self.steps,
+            &self.pending,
+            self.height(),
+            self.show_thinking,
+            at,
+        )? {
             (Unit::Step(Step::Tool(call)), 0) => call.file(),
             (Unit::Pending(tool), _) => tool.file.as_deref(),
             _ => None,
@@ -716,7 +810,13 @@ impl Group {
 
     // The step window row `i` falls in, and how far into its lines it lies.
     fn row_at(&self, i: usize) -> Option<(usize, usize)> {
-        walk(&self.steps, self.height(), self.framed().at(i)?).ok()
+        walk(
+            &self.steps,
+            self.height(),
+            self.show_thinking,
+            self.framed().at(i)?,
+        )
+        .ok()
     }
 
     // The rows the window may show: opened whole, every line; otherwise what
@@ -739,12 +839,12 @@ impl Group {
         }
     }
 
-    // The lines every step and call takes, one each unless a step opens
+    // The lines every visible step and call takes, one each unless a step opens
     // small enough to sit whole in a window `rows` high.
     fn content_len_in(&self, rows: usize) -> usize {
         self.steps
             .iter()
-            .map(|step| step.len_in(rows))
+            .map(|step| step.len_in(rows, self.show_thinking))
             .sum::<usize>()
             + self.pending.len()
     }
@@ -770,7 +870,10 @@ impl Group {
     // Scroll so step `k` and everything it opens read whole.
     fn reveal(&mut self, k: usize) {
         let rows = self.height();
-        self.window.top = self.steps[..k].iter().map(|s| s.len_in(rows)).sum();
+        self.window.top = self.steps[..k]
+            .iter()
+            .map(|s| s.len_in(rows, self.show_thinking))
+            .sum();
         self.window.follow = false;
     }
 
@@ -791,7 +894,7 @@ impl Group {
             body,
             top,
             past,
-            bar: past > 0 || self.whole,
+            bar: total > 0 && (past > 0 || self.whole),
         }
     }
 
@@ -852,30 +955,42 @@ impl Group {
             page.line = prefix.fit_body(page.line, width);
         }
         let edge = border.as_ref().map_or(0, Line::width);
+        let room = width.saturating_sub(edge);
+        if self.wraps_at(at) {
+            return (cap_wrapped(page.line, room, MAX_LIVE_LINE_ROWS), border);
+        }
         // One window row is one screen row: what overruns is cut, and the
         // page reads it whole.
-        (cut_line(page.line, width.saturating_sub(edge)), border)
+        (cut_line(page.line, room), border)
     }
 
-    // The row under the steps: a bar for where the window sits, and what
-    // it holds.
+    // The row under the steps: where the window sits (N more at the bottom,
+    // N-M when scrolled up), and what the group holds.
     fn bar_line(&self, framed: &Framed, paint: &Paint) -> Line<'static> {
-        const CELLS: usize = 10;
-        let past = framed.past;
-        // Nothing past the window — the whole of it shown — lights every cell.
-        let spent = (past.saturating_sub(framed.top) * CELLS)
-            .div_ceil(past.max(1))
-            .min(CELLS);
-        let lit = CELLS - spent;
-        let mut spans = Vec::with_capacity(4);
-        if lit > 0 {
-            spans.push(paint.span(&paint.theme.heading, icons::BAR_CELL.repeat(lit)));
+        let lead = if framed.past == 0 {
+            None
+        } else if framed.top >= framed.past {
+            Some(format!("{} {} more", icons::ELLIPSIS, framed.past))
+        } else {
+            let start = framed.top + 1;
+            let end = framed.top + framed.body;
+            let range = if start == end {
+                format!("{start}")
+            } else {
+                format!("{start}-{end}")
+            };
+            Some(format!("{} {range}", icons::ELLIPSIS))
+        };
+        let tally = self.tally();
+        let mut spans = Vec::with_capacity(2);
+        if let Some(lead) = lead {
+            spans.push(paint.span(&paint.theme.heading, lead));
+            if !tally.is_empty() {
+                spans.push(paint.span(&paint.theme.muted, format!("{}{tally}", icons::PART_SEP)));
+            }
+        } else if !tally.is_empty() {
+            spans.push(paint.span(&paint.theme.muted, format!("· {tally}")));
         }
-        if spent > 0 {
-            spans.push(paint.span(&paint.theme.muted, icons::BAR_CELL.repeat(spent)));
-        }
-        spans.push(Span::raw(" "));
-        spans.push(paint.span(&paint.theme.muted, self.tally()));
         Line::from(spans)
     }
 
@@ -900,7 +1015,7 @@ impl Group {
             .into_iter()
             .map(|(name, n)| format!("{n} {name}"))
             .collect();
-        if lines > 0 {
+        if self.show_thinking && lines > 0 {
             said.push(super::count(lines, "thinking line"));
         }
         said.join(icons::PART_SEP)
@@ -923,6 +1038,14 @@ impl Group {
         self.drawn(i, at, paint, width).0.prefix.map(|p| p.rest)
     }
 
+    fn wraps_at(&self, at: usize) -> bool {
+        let rows = self.height();
+        matches!(
+            unit_at(&self.steps, &self.pending, rows, self.show_thinking, at),
+            Some((Unit::Step(s), j)) if s.shows_open(rows, self.show_thinking) && s.wraps_live(j)
+        )
+    }
+
     // Window row `i` at content line `at`, with what in it reads as one,
     // and its border.
     fn drawn(
@@ -935,13 +1058,14 @@ impl Group {
         let rows = self.height();
         let tick = self.spinner;
         let hovered = self.hovered == Some(i);
-        let (line, border) = match unit_at(&self.steps, &self.pending, rows, at) {
+        let (line, border) = match unit_at(&self.steps, &self.pending, rows, self.show_thinking, at)
+        {
             // A call draws its own line, open or closed, and the rows under it.
             Some((Unit::Step(Step::Tool(call)), j)) => {
                 call.line(j, usize::MAX, hovered.then_some(j), paint, width)
             }
-            Some((Unit::Step(s), j)) if s.shows_open(rows) => {
-                return s.drawn(j, hovered, tick, paint);
+            Some((Unit::Step(s), j)) if s.shows_open(rows, self.show_thinking) => {
+                return s.drawn(j, hovered, tick, paint, width);
             }
             Some((Unit::Step(s), _)) => s.head(tick).drawn(false, hovered, paint, width),
             Some((Unit::Pending(p), _)) => pending_head(p, tick).drawn(false, false, paint, width),
@@ -978,9 +1102,15 @@ impl Group {
     }
 
     pub(super) fn shows_block(&self, id: u64) -> Option<&'static str> {
+        if !self.show_thinking {
+            return None;
+        }
+        let rows = self.height();
         self.steps
             .iter()
-            .any(|s| matches!(s, Step::Thinking { block, open: true, .. } if *block == id))
+            .any(|s| {
+                matches!(s, Step::Thinking { block, .. } if *block == id && s.shows_open(rows, true))
+            })
             .then_some(STEP_INDENT)
     }
 
@@ -1025,11 +1155,20 @@ impl Fold for Group {
     }
 
     fn expandable(&self) -> bool {
-        self.content_len() > 1 || self.steps.iter().any(|s| s.opens(usize::MAX))
+        self.content_len() > 1
+            || self
+                .steps
+                .iter()
+                .any(|s| s.visible(self.show_thinking) && s.opens(usize::MAX))
     }
 
     fn flip(&mut self) {
-        self.set_folded(!self.folded());
+        for step in &mut self.steps {
+            step.set_open(false);
+        }
+        self.whole = false;
+        self.grown = 0;
+        self.follow_newest();
     }
 
     fn click_line(&self, i: usize, width: usize) -> Option<usize> {
@@ -1189,21 +1328,19 @@ mod tests {
     #[test]
     fn a_group_answers_folded_from_its_steps() {
         let paint = Paint::new(false);
-        // Opened whole, then the only step closes on a click on its own line.
-        let opened = call("read", "read a.rs", r#"{"path":"a.rs"}"#, "");
-        let mut row = bundle(vec![opened]);
-        row.set_folded(false);
-        assert_eq!(row.folded(), Some(false), "opened whole");
+        let call = call("read", "read a.rs", r#"{"path":"a.rs"}"#, "");
+        let mut row = bundle(vec![call]);
+        assert_eq!(row.folded(), Some(true), "starts closed");
         assert!(
             row.toggle_at(0, &paint, 80, usize::MAX),
             "a call with an argument opens"
         );
+        assert_eq!(row.folded(), Some(false), "opened by its own line");
+        assert!(row.toggle_at(0, &paint, 80, usize::MAX));
         assert_eq!(row.folded(), Some(true), "closed by its own line");
 
-        // The step that leaves the group takes its openness with it: what is
-        // left has nothing open, so nothing is unfolded.
-        let mut row = Row::steps(think(7, 0, false), false);
-        assert_eq!(row.folded(), Some(false), "opened whole");
+        let mut row = Row::steps(think(7, 0, true), true);
+        assert_eq!(row.folded(), Some(false), "live thinking shows open");
         assert!(row.end_block(7, &paint), "an empty block leaves no step");
         assert_eq!(row.folded(), Some(true), "nothing is open");
     }
@@ -1213,34 +1350,52 @@ mod tests {
         Step::thinking(block, lines, live, &Paint::new(false))
     }
 
-    // Opened, a live block keeps its head and newest lines around a count:
-    // the latest thinking is what the person waits to read.
+    // With thinking shown, a live block keeps its head with the skipped count
+    // and its newest non-blank lines.
     #[test]
     fn an_opened_live_block_keeps_its_head_and_newest_lines() {
-        let row = Row::steps(think(7, 10, true), false);
-        assert_eq!(row.len(), FOLD_ROWS);
+        let row = Row::steps(think(7, 10, true), true);
+        assert_eq!(row.len(), LIVE_ROWS);
         let lines = shown(&row, 80);
         assert!(lines[0].contains("line 1"), "{lines:?}");
-        assert!(lines[1].contains("line 2"), "{lines:?}");
         assert!(
-            lines[2].contains(&format!("{} {} more", icons::ELLIPSIS, 5)),
+            lines[0].contains(&format!("{}5 more", icons::PART_SEP)),
             "{lines:?}"
         );
-        assert!(lines[3].contains("line 8"), "{lines:?}");
-        assert!(lines[4].contains("line 9"), "{lines:?}");
-        assert!(lines[5].contains("line 10"), "{lines:?}");
+        assert!(lines[1].contains("line 7"), "{lines:?}");
+        assert!(lines[2].contains("line 8"), "{lines:?}");
+        assert!(lines[3].contains("line 9"), "{lines:?}");
+        assert!(lines[4].contains("line 10"), "{lines:?}");
+
+        // Blank lines are skipped so empty gaps do not displace content.
+        let with_blanks = Step::thinking(
+            8,
+            vec![
+                Line::from("first"),
+                Line::from(""),
+                Line::from("second"),
+                Line::from("   "),
+                Line::from("third"),
+            ],
+            true,
+            &Paint::new(false),
+        );
+        let sparse = shown(&Row::steps(with_blanks, true), 80);
+        assert_eq!(sparse.len(), 3, "{sparse:?}");
+        assert!(sparse[0].contains("first"), "{sparse:?}");
+        assert!(sparse[1].contains("second"), "{sparse:?}");
+        assert!(sparse[2].contains("third"), "{sparse:?}");
 
         // As many lines as the opened rows hold, none of them is folded away.
-        let all = shown(&Row::steps(think(7, FOLD_ROWS, true), false), 80);
-        assert!(all[FOLD_ROWS - 1].contains("line 6"), "{all:?}");
+        let all = shown(&Row::steps(think(7, LIVE_ROWS, true), true), 80);
+        assert!(all[LIVE_ROWS - 1].contains("line 5"), "{all:?}");
     }
 
-    // Closed, a block is one line whatever it holds.
+    // With thinking hidden, reasoning blocks take no rows at all.
     #[test]
     fn a_closed_live_block_keeps_its_head() {
-        let row = Row::steps(think(7, 10, true), true);
-        assert_eq!(row.len(), 1);
-        assert!(shown(&row, 80)[0].contains("line 1"));
+        let row = Row::steps(think(7, 10, true), false);
+        assert_eq!(row.len(), 0);
     }
 
     // Each line as the screen draws it, border included.
@@ -1332,25 +1487,16 @@ mod tests {
             row.toggle_at(4, &paint, 80, usize::MAX),
             "the call past it still answers"
         );
-        // Its own line, then a blank, one row of what came back, and the
-        // count over the rest of what it was made with.
+        // Its own line, one row of what came back, and the count over the
+        // rest of what it was made with.
         let lines = shown(&row, 80);
         let head = lines
             .iter()
             .position(|line| line.contains("cat <<EOF"))
             .expect("the call's own line");
-        assert_eq!(
-            lines[head + 1].trim(),
-            "",
-            "a blank row parts command from output"
-        );
-        assert_eq!(
-            lines[head + 2].trim(),
-            "hi",
-            "what came back, under the blank"
-        );
-        assert!(lines[head + 3].contains("more"), "{lines:?}");
-        assert_eq!(row.len(), head + 4, "nothing past the count");
+        assert_eq!(lines[head + 1].trim(), "hi", "what came back");
+        assert!(lines[head + 2].contains("more"), "{lines:?}");
+        assert_eq!(row.len(), head + 3, "nothing past the count");
         assert_eq!(
             row.click_line(head + 1, 80),
             None,
@@ -1373,10 +1519,10 @@ mod tests {
 
         let mut one = bundle(vec![call("read", "a.rs", "a.rs", "fn main() {}")]);
         assert!(one.toggle_at(0, &paint, 80, usize::MAX));
-        assert_eq!(one.len(), 3, "its line, a blank, and what it printed");
+        assert_eq!(one.len(), 2, "its line and what it printed");
 
         // Before its first line lands there is nothing to unfold.
-        let empty = Row::steps(think(2, 0, false), false);
+        let empty = Row::steps(think(2, 0, false), true);
         assert!(!empty.is_expandable());
     }
 

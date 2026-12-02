@@ -31,11 +31,11 @@ pub(super) fn drawn_rows(view: &View) -> Vec<String> {
         .collect()
 }
 
-pub(super) fn block(id: u64, n: usize, folded: bool) -> Row {
+pub(super) fn block(id: u64, n: usize, show_thinking: bool) -> Row {
     Row::thinking(
         id,
         (1..=n).map(|i| Line::from(format!("line {i}"))).collect(),
-        folded,
+        show_thinking,
     )
 }
 

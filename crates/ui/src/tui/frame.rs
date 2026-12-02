@@ -24,6 +24,102 @@ use pi_core::core::question::{Asker, Part, Question};
 use pi_store::icons;
 use pi_store::keys::{Action, Layers};
 
+struct EditorFirefly {
+    halo: Vec<(u16, u16, ratatui::style::Style)>,
+    dot_x: u16,
+    dot_y: u16,
+    dot: &'static str,
+    dot_fg: ratatui::style::Color,
+}
+
+fn rand01(mut x: u64) -> f64 {
+    x = x.wrapping_add(0x9e37_79b9_7f4a_7c15);
+    x = (x ^ (x >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+    x = (x ^ (x >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+    x ^= x >> 31;
+    (x >> 11) as f64 / ((1u64 << 53) as f64)
+}
+
+fn firefly_pos(work: &super::view::Work, width: usize, height: usize) -> (f64, f64, f64) {
+    const SEG_SECS: f64 = 1.6;
+    const MIN_SPEED: f64 = 14.0;
+    const MAX_SPEED: f64 = 38.0;
+    let t = work.since.elapsed().as_secs_f64();
+    let seed = work.seed;
+    let norm = ((work.input_chars as f64).max(1.0).ln() / 2000.0_f64.ln()).clamp(0.0, 1.0);
+    let speed_cap = MIN_SPEED + norm * (MAX_SPEED - MIN_SPEED);
+    // Quintic smootherstep peaks at slope 1.875: cap each hop distance so
+    // peak horizontal speed stays within `speed_cap`.
+    let max_hop = speed_cap * SEG_SECS / 1.875;
+    let lo = 2.0_f64.min(width.saturating_sub(1) as f64 * 0.5);
+    let hi = (width.saturating_sub(2) as f64).max(lo);
+    let h_max = (height.saturating_sub(1)) as f64;
+
+    let next_x = |from: f64, seg: u64| {
+        let dir = if rand01(seed ^ seg.wrapping_mul(0x517c_c1b7_2722_0a95)) < 0.5 {
+            -1.0
+        } else {
+            1.0
+        };
+        let r = rand01(seed ^ seg.wrapping_mul(0x9e37_79b9_7f4a_7c15));
+        // Continuous quartic inverse-CDF curve (`r^4`): naturally concentrates
+        // probability near rest/low speed with a long tail up to `max_hop`.
+        let raw = from + dir * r.powi(4) * max_hop;
+        // Reflect cleanly off the input edges like a trapped firefly.
+        let bounced = if raw < lo {
+            lo + (lo - raw)
+        } else if raw > hi {
+            hi - (raw - hi)
+        } else {
+            raw
+        };
+        bounced.clamp(lo, hi)
+    };
+    let next_y = |seg: u64| {
+        if h_max <= 0.0 {
+            0.0
+        } else {
+            rand01(seed ^ seg.wrapping_mul(5).wrapping_add(1)) * h_max
+        }
+    };
+
+    let phase = t / SEG_SECS;
+    let k = phase.floor() as u64;
+    let mut seg = work.firefly.get();
+    if !seg.init {
+        let start_x = lo + rand01(seed ^ 3) * (hi - lo);
+        seg = super::view::FireflySeg {
+            k: 0,
+            x0: start_x,
+            x1: next_x(start_x, 1),
+            y0: next_y(0),
+            y1: next_y(1),
+            init: true,
+        };
+    }
+    while seg.k < k {
+        seg.k += 1;
+        seg.x0 = seg.x1;
+        seg.x1 = next_x(seg.x0, seg.k + 1);
+        seg.y0 = seg.y1;
+        seg.y1 = next_y(seg.k + 1);
+    }
+    work.firefly.set(seg);
+
+    let u = phase.fract();
+    let s = u * u * u * (u * (u * 6.0 - 15.0) + 10.0);
+    let flutter = (t * 5.2 + rand01(seed ^ 17) * std::f64::consts::TAU).sin() * 0.35;
+    let cx = (seg.x0 + (seg.x1 - seg.x0) * s + flutter).clamp(lo, hi);
+    let cy = if h_max <= 0.0 {
+        0.0
+    } else {
+        (seg.y0 + (seg.y1 - seg.y0) * s).clamp(0.0, h_max)
+    };
+    let wave = 0.5 + 0.5 * (t * 2.1 + rand01(seed ^ 99) * std::f64::consts::TAU).sin();
+    let pulse = 0.25 + 0.75 * wave * wave;
+    (cx, cy, pulse)
+}
+
 // Rows kept between the pick and the list's edge while it scrolls, so what
 // comes next is in sight before the pick reaches it.
 const MENU_PADDING: usize = 2;
@@ -35,6 +131,7 @@ impl Ui {
         }
         self.pin_selection(view);
         self.repaint(view, lane);
+        view.surface.set_show_thinking(self.show_thinking);
         // Asked once a frame: the list and the hint are one answer, and asking
         // for the menu again below ran the same follow twice.
         let (menu, hint) = self.assistance().into_parts();
@@ -377,7 +474,7 @@ impl Ui {
         self.drawn_width = width;
         let stamps = self.sent_stamps(view, regions.history);
         let [_, (_, commands_base), (_, over_base), (_, bar_base)] = stretches;
-        let (mut rows, executions, over_lines, bar) = match &self.selection {
+        let (rows, executions, over_lines, bar) = match &self.selection {
             Some(sel) => (
                 super::select::highlight(rows, sel, 0, |at| self.lead(view, at)),
                 super::select::highlight(executions, sel, commands_base, |_| 0),
@@ -386,17 +483,6 @@ impl Ui {
             ),
             None => (rows, executions, over_lines, bar),
         };
-        if let Some((col, row)) = self.pointer
-            && self.selection.is_none()
-            && self.file_at(view, col, row).is_some()
-            && let Some(line) = row_in(regions.history, row).and_then(|at| rows.get_mut(at))
-        {
-            let hint = "  right-click to open";
-            if line.width() + hint.len() <= width {
-                line.spans
-                    .push(self.paint.span(&self.paint.theme.muted, hint));
-            }
-        }
 
         self.below = if self.background_focus.is_some() {
             0
@@ -461,6 +547,9 @@ impl Ui {
             self.redraw = true;
             return;
         }
+        let firefly = (regions.editor.height > 0 && regions.editor.width > 0)
+            .then(|| self.editor_firefly(view, regions.editor))
+            .flatten();
         let _ = self.screen.draw(|frame| {
             // Laid out for the size last reported: a frame of another would
             // draw off its edge, and the resize on its way redraws.
@@ -566,11 +655,27 @@ impl Ui {
             if let Some(band) = self.band {
                 frame.buffer_mut().set_style(regions.editor, band);
             }
+            if let Some(glow) = &firefly {
+                let buf = frame.buffer_mut();
+                for &(x, y, bg) in &glow.halo {
+                    buf.set_style(Rect::new(x, y, 1, 1), bg);
+                }
+            }
             frame.render_widget(Rows(&input_view), regions.editor);
+            let caret_pos = (!focus_shown && regions.editor.height > 0)
+                .then(|| (caret.1, regions.editor.y + caret_in_view as u16));
+            if let Some(glow) = &firefly
+                && Some((glow.dot_x, glow.dot_y)) != caret_pos
+            {
+                let cell = &mut frame.buffer_mut()[(glow.dot_x, glow.dot_y)];
+                if cell.symbol() == " " {
+                    cell.set_symbol(glow.dot);
+                    cell.set_fg(glow.dot_fg);
+                }
+            }
             // The band already says where the keys are: no cursor beside it.
-            if !focus_shown && regions.editor.height > 0 {
-                let caret_row = regions.editor.y + caret_in_view as u16;
-                frame.set_cursor_position((caret.1, caret_row));
+            if let Some(pos) = caret_pos {
+                frame.set_cursor_position(pos);
             }
         });
     }
@@ -750,6 +855,78 @@ impl Ui {
         self.row_of[0] = 0;
     }
 
+    fn editor_firefly(&self, view: &View, area: Rect) -> Option<EditorFirefly> {
+        use pi_store::theme::PaletteColor;
+        use ratatui::style::{Color as RColor, Style as RStyle};
+
+        if !self.paint.color || area.width == 0 || area.height == 0 {
+            return None;
+        }
+        let work = view.state.work.as_ref()?;
+        let rgb = |color| match color {
+            Some(RColor::Rgb(r, g, b)) => Some((r, g, b)),
+            _ => None,
+        };
+        let base_rgb = self.band.and_then(|b| rgb(b.bg)).or(self.tty_bg)?;
+        let lerp = |a: u8, b: u8, w: f64| -> u8 {
+            (f64::from(b) + (f64::from(a) - f64::from(b)) * w)
+                .round()
+                .clamp(0.0, 255.0) as u8
+        };
+        let blend_rgb = |a: (u8, u8, u8), b: (u8, u8, u8), w: f64| {
+            (lerp(a.0, b.0, w), lerp(a.1, b.1, w), lerp(a.2, b.2, w))
+        };
+        let syntax = self.paint.theme.syntax;
+        let firefly_rgb = if work.waiting_retry().is_some() {
+            rgb(self.rat_style(&self.paint.theme.status.warn).fg)
+                .unwrap_or_else(|| PaletteColor::Peach.rgb(syntax))
+        } else {
+            blend_rgb(
+                PaletteColor::Yellow.rgb(syntax),
+                PaletteColor::Green.rgb(syntax),
+                0.28,
+            )
+        };
+
+        let (cx, cy, pulse) = firefly_pos(work, area.width as usize, area.height as usize);
+        const HALF_X: f64 = 4.0;
+        const HALF_Y: f64 = 1.2;
+        const MAX_BG: f64 = 0.28;
+        let x0 = (cx - HALF_X).floor().max(0.0) as usize;
+        let x1 = ((cx + HALF_X).ceil() as usize).min(area.width as usize - 1);
+        let y0 = (cy - HALF_Y).floor().max(0.0) as usize;
+        let y1 = ((cy + HALF_Y).ceil() as usize).min(area.height as usize - 1);
+
+        let mut halo = Vec::with_capacity((x1 - x0 + 1) * (y1 - y0 + 1));
+        for y in y0..=y1 {
+            let dy = (y as f64 - cy) / HALF_Y;
+            for x in x0..=x1 {
+                let dx = (x as f64 - cx) / HALF_X;
+                let r2 = dx * dx + dy * dy;
+                if r2 >= 1.0 {
+                    continue;
+                }
+                let falloff = (1.0 - r2) * (1.0 - r2);
+                let (r, g, b) = blend_rgb(firefly_rgb, base_rgb, falloff * MAX_BG * pulse);
+                halo.push((
+                    area.x + x as u16,
+                    area.y + y as u16,
+                    RStyle::new().bg(RColor::Rgb(r, g, b)),
+                ));
+            }
+        }
+        let dot_x = area.x + (cx.round() as u16).min(area.width - 1);
+        let dot_y = area.y + (cy.round() as u16).min(area.height - 1);
+        let (r, g, b) = blend_rgb(firefly_rgb, base_rgb, 0.20 + 0.80 * pulse);
+        Some(EditorFirefly {
+            halo,
+            dot_x,
+            dot_y,
+            dot: "•",
+            dot_fg: RColor::Rgb(r, g, b),
+        })
+    }
+
     fn over_rule(&self, lit: bool) -> Block<'static> {
         let color = &self.paint.theme.prompt.color;
         let mut block = Block::default()
@@ -910,7 +1087,13 @@ impl Ui {
         // from the moment the run is on: adding it with the first byte moved
         // the screen a row when the byte came.
         let showing = content.first().is_some_and(|line| !line.spans.is_empty());
-        if (showing || view.state.work.is_some()) && spacing.push(super::spacing::Section::Prose) {
+        let section = if thinking {
+            super::spacing::Section::Other
+        } else {
+            super::spacing::Section::Prose
+        };
+        let reserve = view.state.work.is_some() && !spacing.after_tools();
+        if (showing || reserve) && spacing.push(section) {
             out.push(Line::default(), None);
         }
         for row in content.iter() {

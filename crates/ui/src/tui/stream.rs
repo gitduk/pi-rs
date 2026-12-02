@@ -91,6 +91,7 @@ impl Ui {
             if reasoning {
                 // `close` settled the previous block; this one joins the last
                 // group or starts one.
+                view.surface.folds.show_thinking = self.show_thinking;
                 view.surface.folds.start(&mut view.surface.scrollback);
             }
         }
@@ -279,9 +280,6 @@ impl Ui {
             view.surface.scrollback[0] = Row::lines(Vec::new());
         }
         view.surface.scrollback.extend(rows);
-        view.surface
-            .folds
-            .fold_previous(&mut view.surface.scrollback);
     }
 
     // Filed here so the next adopt does not draw the same entry twice.
@@ -321,6 +319,7 @@ impl Ui {
     // Projects freshly committed entries into scrollback and checks that the
     // settled tool rows match the pending live-region lines they replace.
     pub(super) fn adopt(&self, view: &mut View, entries: &[LogEntry]) {
+        view.surface.folds.show_thinking = self.show_thinking;
         for entry in entries {
             if view.surface.tail.is_some_and(|tail| entry.id() <= tail) {
                 continue;
@@ -369,8 +368,7 @@ impl Ui {
         session: &agent::session::Session,
         root: &std::path::Path,
     ) {
-        let folded = view.surface.folds.folded;
-        view.surface = Surface::from(session, &self.paint, folded, root);
+        view.surface = Surface::from(session, &self.paint, self.show_thinking, root);
         // The old conversation's opening and ending are not this one's.
         view.state.first_ask = None;
         view.state.outcome = None;

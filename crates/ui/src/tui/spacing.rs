@@ -27,6 +27,10 @@ impl Spacing {
         spacing
     }
 
+    pub(super) fn after_tools(&self) -> bool {
+        matches!(self.previous, Some(Section::Tools))
+    }
+
     /// Whether the next section needs a blank row before it. Streaming
     /// continuations stay inside their section, never passing here again.
     pub(super) fn push(&mut self, next: Section) -> bool {
