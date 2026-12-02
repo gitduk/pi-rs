@@ -245,7 +245,8 @@ impl Tui {
         tracing::info!(target: "pi::session", request = request.id,
             lane = request.lane, ?outcome, "completed");
         let text = match &output {
-            Output::Notice(text) | Output::Text(text) | Output::Note(text) => text.clone(),
+            Output::Notice(text) | Output::Text(text) => text.clone(),
+            Output::Ran { shown, .. } => shown.clone(),
             Output::Listing(rows) => crate::listing::lines(rows).join("\n"),
             Output::Compacted(report) => pi_core::core::meter::compaction_line(report),
         };
@@ -304,10 +305,10 @@ impl Tui {
                             .map(|line| super::row::Row::notice(line.to_string())),
                     );
             }
-            Output::Note(text) => {
+            Output::Ran { shown, note } => {
                 let lane = self.core.lanes.at_mut(at);
                 let view = super::view::opened(&mut self.views, lane, &self.ui.paint);
-                self.ui.say_note(lane, view, &text);
+                self.ui.say_ran(lane, view, &shown, &note);
             }
             Output::Compacted(report) => {
                 self.draw_agent(request.lane, agent::Event::Compacted(report));

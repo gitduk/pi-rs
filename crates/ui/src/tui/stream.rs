@@ -294,6 +294,15 @@ impl Ui {
         self.draw_kept(view, Vec::new(), kept);
     }
 
+    // A tool the person ran: the answer on screen and kept for a rebuild, the
+    // note for the model.
+    pub(super) fn say_ran(&self, lane: &mut Lane, view: &mut View, shown: &str, note: &str) {
+        let rows = Row::notice_lines(shown, &self.paint);
+        let _ = lane.push_plain(shown);
+        let kept = lane.push_note(note);
+        self.draw_kept(view, rows, kept);
+    }
+
     fn draw_kept(&self, view: &mut View, rows: Vec<Row>, kept: Option<agent::session::EntryId>) {
         view.surface.scrollback.append(rows);
         if let Some(id) = kept {

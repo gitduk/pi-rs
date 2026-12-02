@@ -40,8 +40,12 @@ pub enum Output {
     Notice(String),
     Listing(Listing),
     Text(String),
-    /// A result which also becomes context for the next model request.
-    Note(String),
+    /// A call the person made themselves: the answer goes on screen, the note
+    /// to the model's next request — the same answer, told twice on purpose.
+    Ran {
+        shown: String,
+        note: String,
+    },
     Compacted(agent::Report),
 }
 
@@ -515,12 +519,17 @@ pub async fn tool(
         .await
         .unwrap_or_else(|| Some(Err("it panicked".into())));
     let (output, outcome) = match said {
-        Some(Ok(text)) => (
-            Output::Note(format!(
-                "The user ran `{name}` directly, as `{call}`, and it answered:\n\n{text}"
-            )),
-            Outcome::Done,
-        ),
+        Some(Ok(text)) => {
+            let mut shown = crate::core::tools::shown(&name, &text)
+                .collect::<Vec<_>>()
+                .join("\n");
+            if shown.is_empty() {
+                shown.push_str("(no output)");
+            }
+            let note =
+                format!("The user ran `{name}` directly, as `{call}`, and it answered:\n\n{text}");
+            (Output::Ran { shown, note }, Outcome::Done)
+        }
         Some(Err(why)) => (
             Output::Notice(String::new()),
             Outcome::Failed(format!("{name}: {why}")),

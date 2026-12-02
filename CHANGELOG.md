@@ -7,6 +7,15 @@ session store or the tool script protocol changed shape.
 
 Releases before 3.0.0 are recorded in the commit history, not here.
 
+## Unreleased
+
+### Fixed
+
+- A tool run by hand from the input line shows its answer, and keeps it: the
+  answer used to be filed for the model alone, so the screen kept only the start
+  flash, and a rewind or a resume shows it again. The model still reads the
+  note.
+
 ## 3.1.4 - 2026-12-02
 
 ### Added
