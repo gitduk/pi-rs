@@ -514,7 +514,11 @@ pub async fn tool(
     ctx: tool::Ctx,
 ) -> Started {
     let name = tool.name().to_string();
-    let call = tool::summary(&args).into_owned();
+    // A tool that takes nothing has no call to quote; saying `{}` names nothing.
+    let called = match args.as_object() {
+        Some(map) if map.is_empty() => "with no arguments".to_string(),
+        _ => format!("as `{}`", tool::summary(&args)),
+    };
     let said = guard(crate::core::tools::run_named(tool, args, &ctx))
         .await
         .unwrap_or_else(|| Some(Err("it panicked".into())));
@@ -527,7 +531,7 @@ pub async fn tool(
                 shown.push_str("(no output)");
             }
             let note =
-                format!("The user ran `{name}` directly, as `{call}`, and it answered:\n\n{text}");
+                format!("The user ran `{name}` directly, {called}, and it answered:\n\n{text}");
             (Output::Ran { shown, note }, Outcome::Done)
         }
         Some(Err(why)) => (

@@ -7,6 +7,13 @@ session store or the tool script protocol changed shape.
 
 Releases before 3.0.0 are recorded in the commit history, not here.
 
+## Unreleased
+
+### Fixed
+
+- A tool run by hand with no arguments is described as "with no arguments" in
+  the note the model reads, instead of quoting an empty `{}`.
+
 ## 3.1.5 - 2026-12-02
 
 ### Fixed
