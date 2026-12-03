@@ -197,11 +197,14 @@ pub struct Tui {
     hold: Hold,
     drivers: Drivers,
     file_opens: tokio::task::JoinSet<term::FileOpen>,
+    // What the session's meta says about the person's attention; compared
+    // against the screen's, so a file is rewritten only when it moves.
+    reported_focus: bool,
 }
 
 impl Tui {
     /// `last` is kept as a screen row at the end of the resumed transcript.
-    pub fn new(mut core: Core, drivers: Drivers, last: Option<String>) -> Result<Self> {
+    pub fn new(mut core: Core, drivers: Drivers, last: Option<(String, String)>) -> Result<Self> {
         // The screen first, for raw mode: the answers to the colour queries
         // carries no newline, so a cooked read would wait for one forever.
         let screen = Screen::new()?;
@@ -255,6 +258,7 @@ impl Tui {
             hold,
             drivers,
             file_opens: tokio::task::JoinSet::new(),
+            reported_focus: false,
         };
         if let Some(line) = last {
             tui.restarted(&line);
@@ -269,10 +273,12 @@ impl Tui {
         Ok(tui)
     }
 
-    fn restarted(&mut self, line: &str) {
+    fn restarted(&mut self, line: &(String, String)) {
+        let (said, note) = line;
         let lane = self.core.lane_mut();
         let view = view::opened(&mut self.views, lane, &self.ui.paint);
-        self.ui.say_notice_kept(lane, view, line);
+        self.ui.say_notice_kept(lane, view, said);
+        self.ui.say_note(lane, view, note);
     }
 
     // A surface on an in-memory screen, for tests driving the loop's
@@ -299,7 +305,30 @@ impl Tui {
             hold: Hold::default(),
             drivers: Drivers::default(),
             file_opens: tokio::task::JoinSet::new(),
+            reported_focus: false,
         }
+    }
+
+    // The session's meta carries where the person is looking and when they
+    // last spoke, which is how `peers` picks a master. Written only on change.
+    fn report_focus(&mut self) {
+        if self.ui.focused == self.reported_focus {
+            return;
+        }
+        self.reported_focus = self.ui.focused;
+        let Some(services) = &self.core.services else {
+            return;
+        };
+        let session = self.core.lane().id().to_string();
+        services.set_focus(&session, self.ui.focused);
+    }
+
+    fn touch(&self) {
+        let Some(services) = &self.core.services else {
+            return;
+        };
+        let session = self.core.lane().id().to_string();
+        services.touch(&session);
     }
 
     // Best effort: losing a recall list is not worth a message on the way out.
@@ -598,7 +627,12 @@ impl Tui {
                         .insert(root.to_path_buf(), (now, branch.clone()));
                     branch
                 };
-                let base = branch.unwrap_or_else(|| lane_name(lane));
+                // The role first: with the same checkout open in several tabs,
+                // what each one is for tells them apart better than a branch.
+                let base = match lane.role() {
+                    Some(role) => role,
+                    None => branch.unwrap_or_else(|| lane_name(lane)),
+                };
                 (mark, base, lane.name())
             })
             .collect();
@@ -922,6 +956,7 @@ impl Tui {
         shimmer.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         let update = core::update::changed();
         let leaving = loop {
+            self.report_focus();
             self.serve_lanes();
             let look_now = looked.elapsed() >= LOOKED;
             // Before `prune_views` and the bar rebuild, so a vanished tab goes with its lane.
@@ -1066,6 +1101,7 @@ impl Tui {
                             let line = self.ui.took_submit();
                             if line.is_some() {
                                 self.save_history();
+                                self.touch();
                             }
                             self.admit(intent, Origin::Typed, line, "")
                         }

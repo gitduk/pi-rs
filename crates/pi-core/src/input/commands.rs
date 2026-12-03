@@ -152,6 +152,12 @@ pub(crate) const BUILTIN: &[Command] = &[
         |_, rest| Intent::Builtin(Builtin::Name(rest)),
     ),
     Command::builtin(
+        "/role",
+        Args::optional("text", Values::Text),
+        "say what part this session plays in a team, `new <role>` for a tab of its own, or drop it",
+        |_, rest| Intent::Builtin(Builtin::Role(rest)),
+    ),
+    Command::builtin(
         "/model",
         Args::Subcommands {
             commands: &[Subcommand {

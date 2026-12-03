@@ -36,6 +36,9 @@ pub struct Stored {
     /// row's stand-in for a name nobody gave.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub title: Option<String>,
+    /// The part this pi played in a team, so a resume keeps its name.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub role: Option<String>,
     /// What the session has cost so far; absent in a file older than it.
     #[serde(default)]
     pub spent: llm::Totals,
@@ -50,6 +53,7 @@ pub struct Header<'a> {
     pub model: &'a str,
     pub name: Option<&'a str>,
     pub title: Option<&'a str>,
+    pub role: Option<&'a str>,
     pub created: u64,
     /// Here, not with the entries: a rewind takes turns back, never the money
     /// they cost.
@@ -65,6 +69,8 @@ pub struct ResumeChoice {
     pub prompt: String,
     pub name: Option<String>,
     pub title: Option<String>,
+    /// The part this pi played in a team, so a resume list tells them apart.
+    pub role: Option<String>,
     /// When it was last worked on, which is also what the list sorts by.
     pub touched: u64,
     pub rounds: usize,
@@ -93,7 +99,7 @@ impl ResumeChoice {
                     .map(str::trim)
                     .filter(|t| !t.is_empty())
             });
-        match called {
+        let body = match called {
             // Half the room at most, so a long name cannot crowd out the
             // question and leave the row saying nothing about the session.
             Some(name) if prompt.is_empty() => clip(name, RESUME_WIDTH),
@@ -103,6 +109,17 @@ impl ResumeChoice {
             ),
             None if prompt.is_empty() => "(no question)".into(),
             None => clip(prompt, RESUME_WIDTH),
+        };
+        // The role first: with four pi sessions open, which one this was is
+        // the first thing a row has to say.
+        match self
+            .role
+            .as_deref()
+            .map(str::trim)
+            .filter(|r| !r.is_empty())
+        {
+            Some(role) => clip(&format!("@{role} {body}"), RESUME_WIDTH),
+            None => body,
         }
     }
 }
@@ -486,6 +503,7 @@ impl Store {
                     model,
                     name: Some("subagent"),
                     title: None,
+                    role: None,
                     created,
                     spent: Default::default(),
                 },
@@ -623,6 +641,7 @@ impl Store {
                     prompt: metadata.prompt,
                     name: metadata.name,
                     title: metadata.title,
+                    role: metadata.role,
                     touched: metadata.touched,
                     rounds: metadata.rounds,
                     bytes: end,
@@ -705,6 +724,7 @@ mod tests {
             model,
             name,
             title: None,
+            role: None,
             created,
             spent: llm::Totals::default(),
         }
@@ -712,6 +732,57 @@ mod tests {
 
     fn log_with(messages: Vec<Message>) -> Session {
         Session::from_messages(messages)
+    }
+
+    // A row says which pi it was: the role leads, and the row is still one
+    // line wide. Without a role it is the row it always was.
+    #[test]
+    fn a_row_says_the_role_before_anything_else() {
+        let row = |role: Option<&str>, name: Option<&str>, title: Option<&str>, prompt: &str| {
+            ResumeChoice {
+                id: "s1".into(),
+                prompt: prompt.into(),
+                name: name.map(str::to_string),
+                title: title.map(str::to_string),
+                role: role.map(str::to_string),
+                touched: 0,
+                rounds: 1,
+                bytes: 0,
+            }
+            .label()
+        };
+
+        // The mark may read `@coder`, `[coder]` or `coder:`: what a row owes
+        // is the role, ahead of what the row is about.
+        let mentions = |row: &str, role: &str, body: &str| {
+            let at = row
+                .find(role)
+                .unwrap_or_else(|| panic!("no `{role}` in {row}"));
+            let spoken = row.find(body).unwrap_or_else(|| panic!("no body in {row}"));
+            assert!(at < spoken, "`{role}` after the body in {row}");
+        };
+
+        let coder = row(Some("coder"), Some("fix the flaky test"), None, "green");
+        assert!(crate::text::width(&coder) <= RESUME_WIDTH, "{coder}");
+        mentions(&coder, "coder", "fix");
+
+        // A long role leaves room for the question it is about.
+        let long = row(
+            Some("reviewer-of-everything"),
+            None,
+            None,
+            &"a question that goes on and on ".repeat(4),
+        );
+        assert!(crate::text::width(&long) <= RESUME_WIDTH, "{long}");
+        mentions(&long, "reviewer-of-everything", "a question");
+
+        // No role: the name, else the title, else the question.
+        let named = row(None, Some("fix"), Some("flaky test"), "make it green");
+        assert!(named.starts_with("fix"), "{named}");
+        let titled = row(None, None, Some("flaky test"), "make it green");
+        assert!(titled.starts_with("flaky test"), "{titled}");
+        let bare = row(None, None, None, "make it green");
+        assert!(bare.starts_with("make it green"), "{bare}");
     }
 
     // A session saved as a log is still one a sweep of all workspaces sees:
@@ -1357,6 +1428,7 @@ mod file_tests {
             model: "m",
             name: None,
             title: None,
+            role: None,
             created: 1,
             spent: Default::default(),
         }

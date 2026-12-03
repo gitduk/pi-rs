@@ -6,7 +6,8 @@ use std::io::Stdout;
 use std::io::Write;
 
 use crossterm::event::{
-    DisableBracketedPaste, DisableMouseCapture, EnableBracketedPaste, EnableMouseCapture,
+    DisableBracketedPaste, DisableFocusChange, DisableMouseCapture, EnableBracketedPaste,
+    EnableFocusChange, EnableMouseCapture,
 };
 use crossterm::terminal::{EnterAlternateScreen, LeaveAlternateScreen};
 
@@ -275,6 +276,7 @@ fn enter(stdout: &mut Stdout) -> std::io::Result<()> {
         stdout,
         EnterAlternateScreen,
         EnableBracketedPaste,
+        EnableFocusChange,
         EnableMouseCapture
     ) {
         let _ = crossterm::terminal::disable_raw_mode();
@@ -314,6 +316,7 @@ fn set_escape_hook() {
                 crossterm::cursor::SetCursorStyle::DefaultUserShape,
                 LeaveAlternateScreen,
                 DisableBracketedPaste,
+                DisableFocusChange,
                 DisableMouseCapture
             );
             disable_all_motion();
@@ -441,6 +444,7 @@ impl Screen {
             crossterm::cursor::SetCursorStyle::DefaultUserShape,
             LeaveAlternateScreen,
             DisableBracketedPaste,
+            DisableFocusChange,
             DisableMouseCapture
         );
         disable_all_motion();

@@ -261,6 +261,7 @@ mod tests {
                     model: "test",
                     name: None,
                     title: None,
+                    role: None,
                     created: 0,
                     spent: Default::default(),
                 },

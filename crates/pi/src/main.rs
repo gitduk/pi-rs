@@ -80,12 +80,29 @@ fn restart(
     Err(e).with_context(|| format!("cannot start {} — run `{again}`", launcher.display()))
 }
 
-// What a restart into this pi says it did, from the version it left.
-fn updated(from: Option<&str>) -> Option<String> {
+// What a restart into this pi says it did, from the version it left: the row
+// the person reads, and the note the model does. The note points at the
+// built-in skills, since a released pi carries no checkout to read a changelog
+// from.
+fn updated(from: Option<&str>) -> Option<(String, String)> {
     let now = env!("CARGO_PKG_VERSION");
     Some(match from? {
-        was if was == now => format!("restarted into a new build of v{now}"),
-        _ => format!("updated to v{now}"),
+        was if was == now => (
+            format!("restarted into a new build of v{now}"),
+            format!(
+                "pi was rebuilt as v{now}. What the `pi-usage` skill describes is how \
+                 this build behaves; anything remembered from the build before it may \
+                 no longer hold."
+            ),
+        ),
+        was => (
+            format!("updated to v{now}"),
+            format!(
+                "pi was updated from v{was} to v{now}. Read the `pi-usage` skill before \
+                 relying on how a command, file or tool behaved before; `pi-setup` \
+                 covers settings, providers and MCP."
+            ),
+        ),
     })
 }
 
@@ -214,6 +231,9 @@ async fn start(args: Arc<Args>, interactive: bool) -> Result<Start> {
     }
 
     let mut pinned = args.pinned();
+    pinned.role = pinned
+        .role
+        .or_else(|| prior.as_ref().and_then(|p| p.role.clone()));
     pinned.skills = ui::skills::builtins();
     let from_project = settings.project_sets("model").is_some();
     let resume_model = prior.as_ref().map(|p| p.model.as_str());
@@ -425,6 +445,7 @@ async fn interactive(start: Start, updated_from: Option<String>) -> Result<Ended
         created,
         name,
         title,
+        role: pinned.role.clone(),
         claim,
         kept,
         ..lane::Opening::new(Arc::new(ag), resolved, ctx, environment)

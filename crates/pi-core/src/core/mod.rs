@@ -22,6 +22,7 @@ pub mod memory;
 pub mod meter;
 mod models;
 mod net;
+pub mod peers;
 pub mod prompt;
 pub mod question;
 pub mod resolve;
@@ -31,6 +32,7 @@ pub mod shells;
 mod skill_paths;
 pub mod status;
 pub mod statusline;
+pub mod tell;
 pub mod title;
 pub mod tools;
 pub mod update;
@@ -275,7 +277,7 @@ impl Core {
     pub fn enable_services(&mut self, services: std::sync::Arc<crate::driver::services::Services>) {
         for lane in self.lanes.iter() {
             if let Some(ingress) = lane.ingress() {
-                services.bind(lane.id(), ingress);
+                services.bind(lane.id(), ingress, lane.role());
             }
         }
         self.services = Some(services);
@@ -457,6 +459,7 @@ impl Core {
             },
             Builtin::Rewind(id) => self.rewind_step(id.trim()),
             Builtin::Name(name) => self.name_step(name),
+            Builtin::Role(role) => self.role_step(role),
             Builtin::Compact(focus) => Step::Compact(Some(focus).filter(|f| !f.is_empty())),
             Builtin::ListModels => Step::Handled(self.model_listing()),
             Builtin::RefreshModels => {
@@ -498,6 +501,42 @@ impl Core {
         };
         // `/resume` reads its row off the file, so the name has to land
         // now; a run in flight has the session away and saves it later.
+        match self.save() {
+            Ok(()) => Step::Notice(said),
+            Err(e) => Step::Notice(notice([said, not_saved(&e)])),
+        }
+    }
+
+    // The role rides with the session it was given to: `/role` refiles this
+    // one and the next resume reads it back off the file.
+    fn role_step(&mut self, role: String) -> Step {
+        let role = role.trim();
+        // `new <role>` opens the tab the role needs; a bare name sets the one
+        // in front, which is what a cleared tab wants back.
+        let (fresh, role) = match role.split_once(char::is_whitespace) {
+            Some(("new", name)) => (true, name.trim()),
+            _ => (false, role),
+        };
+        if fresh {
+            if role.is_empty() {
+                return Step::Notice(notice(["/role new needs a name".to_string()]));
+            }
+            if let Err(e) = self.open_tab("") {
+                return Step::Notice(notice([e]));
+            }
+        }
+        let role = (!role.is_empty()).then(|| role.to_string());
+        let id = self.lane().id().to_string();
+        self.lane_mut().set_role(role.clone());
+        self.pinned.role = role.clone();
+        if let Some(services) = &self.services {
+            services.set_role(&id, role.as_deref());
+        }
+        let said = match role {
+            Some(role) => format!("{id} is now “{role}”"),
+            None => format!("{id} plays no role again"),
+        };
+        // A resume reads the role off the file, so it has to land now.
         match self.save() {
             Ok(()) => Step::Notice(said),
             Err(e) => Step::Notice(notice([said, not_saved(&e)])),
@@ -568,6 +607,7 @@ mod tests {
             prompt: "fix the flaky test".into(),
             name: None,
             title: None,
+            role: None,
             touched: 0,
             rounds: 1,
             bytes: 0,
@@ -620,6 +660,32 @@ mod tests {
         );
     }
 
+    // `/role` names the tab it is given to; `new` opens the tab the role needs,
+    // and a bare `/role` clears the one in front.
+    #[test]
+    fn a_role_lands_on_the_tab_it_was_given_to() {
+        let dir = tempfile::tempdir().unwrap();
+        let transport = std::sync::Arc::new(Recording::default());
+        let mut core = a_repl(dir.path(), transport, "model-a");
+
+        core.builtin(Builtin::Role("coder".into()));
+        assert_eq!(core.lanes.all().len(), 1, "a role opens no tab");
+        assert_eq!(core.lane().role().as_deref(), Some("coder"));
+
+        let before = core.lane().id().to_string();
+        core.builtin(Builtin::Role("new reviewer".into()));
+        assert_eq!(core.lanes.all().len(), 2, "`new` opens the tab it names");
+        assert_ne!(
+            core.lane().id(),
+            before.as_str(),
+            "the role landed on a new tab, not the old one"
+        );
+        assert_eq!(core.lane().role().as_deref(), Some("reviewer"));
+
+        core.builtin(Builtin::Role(String::new()));
+        assert_eq!(core.lane().role(), None, "a bare `/role` clears it");
+    }
+
     fn skill(name: &str, description: &str) -> Skill {
         Skill {
             name: name.to_string(),
@@ -647,6 +713,7 @@ mod tests {
                     model: "model-a",
                     name: None,
                     title: None,
+                    role: None,
                     created: 0,
                     spent: Default::default(),
                 },

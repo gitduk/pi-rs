@@ -72,6 +72,9 @@ pub enum Incoming {
         reason: String,
         #[serde(default)]
         key: Option<String>,
+        /// The `event` of the automatic input this line answers, if it answers one.
+        #[serde(default)]
+        reply_to: Option<String>,
     },
     Reply {
         #[serde(default)]
@@ -95,6 +98,9 @@ pub enum Incoming {
         to: Stream,
         #[serde(default)]
         cursor: Option<Cursor>,
+    },
+    Peers {
+        id: Id,
     },
     Status {
         #[serde(default)]
@@ -142,6 +148,7 @@ impl Incoming {
     pub fn id(&self) -> Option<&Id> {
         match self {
             Self::Initialize { id, .. } | Self::Info { id } | Self::Listen { id, .. } => Some(id),
+            Self::Peers { id } => Some(id),
             Self::Send { id, .. }
             | Self::Event { id, .. }
             | Self::Reply { id, .. }

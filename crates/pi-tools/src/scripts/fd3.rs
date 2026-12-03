@@ -32,6 +32,7 @@ const BACKGROUND_CAPABILITIES: &[&str] = &[
     "info",
     "send",
     "event",
+    "event:reply_to",
     "reply",
     "ask",
     "listen:session",
@@ -445,13 +446,14 @@ async fn handle_frame(
             source,
             reason,
             key,
+            reply_to,
         } => {
             let event = key
                 .filter(|k| !k.trim().is_empty())
                 .or_else(|| id.as_ref().map(ToString::to_string));
             let exec = execution.clone();
             let res = tokio::task::spawn_blocking(move || {
-                exec.channel().task(text, source, reason, event)
+                exec.channel().task(text, source, reason, event, reply_to)
             })
             .await
             .map_err(|e| e.to_string())
@@ -529,6 +531,12 @@ async fn handle_frame(
         },
         Incoming::Status { text } => execution.channel().status(text.unwrap_or_default()),
         Incoming::Stop {} => execution.channel().interrupt(),
+        // Peers are the machine's sessions; only a socket serving one knows them.
+        Incoming::Peers { id } => out.value(&wire::failure(
+            &id,
+            "frame",
+            "peers is served on a session socket, not fd 3",
+        )),
     }
 }
 

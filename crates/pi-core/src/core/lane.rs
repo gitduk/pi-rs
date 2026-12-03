@@ -99,6 +99,8 @@ struct Conversation {
     _claim: Option<Arc<session::Claim>>,
     // What the user calls this session, if anything.
     name: Arc<Mutex<Option<String>>>,
+    // The part this pi plays in a team, kept with the session it was given to.
+    role: Arc<Mutex<Option<String>>>,
     // What a model calls it, written from the first thing it was asked. The
     // user's name shows over it; without one, this is what a row shows.
     title: Arc<Mutex<Option<String>>>,
@@ -188,6 +190,7 @@ impl Conversation {
         created: u64,
         session: Option<Session>,
         name: Option<String>,
+        role: Option<String>,
         claim: Option<session::Claim>,
         kept: Option<pi_store::statusline::Shown>,
     ) -> Self {
@@ -204,6 +207,7 @@ impl Conversation {
             created,
             _claim: claim.map(Arc::new),
             name: Arc::new(Mutex::new(name)),
+            role: Arc::new(Mutex::new(role)),
             title: Arc::default(),
             unsaved: Arc::default(),
             filed: false,
@@ -236,6 +240,7 @@ pub(crate) struct Save {
     model: String,
     name: Arc<Mutex<Option<String>>>,
     title: Arc<Mutex<Option<String>>>,
+    role: Arc<Mutex<Option<String>>>,
     created: u64,
     unsaved: Arc<Mutex<Option<String>>>,
 }
@@ -250,6 +255,7 @@ impl Save {
             model: lane.model().into(),
             name: lane.talk.name.clone(),
             title: lane.talk.title.clone(),
+            role: lane.talk.role.clone(),
             created: lane.talk.created,
             unsaved: lane.talk.unsaved.clone(),
         }
@@ -271,11 +277,17 @@ impl Save {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .clone();
+        let role = self
+            .role
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone();
         let header = session::Header {
             id: &self.id,
             model: &self.model,
             name: name.as_deref(),
             title: title.as_deref(),
+            role: role.as_deref(),
             created: self.created,
             spent,
         };
@@ -503,6 +515,7 @@ pub struct Opening {
     pub created: u64,
     pub name: Option<String>,
     pub title: Option<String>,
+    pub role: Option<String>,
     /// The hold on `id`, when the opener already took it.
     pub claim: Option<session::Claim>,
     /// What `id`'s row last showed, for the lane that takes it up again.
@@ -525,6 +538,7 @@ impl Opening {
             id: String::new(),
             created: 0,
             name: None,
+            role: None,
             title: None,
             claim: None,
             kept: None,
@@ -556,6 +570,7 @@ impl Lane {
                 parts.created,
                 None,
                 parts.name,
+                parts.role,
                 parts.claim,
                 parts.kept,
             )
@@ -721,7 +736,7 @@ impl Lane {
             self.queue().clone(),
         );
         if let Some(services) = services {
-            services.bind(self.id(), ingress.clone());
+            services.bind(self.id(), ingress.clone(), self.role());
         }
         self.talk.ingress = Some(ingress);
     }
@@ -875,6 +890,23 @@ impl Lane {
     /// When this session began, in seconds since the epoch.
     pub fn created(&self) -> u64 {
         self.talk.created
+    }
+
+    /// The part this pi plays in a team, if a role was given.
+    pub fn role(&self) -> Option<String> {
+        self.talk
+            .role
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
+    }
+
+    pub fn set_role(&mut self, role: Option<String>) {
+        *self
+            .talk
+            .role
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = role;
     }
 
     /// What the user calls this session, if a name was given.
@@ -1209,11 +1241,13 @@ impl Core {
     pub(super) fn fresh_session(&mut self) {
         let id = session::new_id();
         let claim = self.store.claim(self.lane().root(), &id).ok();
+        let role = self.lane().role();
         self.becomes(Conversation::new(
             id,
             session::now(),
             Some(Session::default()),
             None,
+            role,
             claim,
             None,
         ));
@@ -1225,10 +1259,11 @@ impl Core {
         stored: Stored,
         claim: session::Claim,
     ) -> Result<Vec<String>, String> {
-        let (id, name, title, created) = (
+        let (id, name, title, role, created) = (
             stored.id.clone(),
             stored.name.clone(),
             stored.title.clone(),
+            stored.role.clone(),
             stored.created,
         );
         let messages = crate::execution::messages::Messages::load(
@@ -1244,6 +1279,7 @@ impl Core {
             created,
             Some(stored.into_session()),
             name,
+            role,
             Some(claim),
             kept,
         )

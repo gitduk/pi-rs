@@ -39,6 +39,8 @@ pub enum Builtin {
     Status,
     Context(String),
     Name(String),
+    // The part this pi plays on a machine full of them, or empty to drop it.
+    Role(String),
     // The session to switch to, or empty to list what there is.
     Resume(String),
     // The id of something said to go back to.
@@ -102,6 +104,7 @@ impl Intent {
                 | Builtin::Status
                 | Builtin::Context(_)
                 | Builtin::Name(_)
+                | Builtin::Role(_)
                 | Builtin::ListModels
                 | Builtin::Model(_)
                 | Builtin::RefreshModels

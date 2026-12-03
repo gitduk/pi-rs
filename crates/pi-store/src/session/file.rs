@@ -83,6 +83,8 @@ pub(super) struct Metadata {
     pub model: String,
     pub name: Option<String>,
     pub title: Option<String>,
+    #[serde(default)]
+    pub role: Option<String>,
     pub created: u64,
     pub spent: llm::Totals,
     pub parent: Option<String>,
@@ -414,6 +416,7 @@ pub(super) fn write(
         model: header.model.into(),
         name: header.name.map(str::to_owned),
         title: header.title.map(str::to_owned),
+        role: header.role.map(str::to_owned),
         created,
         spent: header.spent,
         parent: parent.map(str::to_owned),
@@ -456,6 +459,7 @@ pub fn read(at: &Location) -> Result<Stored> {
         created: metadata.created,
         name: metadata.name,
         title: metadata.title,
+        role: metadata.role,
         spent: metadata.spent,
         session,
     })

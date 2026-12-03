@@ -9,8 +9,60 @@ Releases before 3.0.0 are recorded in the commit history, not here.
 
 ## Unreleased
 
+### Added
+
+- `/role` is written to the session file as it changes: the metadata diff
+  skipped the field, so the role showed on the status line and `/resume` never
+  learned it.
+- `/role <name>` sets the role of the session in front, and `/role new <name>`
+  opens a tab already wearing it. `/role` alone drops the role in front.
+- A tab with a role is named by it: `coder`, `reviewer`, rather than the
+  branch or session name they all share. Tabs without one are named as before.
+- The status line draws the role of the session in front, not the one this pi
+  was last told: two tabs answered to different roles and the bar showed only
+  the last set.
+- The `/resume` list names a session's role first, `@coder …`, so four pi
+  sessions open on one machine can be told apart without opening them.
+- Only the person's own words name a session: a session opened by a program's
+  input used to be titled "automatic input" for good.
+- A restart now tells the model as well as the person: the row it always drew
+  stays out of the context, and a note beside it says the build changed and
+  points at the built-in `pi-usage` and `pi-setup` skills, so the model can
+  re-read how this build behaves instead of trusting the one before.
+- A session leaves a `<session>.json` beside its socket (session, workspace,
+  start time) and removes it when it goes, and the fd 3 protocol gains a
+  `peers` request that lists every session on this machine, oldest first. It is
+  served on a session socket only: on `fd 3` it is answered `frame`, since the
+  sessions a script may reach are the machine's, not its parent's.
+- The model gets a `peers` tool: the sessions running on this machine, with the
+  workspace each is open on and how long it has been up, marking the one it
+  runs in.
+- A session's meta now says whether its terminal has the person's attention and
+  when they last spoke there, so `peers` marks one session as the master: the
+  one spoken to last, focus breaking a tie. Each session also files the role its
+  pi was started with, `--role coder` and the like, a free name a team agrees on
+  rather than a setting pi reads; `peers` lists it, `tell` accepts it in place of
+  a session id when exactly one session answers to it, and the statusline has a
+  `role` field to draw it. `/role <text>` changes it while pi runs; `/role`
+  alone drops it. The role is written with the session, so a resume keeps it:
+  `--role` still wins over the file when both are given.
+- The model gets a `tell` tool: one notice passed to another session on this
+  machine, arriving as that session's automatic input and never as a command,
+  one-way. The receipt names the role that took it, `notified @coder (…)`. A
+  session that is not running cannot be reached, and a name that could step
+  outside the sessions directory is refused. The line names the sender as
+  `source` and the id it was filed under as `event`, so the receiver
+  answers with `tell` to that id, setting `reply_to` to that event; a chain of
+  `reply_to` values is the conversation across sessions. `event` frames take a
+  new optional `reply_to`, carried to the model beside `source` and `reason`.
+
 ### Fixed
 
+- One session may notify another only so many times a minute: past eight in a
+  minute the line is refused with `busy`, so two sessions answering each other
+  cannot spend the turn budget in a loop.
+- `tell` reaches the same session more than once: its two protocol frames used
+  constant ids, so a second line to one session was refused as a duplicate.
 - A tool run by hand with no arguments is described as "with no arguments" in
   the note the model reads, instead of quoting an empty `{}`.
 - The `pi-usage` files reference sends the model to `/edit` for where memory

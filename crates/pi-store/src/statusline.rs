@@ -383,6 +383,8 @@ pub enum Field {
     /// What the user calls the session, else the first thing it was asked;
     /// absent until one of the two exists.
     Session,
+    /// The part this pi plays in a team, from `--role`; absent without one.
+    Role,
     /// The checkout's directory name.
     Workspace,
     /// The checkout's branch.

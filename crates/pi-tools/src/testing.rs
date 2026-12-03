@@ -134,8 +134,9 @@ impl crate::runtime::channel::Channel for Handle {
         source: String,
         reason: String,
         event: Option<String>,
+        reply_to: Option<String>,
     ) -> Result<crate::runtime::channel::Receipt, String> {
-        let _ = event;
+        let _ = (event, reply_to);
         self.said
             .lock()
             .unwrap()

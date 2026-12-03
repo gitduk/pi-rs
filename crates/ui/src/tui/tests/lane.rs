@@ -73,7 +73,7 @@ async fn a_flash_does_not_follow_the_surface_to_another_lane() {
 }
 
 #[tokio::test]
-async fn a_restart_confirmation_survives_redraw_and_resume_without_entering_model_context() {
+async fn a_restart_confirmation_draws_once_and_its_note_reaches_the_model() {
     let dir = tempfile::tempdir().expect("a checkout");
     let mut tui = surface(dir.path());
     let mut session = agent::session::Session::default();
@@ -81,10 +81,13 @@ async fn a_restart_confirmation_survives_redraw_and_resume_without_entering_mode
     tui.core.lane_mut().return_session(session);
     tui.core.lane_mut().finish();
     tui.rebuild_front();
-    let context = tui.core.lane().session().unwrap().context();
+    let before = tui.core.lane().session().unwrap().context().len();
 
-    let line = "restarted into a new build of v2.8.8";
-    tui.restarted(line);
+    let line = (
+        "restarted into a new build of v2.8.8".to_string(),
+        "pi was rebuilt".to_string(),
+    );
+    tui.restarted(&line);
     assert!(tui.ui.flash.is_none());
     tui.ui.flash("another notice");
     let view = front_view(&mut tui.views, tui.core.lane());
@@ -95,7 +98,7 @@ async fn a_restart_confirmation_survives_redraw_and_resume_without_entering_mode
         (0..buf.area.width)
             .map(|x| buf[(x, y)].symbol())
             .collect::<String>()
-            .contains(line)
+            .contains(&line.0)
     }));
 
     tui.core.save_filed();
@@ -103,12 +106,25 @@ async fn a_restart_confirmation_survives_redraw_and_resume_without_entering_mode
     let path = tui.core.store.path_of(lane.root(), lane.id());
     let stored = pi_store::session::Store::read(&path).expect("the confirmation was saved");
     let session = stored.into_session();
-    assert_eq!(session.context(), context);
+    // The row is the person's; the note beside it is the model's. One may
+    // enter the context and the other must not.
+    let said = format!("{:?}", session.context());
+    assert!(said.contains(&line.1), "the note reaches the model: {said}");
+    assert!(
+        !said.contains(&line.0),
+        "the row stays out of the model's context: {said}"
+    );
+    assert!(said.contains("the earlier request"), "{said}");
+    assert_eq!(
+        session.context().len(),
+        before + 1,
+        "only the note is added"
+    );
     let view = front_view(&mut tui.views, tui.core.lane());
     tui.ui.rebuild(view, &session, dir.path());
     let rows = drawn_rows(view);
     assert!(rows.iter().any(|row| row.contains("the earlier request")));
-    assert_eq!(rows.iter().filter(|row| row.contains(line)).count(), 1);
+    assert_eq!(rows.iter().filter(|row| row.contains(&line.0)).count(), 1);
 }
 
 #[tokio::test]
@@ -116,9 +132,12 @@ async fn consecutive_restart_confirmations_fold_across_resume_and_live_updates()
     let dir = tempfile::tempdir().expect("a checkout");
     let mut tui = surface(dir.path());
     let mut session = agent::session::Session::default();
-    let line = "restarted into a new build of v2.8.8";
+    let line = (
+        "restarted into a new build of v2.8.8".to_string(),
+        "pi was rebuilt".to_string(),
+    );
     for _ in 0..2 {
-        session.push_notice(line);
+        session.push_notice(&line.0);
     }
     tui.core.lane_mut().return_session(session);
     tui.core.lane_mut().finish();
@@ -128,9 +147,11 @@ async fn consecutive_restart_confirmations_fold_across_resume_and_live_updates()
     assert_eq!(rows.len(), 1);
     assert!(rows[0].ends_with("×2"), "{rows:?}");
 
-    tui.restarted(line);
+    tui.restarted(&line);
     let entries = tui.core.lane().session().unwrap().entries().to_vec();
-    assert_eq!(entries.len(), 3, "every restart remains recorded");
+    // Two rows and one note: each restart files what the person reads and
+    // what the model does.
+    assert_eq!(entries.len(), 4, "every restart remains recorded");
     let view = front_view(&mut tui.views, tui.core.lane());
     tui.ui.adopt(view, &entries);
     let live = drawn_rows(view);

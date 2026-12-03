@@ -113,6 +113,13 @@ impl Ui {
                 }
                 return self.mouse(view, mouse);
             }
+            // The terminal reports the window losing or regaining the person's
+            // attention; nothing here reads a key, so it changes no view.
+            TermEvent::FocusGained | TermEvent::FocusLost => {
+                self.focused = matches!(event, TermEvent::FocusGained);
+                tracing::info!(target: "pi::focus", focused = self.focused, "terminal focus");
+                return Asked::Own(Deed::Nothing);
+            }
             // Windows reports both press and release; acting on both would
             // double every keystroke.
             TermEvent::Key(k) if k.kind != KeyEventKind::Release => {

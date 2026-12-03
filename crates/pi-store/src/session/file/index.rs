@@ -120,6 +120,7 @@ impl Index {
             model: start.model.clone(),
             name: start.name.clone(),
             title: start.title.clone(),
+            role: start.role.clone(),
             created: start.created,
             spent: start.spent.unwrap_or_default(),
             parent: start.parent.clone(),

@@ -11,11 +11,11 @@ use std::path::PathBuf;
 use std::process::Stdio;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use message::{Block, InputKind, Request, WireKind, WireMessage};
 use pi_tools::scripts::wire::{self, Id, Incoming, Stream as Listening};
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use tokio::io::AsyncWriteExt;
 use tokio::net::{UnixListener, UnixStream};
@@ -30,13 +30,19 @@ const LOCK_FD: i32 = 3;
 const HEAL: Duration = Duration::from_secs(60);
 // Detach a peer that stops draining its frames.
 const WRITE_TIMEOUT: Duration = Duration::from_secs(5);
+/// What one sender may hand one session, and over what span: two sessions
+/// answering each other every turn would otherwise spend the budget in a loop.
+const PAIR_WINDOW: Duration = Duration::from_secs(60);
+const PAIR_LIMIT: usize = 8;
 const SERVICE_CAPABILITIES: &[&str] = &[
     "initialize",
     "info",
     "send",
     "event",
+    "event:reply_to",
     "listen:session",
     "status",
+    "peers",
 ];
 
 /// The service side of pi: which services run, and what the sessions'
@@ -54,6 +60,8 @@ pub struct Services {
     next_slot: Arc<AtomicU64>,
     /// Services this pi started, reaped here so they leave no zombies.
     children: Mutex<Vec<Child>>,
+    /// How many lines each sender has handed each session lately.
+    pairs: Pairs,
 }
 
 struct Places {
@@ -68,6 +76,8 @@ struct Places {
 /// A session's socket, unlinked and stopped when pi leaves it.
 struct Socket {
     path: PathBuf,
+    /// What `peers` lists: written at bind, removed with the socket.
+    meta: PathBuf,
     accept: tokio::task::AbortHandle,
     conns: Arc<Mutex<Option<Vec<tokio::task::AbortHandle>>>>,
 }
@@ -81,7 +91,245 @@ impl Drop for Socket {
             }
         }
         let _ = std::fs::remove_file(&self.path);
+        let _ = std::fs::remove_file(&self.meta);
     }
+}
+
+/// One session on this machine another may reach: what `peers` returns.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Peer {
+    pub session: String,
+    pub workspace: PathBuf,
+    /// Unix seconds when the session bound its socket; orders the list.
+    pub started: u64,
+    /// The part this pi plays in a team, when it was given one.
+    #[serde(default)]
+    pub role: String,
+    /// Whether the terminal last said this session has the person's attention.
+    #[serde(default)]
+    pub focused: bool,
+    /// Unix seconds when the person last spoke here; `started` until they do.
+    #[serde(default)]
+    pub seen: u64,
+}
+
+/// Where each session puts its socket and its peer meta: the one place a
+/// session on this machine is announced, and the only place `peers` looks.
+pub(crate) fn sessions_dir() -> Option<PathBuf> {
+    std::env::var_os("XDG_RUNTIME_DIR")
+        .map(|dir| PathBuf::from(dir).join("pi").join("sessions"))
+        .or_else(|| pi_store::dir().map(|home| home.join("run").join("sessions")))
+}
+
+/// The path a session's socket takes, refusing a name that could step outside
+/// `dir`: a session name reaches here from a tool argument, not only from pi.
+fn socket_path(dir: &std::path::Path, session: &str) -> Option<PathBuf> {
+    let legal = !session.is_empty()
+        && !session.starts_with('.')
+        && !session.contains("..")
+        && session
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'));
+    legal.then(|| dir.join(format!("{session}.sock")))
+}
+
+/// Every session that holds a socket under `sessions`, oldest first.
+fn peers_in(sessions: &std::path::Path) -> Vec<Peer> {
+    let mut peers: Vec<Peer> = std::fs::read_dir(sessions)
+        .map(|entries| {
+            entries
+                .flatten()
+                .map(|entry| entry.path())
+                .collect::<Vec<_>>()
+        })
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|path| path.extension().is_some_and(|ext| ext == "json"))
+        .filter(|path| {
+            // Killed without unwinding, a session leaves its meta behind:
+            // a socket that is gone means it is not here.
+            let live = path.with_extension("sock").exists();
+            if !live {
+                let _ = std::fs::remove_file(path);
+            }
+            live
+        })
+        .filter_map(|path| std::fs::read_to_string(path).ok())
+        .filter_map(|text| serde_json::from_str(&text).ok())
+        .collect();
+    peers.sort_by(|a, b| {
+        a.started
+            .cmp(&b.started)
+            .then_with(|| a.session.cmp(&b.session))
+    });
+    peers
+}
+
+/// Every session that holds a socket on this machine, oldest first.
+pub(crate) fn peers() -> Vec<Peer> {
+    sessions_dir().map(|dir| peers_in(&dir)).unwrap_or_default()
+}
+
+/// How long one notice may take: connect, handshake, one event, its answer.
+const TELL: Duration = Duration::from_secs(5);
+
+/// Notify another session's socket of one event, returning what that session
+/// filed. The line arrives as an automatic input, never as a command.
+pub(crate) async fn tell(
+    session: &str,
+    text: &str,
+    source: &str,
+    reason: &str,
+    reply_to: Option<&str>,
+) -> Result<Handed, String> {
+    let dir = sessions_dir().ok_or_else(|| "no place holds this machine's sessions".to_string())?;
+    tell_in(&dir, session, text, source, reason, reply_to).await
+}
+
+/// What one notice left behind.
+pub(crate) struct Handed {
+    /// The workspace of the session that took the line.
+    pub workspace: PathBuf,
+    /// The message it filed.
+    pub message: String,
+    /// The value that session sees as `event`: a reply to this line names it
+    /// in `reply_to`.
+    pub thread: String,
+    /// Whether the `reply_to` this call carried reached that session.
+    pub answered: bool,
+}
+
+/// [`tell`] against `dir`, so a test can send a line without a real
+/// session directory.
+async fn tell_in(
+    dir: &std::path::Path,
+    session: &str,
+    text: &str,
+    source: &str,
+    reason: &str,
+    reply_to: Option<&str>,
+) -> Result<Handed, String> {
+    let sock = socket_path(dir, session).ok_or_else(|| {
+        format!("`{session}` is not a session id: a `peers` id looks like `1796283887-2485585-0`")
+    })?;
+    match tokio::time::timeout(TELL, notice(&sock, session, text, source, reason, reply_to)).await {
+        Ok(done) => done,
+        Err(_) => Err(format!(
+            "`{session}` did not answer within {} seconds",
+            TELL.as_secs()
+        )),
+    }
+}
+
+async fn notice(
+    sock: &std::path::Path,
+    session: &str,
+    text: &str,
+    source: &str,
+    reason: &str,
+    reply_to: Option<&str>,
+) -> Result<Handed, String> {
+    use tokio::io::AsyncWriteExt;
+
+    async fn say(
+        write: &mut tokio::net::unix::OwnedWriteHalf,
+        frame: &Value,
+    ) -> Result<(), String> {
+        let bytes = wire::encode(frame)?;
+        write
+            .write_all(&bytes)
+            .await
+            .map_err(|why| format!("write failed: {why}"))
+    }
+
+    fn opened(frame: &Value) -> Result<&Value, String> {
+        frame.get("result").ok_or_else(|| {
+            let code = frame["error"]["code"].as_str().unwrap_or("internal");
+            let why = frame["error"]["message"]
+                .as_str()
+                .unwrap_or("no reason given");
+            format!("{code}: {why}")
+        })
+    }
+
+    let stream = UnixStream::connect(sock)
+        .await
+        .map_err(|why| format!("no session `{session}` is running: {why}"))?;
+    let (read, mut write) = stream.into_split();
+    let mut frames = wire::Frames::new(read);
+    // One id per frame, never a constant: two lines to the same session would
+    // otherwise answer to the same message id and be refused as a conflict.
+    let handshake = crate::execution::messages::new_id().as_str().to_string();
+    say(
+        &mut write,
+        &json!({
+            "id": handshake,
+            "op": "initialize",
+            "protocol": wire::PROTOCOL,
+            "client": source,
+        }),
+    )
+    .await?;
+    let hello = frames.next().await?;
+    let hello = opened(&hello)?;
+    let workspace = hello["workspace"].as_str().unwrap_or_default().to_string();
+    // A pi from before this field rejects the frame outright, so a reply_to
+    // goes only to a peer that named it; the caller is told it was dropped.
+    let mut answered = reply_to;
+    if answered.is_some()
+        && !hello["capabilities"]
+            .as_array()
+            .is_some_and(|list| list.iter().any(|one| one == "event:reply_to"))
+    {
+        answered = None;
+    }
+    let thread = crate::execution::messages::new_id().as_str().to_string();
+    let mut said = json!({
+        "id": crate::execution::messages::new_id().as_str(),
+        "op": "event",
+        "text": text,
+        "source": source,
+        "reason": reason,
+        "key": thread,
+    });
+    if let Some(reply_to) = answered {
+        said["reply_to"] = json!(reply_to);
+    }
+    say(&mut write, &said).await?;
+    let filed = frames.next().await?;
+    let message = opened(&filed)?["message"]
+        .as_str()
+        .unwrap_or_default()
+        .to_string();
+    Ok(Handed {
+        workspace: PathBuf::from(workspace),
+        message,
+        thread,
+        answered: answered.is_some(),
+    })
+}
+
+/// One sender's recent lines to one session, by `(sender, session)`.
+type Pairs = Arc<Mutex<HashMap<(String, String), std::collections::VecDeque<Instant>>>>;
+
+/// Whether `sender` may hand `session` another line now, remembering this one.
+fn admits(pairs: &Pairs, sender: &str, session: &str) -> bool {
+    let now = Instant::now();
+    let mut pairs = pairs.lock().expect("lock poisoned");
+    let seen = pairs
+        .entry((sender.to_string(), session.to_string()))
+        .or_default();
+    while seen
+        .front()
+        .is_some_and(|at| now.duration_since(*at) > PAIR_WINDOW)
+    {
+        seen.pop_front();
+    }
+    if seen.len() >= PAIR_LIMIT {
+        return false;
+    }
+    seen.push_back(now);
+    true
 }
 
 /// One session's status slots: each live connection's latest text, by
@@ -98,6 +346,51 @@ impl Drop for Slot {
 }
 
 impl Services {
+    /// Refiling one session's role, for a `/role` that landed after its bind.
+    pub fn set_role(&self, session: &str, role: Option<&str>) {
+        let role = role.map(str::to_string).unwrap_or_default();
+        self.remark(session, |peer| peer.role = role);
+    }
+
+    /// Record whether the terminal says this session has the person's
+    /// attention: what a `peers` reader picks a master by.
+    pub fn set_focus(&self, session: &str, focused: bool) {
+        self.remark(session, |peer| peer.focused = focused);
+    }
+
+    /// Record that the person just spoke here.
+    pub fn touch(&self, session: &str) {
+        let at = agent::session::now();
+        self.remark(session, |peer| peer.seen = at);
+    }
+
+    /// Change one session's meta as it stands, replacing it whole: a reader
+    /// sees the old file or the new one, never a half-written line.
+    fn remark(&self, session: &str, change: impl FnOnce(&mut Peer)) {
+        let Some(places) = self.places.get() else {
+            return;
+        };
+        let Some(path) =
+            socket_path(&places.sessions, session).map(|sock| sock.with_extension("json"))
+        else {
+            return;
+        };
+        let Ok(text) = std::fs::read_to_string(&path) else {
+            return;
+        };
+        let Ok(mut peer) = serde_json::from_str::<Peer>(&text) else {
+            return;
+        };
+        change(&mut peer);
+        let Ok(bytes) = serde_json::to_vec(&peer) else {
+            return;
+        };
+        let temp = path.with_extension("json.tmp");
+        if std::fs::write(&temp, bytes).is_ok() && std::fs::rename(&temp, &path).is_err() {
+            let _ = std::fs::remove_file(&temp);
+        }
+    }
+
     /// The status texts this session's service connections last reported.
     pub fn statuses(&self, session: &str) -> Vec<String> {
         self.slots
@@ -123,10 +416,11 @@ impl Services {
             return;
         };
         let tools = home.join("tools");
+        let Some(sessions) = sessions_dir() else {
+            return;
+        };
         let places = Places {
-            sessions: std::env::var_os("XDG_RUNTIME_DIR")
-                .map(|dir| PathBuf::from(dir).join("pi").join("sessions"))
-                .unwrap_or_else(|| home.join("run").join("sessions")),
+            sessions,
             discover: pi_tools::scripts::Dir::new(tools.clone()),
             tools,
             locks: home.join("services"),
@@ -158,15 +452,40 @@ impl Services {
 
     /// Serve `session` from `ingress`: a socket the session's services
     /// connect to, whose frames become this session's inputs.
-    pub(crate) fn bind(&self, session: &str, ingress: Arc<Ingress>) {
+    pub(crate) fn bind(&self, session: &str, ingress: Arc<Ingress>, role: Option<String>) {
         let sessions = self.places.get().map(|places| places.sessions.clone());
         let Some(sessions) = sessions else {
             return;
         };
         let mut sockets = self.sockets.lock().expect("lock poisoned");
         sockets.remove(session);
-        let path = sessions.join(format!("{session}.sock"));
+        let Some(path) = socket_path(&sessions, session) else {
+            tracing::warn!(target: "pi::services", session, "session name cannot name a socket");
+            return;
+        };
+        let meta = path.with_extension("json");
         let _ = std::fs::remove_file(&path);
+        let started = agent::session::now();
+        let peer = Peer {
+            session: session.to_string(),
+            workspace: ingress.root.clone(),
+            started,
+            role: role.unwrap_or_default(),
+            // Until the terminal says otherwise: a session that never reports
+            // focus is still reachable, just never the master.
+            focused: false,
+            seen: started,
+        };
+        match serde_json::to_vec(&peer) {
+            Ok(bytes) => {
+                if let Err(why) = std::fs::write(&meta, bytes) {
+                    tracing::warn!(target: "pi::services", session, %why, "peer meta not written");
+                }
+            }
+            Err(why) => {
+                tracing::warn!(target: "pi::services", session, %why, "peer meta not encoded");
+            }
+        }
         let listener = match std::os::unix::net::UnixListener::bind(&path).and_then(|listener| {
             listener.set_nonblocking(true)?;
             UnixListener::from_std(listener)
@@ -174,6 +493,7 @@ impl Services {
             Ok(listener) => listener,
             Err(why) => {
                 let _ = std::fs::remove_file(&path);
+                let _ = std::fs::remove_file(&meta);
                 tracing::warn!(target: "pi::services", session, %why, "session socket not bound");
                 return;
             }
@@ -188,6 +508,8 @@ impl Services {
             .clone();
         let next_slot = self.next_slot.clone();
         let session_name = session.to_string();
+        let sessions_for_serve = sessions.clone();
+        let pairs_for_serve = self.pairs.clone();
         let conns = Arc::new(Mutex::new(Some(Vec::<tokio::task::AbortHandle>::new())));
         let accept_conns = conns.clone();
         let accept = tokio::spawn(async move {
@@ -202,6 +524,8 @@ impl Services {
                     ingress.clone(),
                     slots.clone(),
                     slot,
+                    sessions_for_serve.clone(),
+                    pairs_for_serve.clone(),
                 ))
                 .abort_handle();
                 let mut guard = accept_conns.lock().expect("lock poisoned");
@@ -219,6 +543,7 @@ impl Services {
             session.to_string(),
             Socket {
                 path,
+                meta,
                 accept,
                 conns,
             },
@@ -327,6 +652,8 @@ async fn serve(
     ingress: Arc<Ingress>,
     slots: Slots,
     slot: u64,
+    sessions: PathBuf,
+    pairs: Pairs,
 ) {
     let _guard = Slot(slots.clone(), slot);
     let (read, mut write) = stream.into_split();
@@ -350,6 +677,8 @@ async fn serve(
         ingress,
         slots,
         slot,
+        sessions,
+        pairs,
         nonce: crate::execution::messages::new_id(),
         client: String::new(),
         to,
@@ -371,6 +700,10 @@ struct Conn {
     ingress: Arc<Ingress>,
     slots: Slots,
     slot: u64,
+    /// The directory `peers` reads: every session's socket and meta live here.
+    sessions: PathBuf,
+    /// How many lines each sender has handed this session lately.
+    pairs: Pairs,
     nonce: message::MessageId,
     client: String,
     to: mpsc::Sender<Value>,
@@ -489,22 +822,33 @@ impl Conn {
                 source,
                 reason,
                 key,
+                reply_to,
             } => {
+                if !admits(&self.pairs, &source, &self.session) {
+                    return self
+                        .refuse(
+                            id.as_ref(),
+                            "busy",
+                            "too many lines from this sender; wait and try again",
+                        )
+                        .await;
+                }
                 let event = key
                     .filter(|k| !k.trim().is_empty())
                     .or_else(|| id.as_ref().map(ToString::to_string))
                     .unwrap_or_else(|| crate::execution::messages::new_id().as_str().to_string());
+                let mut said = json!({
+                    "source": source,
+                    "reason": reason,
+                    "event": event,
+                });
+                if let Some(reply_to) = reply_to.filter(|to| !to.trim().is_empty()) {
+                    said["reply_to"] = json!(reply_to);
+                }
                 self.submit_wire(
                     id.as_ref(),
                     WireKind::Request(Request::ToModel(InputKind::Automatic)),
-                    vec![
-                        Block::Text(text),
-                        Block::Data(json!({
-                            "source": source,
-                            "reason": reason,
-                            "event": event,
-                        })),
-                    ],
+                    vec![Block::Text(text), Block::Data(said)],
                 )
                 .await
             }
@@ -559,6 +903,16 @@ impl Conn {
                     "a service may not listen to questions",
                 ))
                 .await
+            }
+            Incoming::Peers { id } => {
+                let peers = peers_in(&self.sessions);
+                match serde_json::to_value(peers) {
+                    Ok(peers) => self.send(wire::reply(&id, json!({ "peers": peers }))).await,
+                    Err(why) => {
+                        self.send(wire::failure(&id, "internal", why.to_string()))
+                            .await
+                    }
+                }
             }
             Incoming::Status { text } => {
                 let mut guard = self.slots.lock().expect("lock poisoned");
@@ -681,7 +1035,12 @@ mod tests {
             messages,
             queue.clone(),
         ));
-        services.bind("svc-s1", ingress.clone());
+        services.bind("svc-s1", ingress.clone(), None);
+        let meta = dir.path().join("svc-s1.json");
+        assert!(
+            meta.exists(),
+            "bind must leave a peer meta beside the socket"
+        );
 
         let sock = dir.path().join("svc-s1.sock");
         let stream = UnixStream::connect(&sock).await.unwrap();
@@ -699,6 +1058,27 @@ mod tests {
 
         let info = exchange(&mut w, &mut r, json!({"id": 2, "op": "info"})).await;
         assert_eq!(info["result"]["busy"], false);
+
+        let peers = exchange(&mut w, &mut r, json!({"id": 4, "op": "peers"})).await;
+        assert_eq!(peers["result"]["peers"][0]["session"], "svc-s1");
+        assert_eq!(
+            peers["result"]["peers"][0]["workspace"],
+            dir.path().to_str().unwrap()
+        );
+
+        // A meta left by a killed session names no live socket, so it is not a peer.
+        let stale = dir.path().join("dead.json");
+        std::fs::write(
+            &stale,
+            json!({"session": "dead", "workspace": "/gone", "started": 0}).to_string(),
+        )
+        .unwrap();
+        let peers = exchange(&mut w, &mut r, json!({"id": 5, "op": "peers"})).await;
+        assert_eq!(peers["result"]["peers"].as_array().unwrap().len(), 1);
+        assert!(
+            !stale.exists(),
+            "a peer list drops the meta of a dead session"
+        );
 
         w.write_all(b"{\"op\":\"status\",\"text\":\"ok\"}\n")
             .await
@@ -729,6 +1109,51 @@ mod tests {
         .await;
         assert_eq!(retry["result"]["message"], msg_id);
         assert_eq!(queue.lock().len(), 1);
+        // A line handed over by another session lands once, as automatic input.
+        let handed = tell_in(
+            dir.path(),
+            "svc-s1",
+            "another session says hi",
+            "sender",
+            "cross-session",
+            None,
+        )
+        .await
+        .unwrap();
+        assert_eq!(handed.workspace, dir.path());
+        assert!(
+            !handed.message.is_empty(),
+            "a tell answers the message it filed"
+        );
+        assert!(
+            !handed.thread.is_empty(),
+            "a tell names the event a reply answers"
+        );
+        assert_eq!(
+            queue.lock().len(),
+            2,
+            "the handed line joins the queue once"
+        );
+
+        // A name that could step outside the sessions directory is refused.
+        assert!(
+            tell_in(dir.path(), "../escape", "x", "sender", "test", None)
+                .await
+                .is_err()
+        );
+
+        // One sender gets so many lines a minute; the next is refused, not queued.
+        let mut last = Value::Null;
+        for i in 0..=PAIR_LIMIT {
+            last = exchange(
+                &mut w,
+                &mut r,
+                json!({"id": format!("f{i}"), "op": "event", "text": format!("flood {i}"),
+                       "source": "flood", "reason": "test"}),
+            )
+            .await;
+        }
+        assert_eq!(last["error"]["code"], "busy");
 
         let info_busy = exchange(&mut w, &mut r, json!({"id": 3, "op": "info"})).await;
         assert_eq!(info_busy["result"]["busy"], true);
@@ -762,5 +1187,6 @@ mod tests {
             .unwrap();
         assert_eq!(bytes, 0, "unbind must close open service connections");
         assert!(!sock.exists());
+        assert!(!meta.exists(), "unbind must remove the peer meta");
     }
 }

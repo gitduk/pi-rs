@@ -28,6 +28,7 @@ with the same `id` (or `key`) and payload does not do the work twice.
 | `reply` | answered `{"accepted":true,"message":…}` | sent and let go |
 | `ask` | waited for: the answer comes back | put up; the pick becomes the person's next line |
 | `listen` | required, subscription | — |
+| `peers` | required, the sessions on this machine | — |
 | `status` | — | replaces the status text (`null` or `""` clears it) |
 | `stop` | — | stops the session's running turn |
 
@@ -42,7 +43,7 @@ with the same `id` (or `key`) and payload does not do the work twice.
     "mode": "background",
     "session": "…",
     "workspace": "/path/to/repo",
-    "capabilities": ["initialize", "info", "send", "event", "reply", "ask", "listen:session", "listen:questions", "status", "stop"]
+    "capabilities": ["initialize", "info", "send", "event", "event:reply_to", "reply", "ask", "listen:session", "listen:questions", "status", "stop"]
   }
 }
 ```
@@ -99,9 +100,17 @@ input and answers `{"accepted":true,"message":"…"}` right away.
 | `source` | yes | Non-empty producer identifier. |
 | `reason` | yes | Non-empty short reason why this event fired now. |
 | `key` | no | Idempotency key for `(source, key)` deduplication; defaults to `id` when omitted. |
+| `reply_to` | no | The `event` of the automatic input this line answers, if it answers one. |
 
 Admitted immediately as an automatic input; literal text, never parsed as host
 commands.
+
+The model reads four values beside the text: `source`, `reason`, `event` (the
+key this line was filed under) and, when it answers one, `reply_to`. A reply
+names the answered line's `event`, so a chain of `reply_to` values is the
+conversation across sessions. A build from before the field answers the
+capabilities without `event:reply_to` and would refuse the frame, so a sender
+that names it must check `capabilities` first.
 
 ### `reply` (`fd 3` `background` only)
 
@@ -151,6 +160,19 @@ session, and listening again replaces the subscription.
 `questions`: pi will put every question raised on this checkout to the script
 as an `ask` request, so it can relay it somewhere else and answer for the
 person. Questions still up when the subscription starts are replayed.
+
+### `peers`
+
+```json
+{"id":11,"op":"peers"}
+{"id":11,"result":{"peers":[{"session":"…","workspace":"/path/to/repo","started":1767225600}]}}
+```
+
+Every session on this machine that holds a socket, oldest first. Served on a
+session socket only: a `peers` on `fd 3` is answered `{"code":"frame"}`, since
+the sessions a script may reach are the machine's, not its parent's. A session
+appears while it runs and leaves with its socket, so the list is presence, not
+history.
 
 ### `status` and `stop`
 
@@ -224,10 +246,11 @@ A tool declaring `service = true` runs as one process per machine, started by
 pi itself rather than offered to the model. It holds the lock pi passes at
 `PI_SERVICE_LOCK_FD` for its lifetime — exit when `PI_SESSIONS_DIR` holds no
 session socket you can connect to — and connects to every socket there,
-speaking this protocol on each. `initialize`, `info`, `send`, `event`, `status`
-and `listen` to `session` work as above; what a `status` sets is drawn by the
-statusline's `services` field, not held on any execution's row. `reply`, `ask`,
-`listen` to `questions`, `more` and `note` are refused; `stop` is ignored.
+speaking this protocol on each. `initialize`, `info`, `send`, `event` (with
+`reply_to`), `peers`, `status` and `listen` to `session` work as above; what a
+`status` sets is drawn by the statusline's `services` field, not held on any
+execution's row. `reply`,
+`ask`, `listen` to `questions`, `more` and `note` are refused; `stop` is ignored.
 
 ## Lifecycle
 

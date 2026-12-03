@@ -37,6 +37,11 @@ pub struct Args {
     #[arg(long, value_name = "TEXT")]
     pub name: Option<String>,
 
+    /// The part this pi plays on a machine full of them: `coder`, `reviewer`,
+    /// `master`. A free name a team agrees on, not a setting pi interprets.
+    #[arg(long, value_name = "TEXT")]
+    pub role: Option<String>,
+
     /// Continue a saved session by id.
     #[arg(long, value_name = "ID")]
     pub resume: Option<String>,
@@ -121,6 +126,8 @@ pub fn restart(
 /// again over every reload, including the caller's built-in skills.
 #[derive(Debug, Clone, Default)]
 pub struct Pinned {
+    /// The part this pi plays in a team, written into each session's meta.
+    pub role: Option<String>,
     /// Built-in skills supplied by the caller, retained across reloads.
     pub skills: Vec<skills::Skill>,
     pub config: Option<String>,
@@ -138,6 +145,7 @@ impl Pinned {
     /// a field added here and not passed on fails to compile.
     pub fn args(&self) -> Vec<String> {
         let Self {
+            role,
             // The caller supplies these again at startup.
             skills: _,
             config,
@@ -154,6 +162,7 @@ impl Pinned {
         let mut pass = |flag: &str, value: Option<String>| {
             out.extend(value.map(|value| format!("{flag}={value}")));
         };
+        pass("--role", role.clone());
         pass("--config", config.clone());
         pass("--base-url", base_url.clone());
         pass("--context", context.map(|c| c.to_string()));
@@ -181,6 +190,7 @@ impl Args {
 
     pub fn pinned(&self) -> Pinned {
         Pinned {
+            role: self.role.clone(),
             skills: Vec::new(),
             config: self.config.clone(),
             base_url: self.base_url.clone(),

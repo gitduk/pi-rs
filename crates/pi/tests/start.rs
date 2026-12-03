@@ -296,6 +296,7 @@ fn a_large_reply_stores_only_final_messages() {
                 model: "local/m",
                 name: None,
                 title: None,
+                role: None,
                 created: 1,
                 spent: Default::default(),
             },
@@ -348,6 +349,7 @@ fn a_large_reply_stores_only_final_messages() {
                 model: &saved.model,
                 name: saved.name.as_deref(),
                 title: saved.title.as_deref(),
+                role: None,
                 created: saved.created,
                 spent: saved.spent,
             },
@@ -373,6 +375,7 @@ fn a_resumed_one_shot_is_filed_into_the_session_it_named() {
         model: "local/m",
         name: Some("kept"),
         title: None,
+        role: None,
         created: 42,
         spent: Default::default(),
     };
@@ -436,6 +439,7 @@ fn a_resumed_session_whose_model_is_gone_runs_on_the_configured_one() {
         model: "gone/m",
         name: None,
         title: None,
+        role: None,
         created: 42,
         spent: Default::default(),
     };

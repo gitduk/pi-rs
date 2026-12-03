@@ -269,6 +269,8 @@ pub fn resolve(
     let models = Arc::new(super::models::Models::new(config));
     let mut registry = pi_tools::builtin();
     registry.read(models.clone());
+    registry.offer(Arc::new(super::peers::Peers));
+    registry.offer(Arc::new(super::tell::Tell));
     // Read live, like the scripts: a skill written while pi runs can be loaded
     // on the next turn, and typed once `Core::refresh_skills` has seen it.
     let shelf_dirs = super::tools::dirs(root, "skills");

@@ -178,6 +178,9 @@ pub(super) struct Ui {
     // What the session's services last reported, drawn by the `services`
     // field of a statusline row.
     pub(super) services: Vec<String>,
+    // Whether the terminal says this window has the person's attention, from
+    // its focus reports: what a master among sessions is chosen by.
+    pub(super) focused: bool,
     // The front lane's tools, for slash commands; read only when needed,
     // since reading one re-stats the tools directory.
     pub(super) tools: Option<Arc<agent::Briefing>>,
@@ -312,6 +315,7 @@ impl Ui {
             background_focus: None,
             every_command: Vec::new(),
             services: Vec::new(),
+            focused: false,
             tools: None,
             prompt_blocks: Vec::new(),
             background_open: None,

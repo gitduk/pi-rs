@@ -139,8 +139,14 @@ impl Core {
         let (notices, reconfigured) = self.prepare_model_lane(at);
         // The question this session opened with is what a row names it by
         // until someone names it: the model gets one go at a better line, on
-        // the connection this turn ended up with.
-        if previous == 0 {
+        // the connection this turn ended up with. Only a person's own words
+        // count — a program's input names nothing, and a session opened by one
+        // would otherwise be called "automatic input" forever.
+        let asked_by_person = matches!(
+            input.message().kind(),
+            message::Kind::Request(message::Request::ToModel(message::InputKind::User))
+        );
+        if asked_by_person && previous == 0 {
             self.start_title(at, input.prompt().shown_text().to_owned());
         }
         let mut entries = self.lanes[at]

@@ -160,13 +160,15 @@ pub trait Channel: Send + Sync {
     fn result(&self, text: String);
     /// A line to submit, and what the model should know about it first.
     fn input(&self, text: String, note: String);
-    /// A machine's words: an automatic input carrying where it came from.
+    /// A machine's words: an automatic input carrying where it came from, and
+    /// the `event` it answers when it answers one.
     fn task(
         &self,
         text: String,
         source: String,
         reason: String,
         event: Option<String>,
+        reply_to: Option<String>,
     ) -> Result<Receipt, String>;
     /// The answer to a question the model asked, named by that message.
     fn respond(&self, to: message::MessageId, text: String, stop: bool) -> Result<Receipt, String>;

@@ -2097,17 +2097,19 @@ impl ::execution::channel::Channel for Handle {
         source: String,
         reason: String,
         event: Option<String>,
+        reply_to: Option<String>,
     ) -> Result<::execution::channel::Receipt, String> {
         let event =
             event.unwrap_or_else(|| crate::execution::messages::new_id().as_str().to_string());
+        let mut said = json!({
+            "source": source, "reason": reason, "event": event
+        });
+        if let Some(reply_to) = reply_to.filter(|to| !to.trim().is_empty()) {
+            said["reply_to"] = json!(reply_to);
+        }
         let wire = self.wire(
             message::WireKind::Request(message::Request::ToModel(message::InputKind::Automatic)),
-            vec![
-                message::Block::Text(text),
-                message::Block::Data(json!({
-                    "source": source, "reason": reason, "event": event
-                })),
-            ],
+            vec![message::Block::Text(text), message::Block::Data(said)],
         )?;
         self.message(wire)
     }
