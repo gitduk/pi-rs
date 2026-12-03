@@ -65,12 +65,6 @@ pub struct Resolved {
     pub shelf_seen: u64,
     /// Worth saying once, at startup and at each reload.
     pub notes: Vec<String>,
-    /// The instructions files folded into the system prompt, named as a person
-    /// would. Shown with what the run stands on rather than said as a note:
-    /// it is not news.
-    pub instructions: Vec<String>,
-    /// The memory files folded into the prompt, by path.
-    pub memory: Vec<String>,
     /// Whether the run reads memory, and so may write it.
     pub remembers: bool,
     /// The file that replaced the built-in system prompt, if one did.
@@ -403,14 +397,6 @@ pub fn resolve(
                 .to_str()
                 .is_some_and(|h| workspace.resolve(h, tool::Tier::Write).is_ok())
     });
-    let instruction_names = prompt_files
-        .instructions
-        .iter()
-        .map(|(p, _)| instructions::short(p, root))
-        .collect();
-    let memory_files = (prompt_files.memory.iter())
-        .map(|(name, _)| memory_path(name, root))
-        .collect();
     notes.extend(prompt_files.left_out(root));
     // Appended rather than sent as a message: standing instructions don't
     // change within a run, and the system prompt is what a provider caches.
@@ -467,8 +453,6 @@ pub fn resolve(
         shelf,
         shelf_seen,
         notes,
-        instructions: instruction_names,
-        memory: memory_files,
         remembers: !pinned.no_context_files,
         system: prompt_files.system_file.clone(),
         prompts: prompt_files

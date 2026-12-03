@@ -483,8 +483,6 @@ pub fn a_resolved(standing: &str) -> Arc<Resolved> {
         shelf: None,
         shelf_seen: 0,
         notes: Vec::new(),
-        instructions: Vec::new(),
-        memory: Vec::new(),
         remembers: false,
         system: None,
         prompts: Vec::new(),

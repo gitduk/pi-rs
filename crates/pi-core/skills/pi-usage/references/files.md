@@ -48,7 +48,7 @@ when it applies and what to do.
 Memory has a total limit of 16 KiB.
 pi refuses a change that would increase memory beyond this limit until the model
 combines or removes lines. The files are plain Markdown.
-`/status` lists their paths.
+`/edit` lists their paths.
 You can edit or delete them.
 Subagents and runs with `--tier read`, `--tier net`, or `--no-context-files`
 never write memory.

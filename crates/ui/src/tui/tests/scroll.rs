@@ -70,7 +70,6 @@ fn banner_height_tracks_wrapping_after_resizing() {
 
     let paint = Paint::new(true);
     let mut resolved = (*pi_core::core::lane::a_resolved("")).clone();
-    resolved.instructions = vec!["~/.pi/AGENTS.md".into()];
     resolved.project = vec![
         (
             "tools".into(),

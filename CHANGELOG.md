@@ -13,6 +13,8 @@ Releases before 3.0.0 are recorded in the commit history, not here.
 
 - A tool run by hand with no arguments is described as "with no arguments" in
   the note the model reads, instead of quoting an empty `{}`.
+- The `pi-usage` files reference sends the model to `/edit` for where memory
+  files are listed, instead of `/status`, which never listed them.
 
 ## 3.1.5 - 2026-12-02
 
