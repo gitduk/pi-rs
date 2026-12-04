@@ -76,12 +76,10 @@ pub(crate) struct Facts {
 pub(crate) struct Session {
     /// The id it is saved under.
     pub id: String,
-    /// What the user calls it, if anything.
-    pub name: Option<String>,
     /// The part this pi plays in a team, from `--role`.
     pub role: Option<String>,
-    /// What a row names it by: that name, else the title a model wrote from
-    /// the first thing it was asked, else that first thing.
+    /// What a row names it by: the title it goes by, else the first thing it
+    /// was asked.
     pub title: Option<String>,
     /// When it began, in seconds since the epoch.
     pub started: u64,
@@ -298,7 +296,6 @@ impl Facts {
     ) -> Self {
         let snapshot = snapshot(session, view);
         let spec = session.agent().spec();
-        let name = session.name();
         let work = view.state.work.as_ref();
         let (retry, outcome) = screen_of(work, view.state.outcome);
         let jobs = Jobs::of(executions);
@@ -328,7 +325,6 @@ impl Facts {
             session: Some(Session {
                 id: session.id().to_string(),
                 title: session.called().or_else(|| view.state.first_ask.clone()),
-                name,
                 role: session.role(),
                 started: session.created(),
                 workspace: session.root().to_string_lossy().into_owned(),

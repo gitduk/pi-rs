@@ -81,7 +81,6 @@ impl Location {
 pub(super) struct Metadata {
     pub workspace: String,
     pub model: String,
-    pub name: Option<String>,
     pub title: Option<String>,
     #[serde(default)]
     pub role: Option<String>,
@@ -414,7 +413,6 @@ pub(super) fn write(
     tx.state.metadata = Some(Metadata {
         workspace: workspace.to_string_lossy().into_owned(),
         model: header.model.into(),
-        name: header.name.map(str::to_owned),
         title: header.title.map(str::to_owned),
         role: header.role.map(str::to_owned),
         created,
@@ -457,7 +455,6 @@ pub fn read(at: &Location) -> Result<Stored> {
         workspace: metadata.workspace,
         model: metadata.model,
         created: metadata.created,
-        name: metadata.name,
         title: metadata.title,
         role: metadata.role,
         spent: metadata.spent,

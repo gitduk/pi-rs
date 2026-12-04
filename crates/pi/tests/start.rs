@@ -294,7 +294,6 @@ fn a_large_reply_stores_only_final_messages() {
             Header {
                 id: "greeting",
                 model: "local/m",
-                name: None,
                 title: None,
                 role: None,
                 created: 1,
@@ -347,7 +346,6 @@ fn a_large_reply_stores_only_final_messages() {
             Header {
                 id: "greeting",
                 model: &saved.model,
-                name: saved.name.as_deref(),
                 title: saved.title.as_deref(),
                 role: None,
                 created: saved.created,
@@ -373,8 +371,7 @@ fn a_resumed_one_shot_is_filed_into_the_session_it_named() {
     let header = Header {
         id: "s1",
         model: "local/m",
-        name: Some("kept"),
-        title: None,
+        title: Some("kept"),
         role: None,
         created: 42,
         spent: Default::default(),
@@ -386,7 +383,7 @@ fn a_resumed_one_shot_is_filed_into_the_session_it_named() {
     assert!(out.status.success(), "{}", said(&out));
     let stored = Store::read(&path).unwrap();
     assert_eq!(
-        (stored.id.as_str(), stored.created, stored.name.as_deref()),
+        (stored.id.as_str(), stored.created, stored.title.as_deref()),
         ("s1", 42, Some("kept"))
     );
     let prompts: Vec<_> = (stored.session.entries().iter())
@@ -401,9 +398,12 @@ fn a_resumed_one_shot_is_filed_into_the_session_it_named() {
             .any(|path| path.file_name().is_some_and(|name| name == "journal.jsonl"))
     );
 
-    let out = pi.run(&["--resume", "s1", "--name", "renamed", "more"]);
+    let out = pi.run(&["--resume", "s1", "--title", "renamed", "more"]);
     assert!(out.status.success(), "{}", said(&out));
-    assert_eq!(Store::read(&path).unwrap().name.as_deref(), Some("renamed"));
+    assert_eq!(
+        Store::read(&path).unwrap().title.as_deref(),
+        Some("renamed")
+    );
 
     for _ in 0..2 {
         let out = pi.run_with_env(&["--resume", "s1", "diagnose"], &[("PI_LOG", "debug")]);
@@ -437,7 +437,6 @@ fn a_resumed_session_whose_model_is_gone_runs_on_the_configured_one() {
     let header = Header {
         id: "s1",
         model: "gone/m",
-        name: None,
         title: None,
         role: None,
         created: 42,

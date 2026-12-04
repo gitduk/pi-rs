@@ -35,7 +35,7 @@ pub struct Args {
 
     /// Call this session something you will recognise later.
     #[arg(long, value_name = "TEXT")]
-    pub name: Option<String>,
+    pub title: Option<String>,
 
     /// The part this pi plays on a machine full of them: `coder`, `reviewer`,
     /// `master`. A free name a team agrees on, not a setting pi interprets.

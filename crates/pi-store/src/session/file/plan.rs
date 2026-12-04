@@ -60,7 +60,6 @@ fn header(at: &Location, tx: &Transaction, end: u64) -> Option<Record> {
         let metadata = tx.state.metadata.clone().unwrap_or_else(|| Metadata {
             workspace: String::new(),
             model: String::new(),
-            name: None,
             title: None,
             role: None,
             created: 0,

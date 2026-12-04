@@ -28,12 +28,9 @@ pub struct Stored {
     /// When the session began. Never rewritten on save — doing so would make
     /// it a last-touched time under a name that says otherwise.
     pub created: u64,
-    /// What the user calls this session. Ids are a timestamp and a pid, which
-    /// nobody recognises a week later.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub name: Option<String>,
-    /// What a model called it, written from the first thing it was asked: the
-    /// row's stand-in for a name nobody gave.
+    /// What this session is called: the word the user gave it, else the title
+    /// a model wrote from the first question. Ids are a timestamp and a pid,
+    /// which nobody recognises a week later.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub title: Option<String>,
     /// The part this pi played in a team, so a resume keeps its name.
@@ -51,7 +48,6 @@ pub struct Stored {
 pub struct Header<'a> {
     pub id: &'a str,
     pub model: &'a str,
-    pub name: Option<&'a str>,
     pub title: Option<&'a str>,
     pub role: Option<&'a str>,
     pub created: u64,
@@ -61,13 +57,12 @@ pub struct Header<'a> {
 }
 
 /// A saved session as the resume list and its completion see it: the id it is
-/// named by, the name the user gave it if any, the title a model wrote from
-/// the first question, and that question, which stands in for both.
+/// named by, the title it goes by if any, and the first question, which stands
+/// in when it has none.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ResumeChoice {
     pub id: String,
     pub prompt: String,
-    pub name: Option<String>,
     pub title: Option<String>,
     /// The part this pi played in a team, so a resume list tells them apart.
     pub role: Option<String>,
@@ -81,24 +76,17 @@ pub struct ResumeChoice {
 pub const RESUME_WIDTH: usize = 60;
 
 impl ResumeChoice {
-    /// What a row calls this session: the name the user gave it, else the
-    /// title a model wrote from the first question, else the question itself
-    /// — a first question stops meaning much once there are forty.
+    /// What a row calls this session: the title it goes by, else the question
+    /// itself — a first question stops meaning much once there are forty.
     ///
     /// Here, not at each surface, so a session reads the same way everywhere.
     pub fn label(&self) -> String {
         let prompt = self.prompt.trim();
         let called = self
-            .name
+            .title
             .as_deref()
             .map(str::trim)
-            .filter(|n| !n.is_empty())
-            .or_else(|| {
-                self.title
-                    .as_deref()
-                    .map(str::trim)
-                    .filter(|t| !t.is_empty())
-            });
+            .filter(|title| !title.is_empty());
         let body = match called {
             // Half the room at most, so a long name cannot crowd out the
             // question and leave the row saying nothing about the session.
@@ -501,7 +489,7 @@ impl Store {
                 Header {
                     id: at.session.as_str(),
                     model,
-                    name: Some("subagent"),
+
                     title: None,
                     role: None,
                     created,
@@ -639,7 +627,6 @@ impl Store {
                 Some(ResumeChoice {
                     id: state.session.as_str().into(),
                     prompt: metadata.prompt,
-                    name: metadata.name,
                     title: metadata.title,
                     role: metadata.role,
                     touched: metadata.touched,
@@ -718,12 +705,11 @@ mod tests {
     use llm::message::{AssistantContent, Message, ToolCall};
     use serde_json::json;
 
-    fn header<'a>(id: &'a str, model: &'a str, name: Option<&'a str>, created: u64) -> Header<'a> {
+    fn header<'a>(id: &'a str, model: &'a str, title: Option<&'a str>, created: u64) -> Header<'a> {
         Header {
             id,
             model,
-            name,
-            title: None,
+            title,
             role: None,
             created,
             spent: llm::Totals::default(),
@@ -738,11 +724,10 @@ mod tests {
     // line wide. Without a role it is the row it always was.
     #[test]
     fn a_row_says_the_role_before_anything_else() {
-        let row = |role: Option<&str>, name: Option<&str>, title: Option<&str>, prompt: &str| {
+        let row = |role: Option<&str>, title: Option<&str>, prompt: &str| {
             ResumeChoice {
                 id: "s1".into(),
                 prompt: prompt.into(),
-                name: name.map(str::to_string),
                 title: title.map(str::to_string),
                 role: role.map(str::to_string),
                 touched: 0,
@@ -762,7 +747,7 @@ mod tests {
             assert!(at < spoken, "`{role}` after the body in {row}");
         };
 
-        let coder = row(Some("coder"), Some("fix the flaky test"), None, "green");
+        let coder = row(Some("coder"), Some("fix the flaky test"), "green");
         assert!(crate::text::width(&coder) <= RESUME_WIDTH, "{coder}");
         mentions(&coder, "coder", "fix");
 
@@ -770,18 +755,15 @@ mod tests {
         let long = row(
             Some("reviewer-of-everything"),
             None,
-            None,
             &"a question that goes on and on ".repeat(4),
         );
         assert!(crate::text::width(&long) <= RESUME_WIDTH, "{long}");
         mentions(&long, "reviewer-of-everything", "a question");
 
-        // No role: the name, else the title, else the question.
-        let named = row(None, Some("fix"), Some("flaky test"), "make it green");
-        assert!(named.starts_with("fix"), "{named}");
-        let titled = row(None, None, Some("flaky test"), "make it green");
+        // No role: the title, else the question.
+        let titled = row(None, Some("flaky test"), "make it green");
         assert!(titled.starts_with("flaky test"), "{titled}");
-        let bare = row(None, None, None, "make it green");
+        let bare = row(None, None, "make it green");
         assert!(bare.starts_with("make it green"), "{bare}");
     }
 
@@ -1037,12 +1019,12 @@ mod tests {
         );
         let back = store.load("t1").unwrap();
         assert_eq!(back.model, "test-model");
-        assert_eq!(back.name.as_deref(), Some("the flaky test"));
+        assert_eq!(back.title.as_deref(), Some("the flaky test"));
         assert_eq!(back.into_session(), log);
 
         // Listing reads session metadata without rebuilding the conversation.
         let listed = store.choices(std::path::Path::new("/w"));
-        assert_eq!(listed[0].name.as_deref(), Some("the flaky test"));
+        assert_eq!(listed[0].title.as_deref(), Some("the flaky test"));
     }
 
     #[test]
@@ -1426,7 +1408,6 @@ mod file_tests {
         Header {
             id,
             model: "m",
-            name: None,
             title: None,
             role: None,
             created: 1,

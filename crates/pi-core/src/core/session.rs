@@ -97,13 +97,11 @@ struct SessionState {
     created: u64,
     // Keeps another pi from saving over this session while it is open here.
     _claim: Option<Arc<session::Claim>>,
-    // What the user calls this session, if anything.
-    name: Arc<Mutex<Option<String>>>,
+    // What this session is called: the word the user gave it (`/title`), else
+    // the title a model wrote from the first thing it was asked.
+    title: Arc<Mutex<Option<String>>>,
     // The part this pi plays in a team, kept with the session it was given to.
     role: Arc<Mutex<Option<String>>>,
-    // What a model calls it, written from the first thing it was asked. The
-    // user's name shows over it; without one, this is what a row shows.
-    title: Arc<Mutex<Option<String>>>,
     // What the run in flight has cost so far, seeded when a run
     // arms; the status lines read this run alone, `/status` the session.
     tally: Tally,
@@ -189,7 +187,7 @@ impl SessionState {
         id: String,
         created: u64,
         session: Option<Chat>,
-        name: Option<String>,
+        title: Option<String>,
         role: Option<String>,
         claim: Option<session::Claim>,
         kept: Option<pi_store::statusline::Shown>,
@@ -206,18 +204,11 @@ impl SessionState {
             id,
             created,
             _claim: claim.map(Arc::new),
-            name: Arc::new(Mutex::new(name)),
             role: Arc::new(Mutex::new(role)),
-            title: Arc::default(),
+            title: Arc::new(Mutex::new(title)),
             unsaved: Arc::default(),
             filed: false,
         }
-    }
-
-    // The title arrives with the session it belongs to, read off its file.
-    fn titled(mut self, title: Option<String>) -> Self {
-        self.title = Arc::new(Mutex::new(title));
-        self
     }
 }
 
@@ -238,7 +229,6 @@ pub(crate) struct Save {
     root: std::path::PathBuf,
     id: String,
     model: String,
-    name: Arc<Mutex<Option<String>>>,
     title: Arc<Mutex<Option<String>>>,
     role: Arc<Mutex<Option<String>>>,
     created: u64,
@@ -253,7 +243,6 @@ impl Save {
             root: session.root().to_path_buf(),
             id: session.state.id.clone(),
             model: session.model().into(),
-            name: session.state.name.clone(),
             title: session.state.title.clone(),
             role: session.state.role.clone(),
             created: session.state.created,
@@ -267,11 +256,6 @@ impl Save {
         messages: &crate::execution::messages::Snapshot,
         spent: Totals,
     ) -> anyhow::Result<()> {
-        let name = self
-            .name
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .clone();
         let title = self
             .title
             .lock()
@@ -285,7 +269,6 @@ impl Save {
         let header = session::Header {
             id: &self.id,
             model: &self.model,
-            name: name.as_deref(),
             title: title.as_deref(),
             role: role.as_deref(),
             created: self.created,
@@ -513,7 +496,6 @@ pub struct Opening {
     pub ctx: Ctx,
     pub id: String,
     pub created: u64,
-    pub name: Option<String>,
     pub title: Option<String>,
     pub role: Option<String>,
     /// The hold on `id`, when the opener already took it.
@@ -537,7 +519,6 @@ impl Opening {
             ctx,
             id: String::new(),
             created: 0,
-            name: None,
             role: None,
             title: None,
             claim: None,
@@ -569,12 +550,11 @@ impl Session {
                 parts.id,
                 parts.created,
                 None,
-                parts.name,
+                parts.title,
                 parts.role,
                 parts.claim,
                 parts.kept,
-            )
-            .titled(parts.title),
+            ),
             runner: Runner {
                 run: Run::Idle,
                 events,
@@ -909,30 +889,13 @@ impl Session {
             .unwrap_or_else(std::sync::PoisonError::into_inner) = role;
     }
 
-    /// What the user calls this session, if a name was given.
-    pub fn name(&self) -> Option<String> {
-        self.state
-            .name
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .clone()
-    }
-
-    pub fn set_name(&mut self, name: Option<String>) {
-        *self
-            .state
-            .name
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner) = name;
-    }
-
-    /// What a row calls this session: the name the user gave it, else the
+    /// What a row calls this session: the word the user gave it, else the
     /// title a model wrote from the first question.
     pub fn called(&self) -> Option<String> {
-        self.name().or_else(|| self.title())
+        self.title()
     }
 
-    /// What a model calls this session, when one has written a title.
+    /// What this session is called, when anyone has named it.
     pub fn title(&self) -> Option<String> {
         self.state
             .title
@@ -1254,16 +1217,15 @@ impl Core {
             None,
         ));
     }
-    // Take a stored transcript as the running one — entries, name and id.
+    // Take a stored transcript as the running one — entries, title and id.
     // Parting with what is being left is the caller's; they differ on when.
     fn adopt_session(
         &mut self,
         stored: Stored,
         claim: session::Claim,
     ) -> Result<Vec<String>, String> {
-        let (id, name, title, role, created) = (
+        let (id, title, role, created) = (
             stored.id.clone(),
-            stored.name.clone(),
             stored.title.clone(),
             stored.role.clone(),
             stored.created,
@@ -1280,27 +1242,26 @@ impl Core {
             id,
             created,
             Some(stored.into_session()),
-            name,
+            title,
             role,
             Some(claim),
             kept,
-        )
-        .titled(title);
+        );
         state.messages = messages;
         self.becomes(state);
         self.session().checkout.agent.meter.reset(spent);
-        // The id (timestamp+pid) is nothing to read; only a name — what the
-        // user called it — is worth a line.
+        // The id (timestamp+pid) is nothing to read; only a title is worth a
+        // line.
         Ok(
             match self
                 .session()
                 .state
-                .name
+                .title
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
                 .as_deref()
             {
-                Some(name) => vec![format!("resumed “{name}”")],
+                Some(title) => vec![format!("resumed “{title}”")],
                 None => Vec::new(),
             },
         )
@@ -1490,7 +1451,7 @@ impl Core {
         self.open_session(ws, self.sessions.front())?;
         self.fresh_session();
         if let Some(name) = name.map(str::trim).filter(|name| !name.is_empty()) {
-            self.session_mut().set_name(Some(name.to_string()));
+            self.session_mut().set_title(Some(name.to_string()));
             self.grant_role(Some(name.to_string()));
         }
         Ok(())
@@ -2191,7 +2152,7 @@ mod tests {
     // `/resume` reads a session's row off its file, so a name lands there at
     // once; a bare `/name` takes it away again.
     #[test]
-    fn a_name_is_filed_as_it_is_given_and_taken_back() {
+    fn a_title_is_filed_as_it_is_given_and_taken_back() {
         use crate::input::{Builtin, Intent, Step};
         let dir = tempfile::tempdir().unwrap();
         let mut core = a_repl(dir.path(), std::sync::Arc::new(Recording::default()), "m");
@@ -2199,19 +2160,19 @@ mod tests {
             let path = core
                 .store
                 .path_of(core.session().root(), core.session().id());
-            pi_store::session::Store::read(&path).unwrap().name
+            pi_store::session::Store::read(&path).unwrap().title
         };
 
-        let step = core.dispatch(Intent::Builtin(Builtin::Name("bug hunt".into())));
+        let step = core.dispatch(Intent::Builtin(Builtin::Title("bug hunt".into())));
         assert!(
             matches!(&step, Step::Notice(said) if said.contains("bug hunt")),
             "{step:?}"
         );
         assert_eq!(filed(&core).as_deref(), Some("bug hunt"));
 
-        let step = core.dispatch(Intent::Builtin(Builtin::Name(String::new())));
+        let step = core.dispatch(Intent::Builtin(Builtin::Title(String::new())));
         assert!(
-            matches!(&step, Step::Notice(said) if said.contains("unnamed")),
+            matches!(&step, Step::Notice(said) if said.contains("untitled")),
             "{step:?}"
         );
         assert_eq!(filed(&core), None);

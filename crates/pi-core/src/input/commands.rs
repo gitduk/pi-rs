@@ -146,10 +146,10 @@ pub(crate) const BUILTIN: &[Command] = &[
         |_, rest| Intent::Builtin(Builtin::Mv(rest)),
     ),
     Command::builtin(
-        "/name",
+        "/title",
         Args::optional("text", Values::Text),
         "call this session something you will recognise",
-        |_, rest| Intent::Builtin(Builtin::Name(rest)),
+        |_, rest| Intent::Builtin(Builtin::Title(rest)),
     ),
     Command::builtin(
         "/role",

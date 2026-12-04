@@ -285,7 +285,6 @@ async fn recovery_and_failure_are_settled_by_core_before_the_next_input() {
             pi_store::session::Header {
                 id: session.id(),
                 model: session.model(),
-                name: None,
                 title: None,
                 role: None,
                 created: 0,

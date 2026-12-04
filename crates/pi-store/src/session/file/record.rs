@@ -262,8 +262,6 @@ pub(in crate::session) struct Start {
     pub model: String,
     pub created: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub name: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub title: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub role: Option<String>,
@@ -452,7 +450,6 @@ impl Start {
             workspace: metadata.workspace.clone(),
             model: metadata.model.clone(),
             created: metadata.created,
-            name: metadata.name.clone(),
             title: metadata.title.clone(),
             role: metadata.role.clone(),
             parent: metadata.parent.clone(),

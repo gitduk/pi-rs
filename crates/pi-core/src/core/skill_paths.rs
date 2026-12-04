@@ -259,7 +259,6 @@ mod tests {
                 Header {
                     id: "path-skills",
                     model: "test",
-                    name: None,
                     title: None,
                     role: None,
                     created: 0,

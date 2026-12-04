@@ -633,7 +633,7 @@ impl Tui {
                     Some(role) => role,
                     None => branch.unwrap_or_else(|| session_name(session)),
                 };
-                (mark, base, session.name())
+                (mark, base, session.title())
             })
             .collect();
         if stale_branches {

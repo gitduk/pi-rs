@@ -38,7 +38,8 @@ pub enum Builtin {
     Help,
     Status,
     Context(String),
-    Name(String),
+    // The word this session goes by, or empty to drop it.
+    Title(String),
     // The part this pi plays on a machine full of them, or empty to drop it.
     Role(String),
     // The session to switch to, or empty to list what there is.
@@ -103,7 +104,7 @@ impl Intent {
                 Builtin::Help
                 | Builtin::Status
                 | Builtin::Context(_)
-                | Builtin::Name(_)
+                | Builtin::Title(_)
                 | Builtin::Role(_)
                 | Builtin::ListModels
                 | Builtin::Model(_)

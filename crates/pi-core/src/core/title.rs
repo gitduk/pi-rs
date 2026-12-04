@@ -33,7 +33,7 @@ impl Core {
     /// for a name it does not use.
     pub(crate) fn start_title(&mut self, at: usize, ask: String) {
         let session = self.sessions.at(at);
-        if !self.naming || session.name().is_some() || session.title().is_some() {
+        if !self.naming || session.title().is_some() {
             return;
         }
         if ask.trim().is_empty() {
@@ -79,9 +79,9 @@ impl Core {
         let Some(at) = self.position_of(titled.token) else {
             return;
         };
-        // The session has to hold the session that asked, and a name the user
+        // The session has to hold the session that asked, and a title the user
         // gave while the model was thinking is the one that stands.
-        if self.sessions[at].id() != titled.session || self.sessions[at].name().is_some() {
+        if self.sessions[at].id() != titled.session || self.sessions[at].title().is_some() {
             return;
         }
         self.sessions.at_mut(at).set_title(Some(titled.title));

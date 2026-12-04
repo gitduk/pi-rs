@@ -63,6 +63,12 @@ Releases before 3.0.0 are recorded in the commit history, not here.
 
 ### Changed
 
+- A session has one title, not a name and a title: `/title` sets it (was
+  `/name`), `--title` names it on the command line (was `--name`), and a model's
+  own title fills the same field only while it is empty. The resume list, the
+  status line and `/status` all read that one field, so there is no longer a
+  user name shown over a model title. Sessions filed by an earlier build keep
+  their model-written title; the name they may also carry is not read.
 - One concept, one word: what the code called a lane and the screen called a
   tab are now a session everywhere — `core::session`, the `Session` type, the
   `/session` command (was `/tab`), `--session` (was the hidden `--lane`), and

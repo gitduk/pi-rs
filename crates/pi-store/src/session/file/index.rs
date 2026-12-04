@@ -118,7 +118,7 @@ impl Index {
         self.state.metadata = Some(Metadata {
             workspace: start.workspace.clone(),
             model: start.model.clone(),
-            name: start.name.clone(),
+
             title: start.title.clone(),
             role: start.role.clone(),
             created: start.created,

@@ -191,8 +191,8 @@ struct Start {
     keeps: bool,
     id: String,
     claim: Option<session::Claim>,
-    name: Option<String>,
-    // What a model called it, when the session came back from disk.
+    // What this session is called: the user's `--title`, else the title it
+    // came back from disk with.
     title: Option<String>,
     created: u64,
     carried: agent::session::Session,
@@ -314,14 +314,12 @@ async fn start(args: Arc<Args>, interactive: bool) -> Result<Start> {
         }
     }
 
-    // An explicit --name renames a resumed session; otherwise it keeps its own.
-    let name = args
-        .name
+    // An explicit --title renames a resumed session; otherwise it keeps the
+    // one it was filed under.
+    let title = args
+        .title
         .clone()
-        .or_else(|| prior.as_ref().and_then(|p| p.name.clone()));
-    // A title is the row's own, so it rides with the session it was written
-    // for; the user's name, when there is one, is what shows instead.
-    let title = prior.as_ref().and_then(|p| p.title.clone());
+        .or_else(|| prior.as_ref().and_then(|p| p.title.clone()));
     let created = prior
         .as_ref()
         .map(|p| p.created)
@@ -340,7 +338,6 @@ async fn start(args: Arc<Args>, interactive: bool) -> Result<Start> {
         keeps,
         id,
         claim,
-        name,
         title,
         created,
         carried,
@@ -426,7 +423,6 @@ async fn interactive(start: Start, updated_from: Option<String>) -> Result<Ended
         keeps,
         id,
         claim,
-        name,
         title,
         created,
         carried,
@@ -444,7 +440,6 @@ async fn interactive(start: Start, updated_from: Option<String>) -> Result<Ended
     let mut first = open::Session::opened(open::Opening {
         id,
         created,
-        name,
         title,
         role: pinned.role.clone(),
         claim,
@@ -496,7 +491,6 @@ async fn once(start: Start, prompt: String) -> Result<Ended> {
         keeps,
         id,
         claim,
-        name,
         title,
         created,
         carried,
@@ -554,7 +548,6 @@ async fn once(start: Start, prompt: String) -> Result<Ended> {
     let mut first = open::Session::opened(open::Opening {
         id: id.clone(),
         created,
-        name: name.clone(),
         title,
         claim,
         ..open::Opening::new(

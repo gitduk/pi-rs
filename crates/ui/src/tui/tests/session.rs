@@ -460,7 +460,7 @@ fn the_bar_disambiguates_multiple_sessions_in_one_workspace() {
         .to_string_lossy()
         .into_owned();
     let mut second = running_session_as(dir.path(), "s2");
-    second.set_name(Some("very-long-session-name".into()));
+    second.set_title(Some("very-long-session-name".into()));
     let third = running_session_as(dir.path(), "s3");
     tui.core.sessions.push(second);
     tui.core.sessions.push(third);
@@ -1208,7 +1208,7 @@ fn a_now_intent_runs_with_the_transcript_a_run_has() {
             args: String::new(),
         },
         Intent::Builtin(Builtin::Status),
-        Intent::Builtin(Builtin::Name("n".into())),
+        Intent::Builtin(Builtin::Title("n".into())),
         Intent::Builtin(Builtin::ListModels),
         Intent::Builtin(Builtin::Resume(String::new())),
         Intent::Builtin(Builtin::Edit(String::new())),

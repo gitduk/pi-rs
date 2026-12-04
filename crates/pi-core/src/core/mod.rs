@@ -465,7 +465,7 @@ impl Core {
                 Err(why) => Step::Notice(why),
             },
             Builtin::Rewind(id) => self.rewind_step(id.trim()),
-            Builtin::Name(name) => self.name_step(name),
+            Builtin::Title(title) => self.title_step(title),
             Builtin::Role(role) => self.role_step(role),
             Builtin::Compact(focus) => Step::Compact(Some(focus).filter(|f| !f.is_empty())),
             Builtin::ListModels => Step::Handled(self.model_listing()),
@@ -497,17 +497,17 @@ impl Core {
         }
     }
 
-    fn name_step(&mut self, name: String) -> Step {
-        let said = if name.is_empty() {
-            self.session_mut().set_name(None);
-            format!("{} is unnamed again", self.session().id())
+    fn title_step(&mut self, title: String) -> Step {
+        let said = if title.is_empty() {
+            self.session_mut().set_title(None);
+            format!("{} is untitled again", self.session().id())
         } else {
-            let said = format!("{} is now “{name}”", self.session().id());
-            self.session_mut().set_name(Some(name));
+            let said = format!("{} is now “{title}”", self.session().id());
+            self.session_mut().set_title(Some(title));
             said
         };
-        // `/resume` reads its row off the file, so the name has to land
-        // now; a run in flight has the session away and saves it later.
+        // `/resume` reads its row off the file, so the title has to land now;
+        // a run in flight has the session away and saves it later.
         match self.save() {
             Ok(()) => Step::Notice(said),
             Err(e) => Step::Notice(notice([said, not_saved(&e)])),
@@ -640,7 +640,6 @@ mod tests {
         let one = [pi_store::session::ResumeChoice {
             id: "s1".into(),
             prompt: "fix the flaky test".into(),
-            name: None,
             title: None,
             role: None,
             touched: 0,
@@ -756,7 +755,6 @@ mod tests {
                 pi_store::session::Header {
                     id: "s2",
                     model: "model-a",
-                    name: None,
                     title: None,
                     role: None,
                     created: 0,
@@ -960,7 +958,7 @@ mod tests {
         let environment = super::environment::Environment::fixture(resolved.commands.clone());
         crate::core::session::Session::opened(crate::core::session::Opening {
             id: name.into(),
-            name: Some(name.to_string()),
+            title: Some(name.to_string()),
             ..crate::core::session::Opening::new(agent, resolved, tool::Ctx::new(ws), environment)
         })
     }

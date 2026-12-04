@@ -115,14 +115,14 @@ async fn a_model_run_saves_without_a_frontend_receiving_its_completion() {
     assert!(session.session().is_none());
     let task = tokio::spawn(opened.run.run());
     wire.entered.notified().await;
-    session.set_name(Some("renamed during execution".into()));
+    session.set_title(Some("renamed during execution".into()));
     wire.release.notify_one();
     let done = task.await.unwrap();
     assert_eq!(done.request, request);
     assert!(matches!(done.ended(), Ended::Done));
     let path = store.path_of(session.root(), session.id());
     let stored = pi_store::session::Store::read(&path).unwrap();
-    assert_eq!(stored.name.as_deref(), Some("renamed during execution"));
+    assert_eq!(stored.title.as_deref(), Some("renamed during execution"));
     assert!(
         stored
             .into_session()
@@ -258,7 +258,6 @@ async fn a_crashed_model_keeps_the_native_archive_and_saves_its_terminal_message
             pi_store::session::Header {
                 id: session.id(),
                 model: session.model(),
-                name: None,
                 title: None,
                 role: None,
                 created: 0,
