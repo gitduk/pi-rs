@@ -56,12 +56,12 @@ pub enum Run {
 }
 
 /// One checkout being worked in, in three parts that change at different
-/// times: the conversation is swapped whole on `/new` and `/resume`; the
-/// checkout and the runner change only through this type's own methods.
+/// times: the state is swapped whole on `/new` and `/resume`; the checkout
+/// and the runner change only through this type's own methods.
 pub struct Session {
     token: u64,
     checkout: Checkout,
-    talk: Conversation,
+    state: SessionState,
     runner: Runner,
 }
 
@@ -84,9 +84,9 @@ struct Checkout {
 // The session, and its newest compaction, as the prompt's files were read.
 pub(super) type ReadAt = (String, Option<EntryId>);
 
-// One session: replaced whole by `/new` and `/resume`, so nothing of the one
+// Everything `/new` and `/resume` replace whole, so nothing of the session
 // being left survives into the next.
-struct Conversation {
+struct SessionState {
     queue: crate::execution::queue::Queue,
     ingress: Option<Arc<crate::execution::ingress::Ingress>>,
     messages: crate::execution::messages::Messages,
@@ -179,7 +179,7 @@ impl Notes {
     }
 }
 
-impl Conversation {
+impl SessionState {
     // Held under another root now; the transcript and its figures stay.
     fn reclaim(&mut self, claim: Option<session::Claim>) {
         self._claim = claim.map(Arc::new);
@@ -248,16 +248,16 @@ pub(crate) struct Save {
 impl Save {
     pub(crate) fn of(session: &Session, store: &Store) -> Self {
         Self {
-            _claim: session.talk._claim.clone(),
+            _claim: session.state._claim.clone(),
             store: store.clone(),
             root: session.root().to_path_buf(),
-            id: session.talk.id.clone(),
+            id: session.state.id.clone(),
             model: session.model().into(),
-            name: session.talk.name.clone(),
-            title: session.talk.title.clone(),
-            role: session.talk.role.clone(),
-            created: session.talk.created,
-            unsaved: session.talk.unsaved.clone(),
+            name: session.state.name.clone(),
+            title: session.state.title.clone(),
+            role: session.state.role.clone(),
+            created: session.state.created,
+            unsaved: session.state.unsaved.clone(),
         }
     }
 
@@ -328,12 +328,12 @@ impl Save {
 
 impl Written {
     fn of(session: &Session, store: &Store) -> Option<Self> {
-        let chat = session.talk.transcript.home()?;
+        let chat = session.state.transcript.home()?;
         Some(Self {
             save: Save::of(session, store),
             session: chat.clone(),
             spent: session.spent(),
-            messages: session.talk.messages.snapshot(),
+            messages: session.state.messages.snapshot(),
         })
     }
 
@@ -565,7 +565,7 @@ impl Session {
                 ctx: parts.ctx,
                 read_at: None,
             },
-            talk: Conversation::new(
+            state: SessionState::new(
                 parts.id,
                 parts.created,
                 None,
@@ -738,12 +738,12 @@ impl Session {
         if let Some(services) = services {
             services.bind(self.id(), ingress.clone(), self.role());
         }
-        self.talk.ingress = Some(ingress);
+        self.state.ingress = Some(ingress);
     }
 
     /// The ingress background scripts and services submit through.
     pub(super) fn ingress(&self) -> Option<std::sync::Arc<crate::execution::ingress::Ingress>> {
-        self.talk.ingress.clone()
+        self.state.ingress.clone()
     }
 
     /// Replace what was decided where the agent holds none of it — the
@@ -756,12 +756,12 @@ impl Session {
     /// prompt's files were last read; the first look only marks where things
     /// stand. Marked again by `prompt_files_read`, once they were read.
     pub(super) fn prompt_files_due(&mut self) -> Option<ReadAt> {
-        let session = self.talk.transcript.home()?;
+        let session = self.state.transcript.home()?;
         let compacted = session.entries().iter().rev().find_map(|e| match e {
             agent::session::Entry::Compaction { id, .. } => Some(*id),
             _ => None,
         });
-        let now = (self.talk.id.clone(), compacted);
+        let now = (self.state.id.clone(), compacted);
         match &self.checkout.read_at {
             None => {
                 self.checkout.read_at = Some(now);
@@ -795,17 +795,17 @@ impl Session {
         started: Option<std::time::Duration>,
         queued: usize,
     ) -> Snapshot {
-        self.talk.tally.snapshot(model, started, queued)
+        self.state.tally.snapshot(model, started, queued)
     }
 
     /// The transcript is unavailable while an execution owns it.
     pub fn session(&self) -> Option<&Chat> {
-        self.talk.transcript.home()
+        self.state.transcript.home()
     }
 
     /// The ask nobody has answered, when a run left one open.
     pub fn last_ask(&self) -> Option<EntryId> {
-        self.talk.transcript.home().and_then(Chat::last_ask)
+        self.state.transcript.home().and_then(Chat::last_ask)
     }
 
     /// The checkout this session works in.
@@ -836,19 +836,19 @@ impl Session {
 
     /// Semantic interactions belonging to the current conversation.
     pub fn messages(&self) -> crate::execution::messages::Messages {
-        self.talk.messages.clone()
+        self.state.messages.clone()
     }
 
     /// Stop new input admission while preserving response and observation ports.
     pub(crate) fn close_inputs(&self) {
-        if let Some(ingress) = &self.talk.ingress {
+        if let Some(ingress) = &self.state.ingress {
             ingress.close();
         }
     }
 
     /// Pending operations submitted to this session.
     pub fn queue(&self) -> &crate::execution::queue::Queue {
-        &self.talk.queue
+        &self.state.queue
     }
 
     /// Stable identifier for this session.
@@ -884,17 +884,17 @@ impl Session {
 
     /// The id this session's session is saved under.
     pub fn id(&self) -> &str {
-        &self.talk.id
+        &self.state.id
     }
 
     /// When this session began, in seconds since the epoch.
     pub fn created(&self) -> u64 {
-        self.talk.created
+        self.state.created
     }
 
     /// The part this pi plays in a team, if a role was given.
     pub fn role(&self) -> Option<String> {
-        self.talk
+        self.state
             .role
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -903,7 +903,7 @@ impl Session {
 
     pub fn set_role(&mut self, role: Option<String>) {
         *self
-            .talk
+            .state
             .role
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner) = role;
@@ -911,7 +911,7 @@ impl Session {
 
     /// What the user calls this session, if a name was given.
     pub fn name(&self) -> Option<String> {
-        self.talk
+        self.state
             .name
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -920,7 +920,7 @@ impl Session {
 
     pub fn set_name(&mut self, name: Option<String>) {
         *self
-            .talk
+            .state
             .name
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner) = name;
@@ -934,7 +934,7 @@ impl Session {
 
     /// What a model calls this session, when one has written a title.
     pub fn title(&self) -> Option<String> {
-        self.talk
+        self.state
             .title
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -944,7 +944,7 @@ impl Session {
     /// Write what a model called this session, or drop it.
     pub fn set_title(&mut self, title: Option<String>) {
         *self
-            .talk
+            .state
             .title
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner) = title;
@@ -952,7 +952,7 @@ impl Session {
 
     /// Why the transcript on disk is behind this one, while it is.
     pub fn unsaved(&self) -> Option<String> {
-        self.talk
+        self.state
             .unsaved
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -961,13 +961,13 @@ impl Session {
 
     /// What the run in flight has cost, for the lines that say the run alone.
     pub fn tally(&self) -> &Tally {
-        &self.talk.tally
+        &self.state.tally
     }
 
     /// Count spend that was no run of its own past the row, so it adds to the
     /// session's total and to nothing the row attributes to a turn.
     pub fn pass_by_spend(&mut self) {
-        self.talk.tally.pass_by();
+        self.state.tally.pass_by();
     }
 
     /// What this session has spent, counted at the wire: its runs, its
@@ -979,20 +979,20 @@ impl Session {
     /// Fold an event into the tally. The loop's facts arrive here and nowhere
     /// else: what the meter cannot say of a run is only known from them.
     pub fn note(&mut self, event: &Event) {
-        self.talk.tally.on(event);
+        self.state.tally.on(event);
     }
 
     /// Start the run's count afresh, at the meter this session runs on.
     pub fn seed_meter(&mut self) {
-        self.talk.tally.seed(self.checkout.agent.meter.clone());
+        self.state.tally.seed(self.checkout.agent.meter.clone());
     }
 
     /// Lend the transcript to an execution for the length of its run.
     pub fn take_session(&mut self) -> Option<Chat> {
-        match std::mem::replace(&mut self.talk.transcript, Transcript::Lent(Arc::default())) {
+        match std::mem::replace(&mut self.state.transcript, Transcript::Lent(Arc::default())) {
             Transcript::Home(session) => Some(session),
             lent @ Transcript::Lent(_) => {
-                self.talk.transcript = lent;
+                self.state.transcript = lent;
                 None
             }
         }
@@ -1003,21 +1003,21 @@ impl Session {
     /// drawn — the transcript a rebuild reads has to hold the rows the screen
     /// was shown.
     pub fn return_session(&mut self, mut session: Chat) {
-        let Transcript::Lent(held) = &mut self.talk.transcript else {
+        let Transcript::Lent(held) = &mut self.state.transcript else {
             panic!("a session holds one transcript: a second would drop the first")
         };
         let held = std::mem::take(&mut *held.lock().unwrap());
         for held in held {
-            self.talk.filed = true;
+            self.state.filed = true;
             held.file(&mut session);
         }
-        self.talk.transcript = Transcript::Home(session);
+        self.state.transcript = Transcript::Home(session);
     }
 
     /// The notes held for the run that has the transcript; `None` while it
     /// is home, where a note is filed at once.
     pub fn notes(&self) -> Option<Notes> {
-        match &self.talk.transcript {
+        match &self.state.transcript {
             Transcript::Home(_) => None,
             Transcript::Lent(held) => Some(Notes(held.clone())),
         }
@@ -1045,9 +1045,9 @@ impl Session {
     }
 
     fn file(&mut self, entry: Held) -> Option<EntryId> {
-        match &mut self.talk.transcript {
+        match &mut self.state.transcript {
             Transcript::Home(session) => {
-                self.talk.filed = true;
+                self.state.filed = true;
                 Some(entry.file(session))
             }
             Transcript::Lent(held) => {
@@ -1062,7 +1062,7 @@ impl Session {
 #[cfg(any(test, feature = "testing"))]
 impl Session {
     pub fn held(&self) -> usize {
-        match &self.talk.transcript {
+        match &self.state.transcript {
             Transcript::Home(_) => 0,
             Transcript::Lent(held) => held.lock().unwrap().len(),
         }
@@ -1076,11 +1076,11 @@ impl Core {
             anyhow::ensure!(
                 !session.is_running()
                     && session.queue().is_empty()
-                    && session.talk.ingress.is_none(),
+                    && session.state.ingress.is_none(),
                 "cannot restore message history after serving starts"
             );
             let path = self.store.path_of(session.root(), session.id());
-            session.talk.messages = crate::execution::messages::Messages::load(
+            session.state.messages = crate::execution::messages::Messages::load(
                 message::SessionId::new(session.id().to_owned())?,
                 &path,
             )?;
@@ -1142,7 +1142,7 @@ impl Core {
     fn written_at(&mut self, at: usize) -> Option<Written> {
         let session = self.sessions.all_mut().get_mut(at)?;
         let written = Written::of(session, &self.store)?;
-        session.talk.filed = false;
+        session.state.filed = false;
         Some(written)
     }
     /// Save every session holding rows filed since its last save; one nothing
@@ -1152,7 +1152,7 @@ impl Core {
     /// or the session is leaving, and nothing after it can retry.
     pub fn save_filed(&mut self) {
         for at in 0..self.sessions.len() {
-            if self.sessions[at].talk.filed {
+            if self.sessions[at].state.filed {
                 let _ = self.save_session(at);
             }
         }
@@ -1166,7 +1166,7 @@ impl Core {
     pub fn rewind_to(&mut self, entry: agent::session::EntryId) -> (Rewound, anyhow::Result<()>) {
         // A rewind is refused while a run has the transcript, so this is the
         // idle path; without it there is nothing to go back through.
-        let Some(session) = self.session_mut().talk.transcript.home_mut() else {
+        let Some(session) = self.session_mut().state.transcript.home_mut() else {
             return (Rewound::Nothing, Ok(()));
         };
         let unsent = session.unsent_text(entry);
@@ -1185,14 +1185,14 @@ impl Core {
         (outcome, saved)
     }
     // Replace the conversation and spill namespace together.
-    fn becomes(&mut self, talk: Conversation) {
+    fn becomes(&mut self, state: SessionState) {
         let old_id = self.session().id().to_owned();
         if let Some(services) = &self.services {
             services.unbind(&old_id);
         }
         let session = self.session_mut();
         session.close_inputs();
-        session.talk = talk;
+        session.state = state;
         // The old session's views are not the new one's, and binding only adds
         // the views a session left: drop these before it reads back its own.
         session.checkout.ctx.viewed = Default::default();
@@ -1200,7 +1200,7 @@ impl Core {
             .checkout
             .ctx
             .clone()
-            .with_session(&session.talk.id, pi_store::spill_root());
+            .with_session(&session.state.id, pi_store::spill_root());
         let resolved = self.session().resolved().clone();
         let archive = self.archive(self.session().root().to_path_buf());
         let retry = resolved.retry;
@@ -1218,11 +1218,11 @@ impl Core {
     // one with nothing filed since its last save has nothing to keep; a run
     // in flight saves its own.
     pub(super) fn leave(&mut self, what: &str) -> Result<(), String> {
-        let talk = &self.session().talk;
-        let keep = talk
+        let state = &self.session().state;
+        let keep = state
             .transcript
             .home()
-            .is_some_and(|s| talk.filed || !s.is_empty());
+            .is_some_and(|s| state.filed || !s.is_empty());
         if !keep {
             return Ok(());
         }
@@ -1244,7 +1244,7 @@ impl Core {
         let id = session::new_id();
         let claim = self.store.claim(self.session().root(), &id).ok();
         let role = self.session().role();
-        self.becomes(Conversation::new(
+        self.becomes(SessionState::new(
             id,
             session::now(),
             Some(Chat::default()),
@@ -1276,7 +1276,7 @@ impl Core {
         let spent = stored.spent;
         let kept =
             pi_store::statusline::Shown::read(&self.store.session_dir(self.session().root(), &id));
-        let mut talk = Conversation::new(
+        let mut state = SessionState::new(
             id,
             created,
             Some(stored.into_session()),
@@ -1286,15 +1286,15 @@ impl Core {
             kept,
         )
         .titled(title);
-        talk.messages = messages;
-        self.becomes(talk);
+        state.messages = messages;
+        self.becomes(state);
         self.session().checkout.agent.meter.reset(spent);
         // The id (timestamp+pid) is nothing to read; only a name — what the
         // user called it — is worth a line.
         Ok(
             match self
                 .session()
-                .talk
+                .state
                 .name
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -1338,7 +1338,7 @@ impl Core {
         let locks = self.file_locks_at(&to);
         let mut said = self.adopt(config, ws, Some(settings), None)?;
         // Built, not kept: a `Ctx`'s tables key on absolute paths in one tree.
-        let id = self.session().talk.id.clone();
+        let id = self.session().state.id.clone();
         let ws = self.session().ctx().workspace.clone();
         let mut ctx = Ctx::new(ws).with_session(&id, pi_store::spill_root());
         if let Some(locks) = locks {
@@ -1349,7 +1349,7 @@ impl Core {
         // The record follows under the same id, with its artifacts and children.
         let messages = self.session().messages();
         let previous_archive = messages.detach_archive();
-        self.session_mut().talk.reclaim(None);
+        self.session_mut().state.reclaim(None);
         let claim = if self.store.filed(&from, &id) {
             match self.store.relocate(&to, &id) {
                 Ok(claim) => Some(claim),
@@ -1362,7 +1362,7 @@ impl Core {
         } else {
             self.store.claim(&to, &id).ok()
         };
-        self.session_mut().talk.reclaim(claim);
+        self.session_mut().state.reclaim(claim);
         if let Some(previous) = previous_archive {
             let moved = self.store.path_of(&to, &id);
             let path = if moved.exists() { &moved } else { &previous };
@@ -1669,7 +1669,7 @@ impl Core {
     pub(super) fn resume(&mut self, id: &str) -> Result<Vec<String>, String> {
         // Same id is normally a no-op (else totals would zero); unless the
         // transcript itself is gone (a panicked execution), which must be reported.
-        if id == self.session().talk.id {
+        if id == self.session().state.id {
             if self.session().session().is_none() {
                 return Err(
                     "this session's transcript is gone — /new starts a session here".to_string(),
@@ -1740,7 +1740,7 @@ mod tests {
         let id = core.session().id().to_string();
         let store = core.store.clone();
         core.session_mut()
-            .talk
+            .state
             .reclaim(Some(store.claim(dir.path(), &id).unwrap()));
         let save = super::Save::of(core.session(), &store);
         drop(core);
@@ -1801,7 +1801,7 @@ mod tests {
 
         core.sessions.show(0);
         core.save().unwrap();
-        let left = core.session().talk.id.clone();
+        let left = core.session().state.id.clone();
         core.fresh_session();
         assert_eq!(core.session().spent(), agent::Totals::default());
 
@@ -2147,7 +2147,7 @@ mod tests {
         use llm::message::{AssistantContent, Text};
         let dir = tempfile::tempdir().unwrap();
         let mut core = a_repl(dir.path(), std::sync::Arc::new(Recording::default()), "m");
-        let session = core.session_mut().talk.transcript.home_mut().unwrap();
+        let session = core.session_mut().state.transcript.home_mut().unwrap();
         let first = session.prompt("first");
         let reply =
             session.push_assistant(vec![AssistantContent::Text(Text { text: "ok".into() })]);
