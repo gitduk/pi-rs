@@ -4,7 +4,7 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 rust-version.workspace = true
-description = "pi's session state and inputs: lanes, commands, drivers"
+description = "pi's session state and inputs: sessions, commands, drivers"
 
 [dependencies]
 execution.workspace = true
@@ -35,5 +35,5 @@ libc = "0.2"
 tempfile = "3"
 
 [features]
-# Fixtures the surface's tests build lanes from.
+# Fixtures the surface's tests build sessions from.
 testing = []

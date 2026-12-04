@@ -5,7 +5,7 @@ use pi_store::keys::Mode;
 use super::harness::*;
 use crate::tui::{Asked, Deed, TermEvent, View};
 
-// What the lane is handed once the checkout's command has ended. Polled,
+// What the session is handed once the checkout's command has ended. Polled,
 // since nothing in a run waits on one command to finish.
 async fn said_by(table: &pi_core::driver::background::Table, root: &std::path::Path) -> String {
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
@@ -39,9 +39,9 @@ fn deed(asked: Asked) -> Deed {
 }
 
 fn press(tui: &mut crate::tui::Tui, key: TermEvent) -> Asked {
-    let token = tui.core.lane().token();
+    let token = tui.core.session().token();
     tui.ui.key(
-        tui.core.lane(),
+        tui.core.session(),
         crate::tui::view_at(&mut tui.views, token),
         key,
         true,
@@ -69,7 +69,7 @@ async fn named_scripts_use_bash_background_with_original_input_and_environment()
     let script = scripts.tools().pop().unwrap();
     let ctx = tool::Ctx::new(tool::Workspace::new(dir.path()).unwrap());
     let mut ui = test_ui(160, 24);
-    let lane = running_lane(dir.path());
+    let session = running_session(dir.path());
     let mut view = View::default();
 
     for args in [
@@ -113,7 +113,7 @@ async fn named_scripts_use_bash_background_with_original_input_and_environment()
         if !ui.jobs_open {
             ui.toggle_jobs();
         }
-        ui.flush(&lane, &mut view);
+        ui.flush(&session, &mut view);
         let buffer = ui.screen.test_buffer();
         let area = ui.regions.executions;
         let rows: Vec<String> = (area.y..area.bottom())
@@ -341,7 +341,7 @@ async fn background_commands_share_shell_colours_and_keep_status_muted() {
 #[test]
 fn normal_keys_move_from_the_draft_through_commands_and_back() {
     let mut ui = vim_ui();
-    let (_dir, lane) = a_running_lane();
+    let (_dir, session) = a_running_session();
     let mut view = View::default();
     ui.sync_background(background(&[6, 26, 30]));
     ui.vim = Some(Mode::Normal);
@@ -349,36 +349,36 @@ fn normal_keys_move_from_the_draft_through_commands_and_back() {
     ui.editor.left();
     let caret = ui.editor.view(&ui.paint, 80).1;
 
-    ui.key(&lane, &mut view, ctrl('k'), true);
+    ui.key(&session, &mut view, ctrl('k'), true);
     assert_eq!(ui.background_focus, Some(30));
     assert_eq!(
-        deed(ui.key(&lane, &mut view, typed('x'), true)),
+        deed(ui.key(&session, &mut view, typed('x'), true)),
         Deed::StopCommands(vec![30])
     );
     assert_eq!(
-        deed(ui.key(&lane, &mut view, typed('r'), true)),
+        deed(ui.key(&session, &mut view, typed('r'), true)),
         Deed::RestartCommands(vec![30])
     );
     assert_eq!(
-        deed(ui.key(&lane, &mut view, typed('X'), true)),
+        deed(ui.key(&session, &mut view, typed('X'), true)),
         Deed::StopCommands(Vec::new())
     );
     assert!(matches!(
-        ui.key(&lane, &mut view, key(KeyCode::Enter), true),
+        ui.key(&session, &mut view, key(KeyCode::Enter), true),
         Asked::Own(Deed::ToggleCommand(30))
     ));
     for expected in [26, 6, 6] {
-        ui.key(&lane, &mut view, ctrl('k'), true);
+        ui.key(&session, &mut view, ctrl('k'), true);
         assert_eq!(ui.background_focus, Some(expected));
     }
     for expected in [Some(26), Some(30), None] {
-        ui.key(&lane, &mut view, ctrl('j'), true);
+        ui.key(&session, &mut view, ctrl('j'), true);
         assert_eq!(ui.background_focus, expected);
     }
-    ui.key(&lane, &mut view, ctrl('k'), true);
+    ui.key(&session, &mut view, ctrl('k'), true);
     assert!(
         matches!(
-            ui.key(&lane, &mut view, key(KeyCode::Esc), true),
+            ui.key(&session, &mut view, key(KeyCode::Esc), true),
             Asked::Own(Deed::Nothing)
         ),
         "esc returns focus without interrupting the run"
@@ -392,12 +392,12 @@ fn normal_keys_move_from_the_draft_through_commands_and_back() {
 #[test]
 fn focus_tracks_ids_and_keeps_stopped_rows_available_for_restart() {
     let mut ui = vim_ui();
-    let (_dir, lane) = a_running_lane();
+    let (_dir, session) = a_running_session();
     let mut view = View::default();
     ui.sync_background(background(&[6, 26, 30]));
     ui.vim = Some(Mode::Normal);
-    ui.key(&lane, &mut view, ctrl('k'), false);
-    ui.key(&lane, &mut view, ctrl('k'), false);
+    ui.key(&session, &mut view, ctrl('k'), false);
+    ui.key(&session, &mut view, ctrl('k'), false);
     assert_eq!(ui.background_focus, Some(26));
     let mut changed = background(&[26, 30, 99]);
     changed[0].state = State::Stopped;
@@ -409,13 +409,13 @@ fn focus_tracks_ids_and_keeps_stopped_rows_available_for_restart() {
     );
     assert_eq!(ui.executions[0].state, State::Stopped);
     assert_eq!(
-        deed(ui.key(&lane, &mut view, typed('r'), false)),
+        deed(ui.key(&session, &mut view, typed('r'), false)),
         Deed::RestartCommands(vec![26])
     );
 
-    ui.key(&lane, &mut view, key(KeyCode::Esc), false);
+    ui.key(&session, &mut view, key(KeyCode::Esc), false);
     assert!(ui.executions.iter().all(|j| j.state == State::Running));
-    ui.key(&lane, &mut view, ctrl('k'), false);
+    ui.key(&session, &mut view, ctrl('k'), false);
     assert_eq!(ui.background_focus, Some(99));
     ui.sync_background(background(&[30]));
     assert_eq!(
@@ -433,7 +433,7 @@ fn insert_mode_menus_and_pages_keep_their_keys() {
     use pi_core::core::question::Question;
 
     let mut ui = vim_ui();
-    let (_dir, lane) = a_running_lane();
+    let (_dir, session) = a_running_session();
     let mut view = View::default();
     ui.sync_background(background(&[6]));
     ui.vim = Some(Mode::Normal);
@@ -450,7 +450,7 @@ fn insert_mode_menus_and_pages_keep_their_keys() {
     .unwrap();
     q.id = 1;
     ui.sync_questions(vec![q]);
-    ui.key(&lane, &mut view, ctrl('k'), false);
+    ui.key(&session, &mut view, ctrl('k'), false);
     assert_eq!(
         ui.background_focus, None,
         "question options take precedence"
@@ -458,26 +458,26 @@ fn insert_mode_menus_and_pages_keep_their_keys() {
     assert!(ui.list.picked.is_some());
     ui.sync_questions(Vec::new());
     ui.open_page(vec![ratatui::text::Line::from("page").into()]);
-    ui.key(&lane, &mut view, ctrl('k'), false);
+    ui.key(&session, &mut view, ctrl('k'), false);
     assert_eq!(ui.background_focus, None, "reading owns its keys");
     ui.close_page();
-    ui.key(&lane, &mut view, ctrl('k'), false);
+    ui.key(&session, &mut view, ctrl('k'), false);
     assert_eq!(ui.background_focus, Some(6));
     ui.set_mode(Mode::Insert);
     assert_eq!(ui.background_focus, None);
 }
 
 #[test]
-fn leaving_the_lane_or_disabling_vim_releases_command_focus() {
+fn leaving_the_session_or_disabling_vim_releases_command_focus() {
     let mut ui = vim_ui();
-    let (_dir, lane) = a_running_lane();
+    let (_dir, session) = a_running_session();
     let mut view = View::default();
     ui.sync_background(background(&[1]));
     ui.vim = Some(Mode::Normal);
-    ui.key(&lane, &mut view, ctrl('k'), false);
-    ui.leave_lane(&mut view);
+    ui.key(&session, &mut view, ctrl('k'), false);
+    ui.leave_session(&mut view);
     assert_eq!(ui.background_focus, None);
-    ui.key(&lane, &mut view, ctrl('k'), false);
+    ui.key(&session, &mut view, ctrl('k'), false);
     assert_eq!(ui.background_focus, Some(1));
     ui.set_vim(&pi_store::config::Vim {
         enabled: false,
@@ -489,21 +489,21 @@ fn leaving_the_lane_or_disabling_vim_releases_command_focus() {
 #[test]
 fn global_cancel_keeps_working_and_paste_does_not_change_a_focused_draft() {
     let mut ui = vim_ui();
-    let (_dir, lane) = a_running_lane();
+    let (_dir, session) = a_running_session();
     let mut view = View::default();
     ui.sync_background(background(&[1]));
     ui.editor.set_line("draft");
     ui.vim = Some(Mode::Normal);
-    ui.key(&lane, &mut view, ctrl('k'), true);
+    ui.key(&session, &mut view, ctrl('k'), true);
     ui.key(
-        &lane,
+        &session,
         &mut view,
         TermEvent::Paste("unseen text".into()),
         true,
     );
     assert_eq!(ui.editor.text(), "draft");
     assert!(matches!(
-        ui.key(&lane, &mut view, ctrl('c'), true),
+        ui.key(&session, &mut view, ctrl('c'), true),
         Asked::Own(Deed::Interrupt)
     ));
     assert_eq!(ui.background_focus, None);
@@ -573,16 +573,16 @@ fn jobs_summary_and_badge_tones_track_job_states_and_drawer() {
     assert_eq!(jobs_summary(&one_waiting).as_deref(), Some("1 job waiting"));
 
     let dir = tempfile::tempdir().unwrap();
-    let lane = running_lane(dir.path());
+    let session = running_session(dir.path());
     let view = View::default();
-    let session = dir.path().join("session");
+    let under = dir.path().join("session");
     let mut ui = test_ui(120, 24);
     ui.paint = Paint::new(true);
 
     let tone_of = |ui: &mut crate::tui::Ui, executions: &[BackgroundCommand]| {
-        let facts = Facts::of(&lane, &view, None, Vec::new(), executions, Vec::new());
+        let facts = Facts::of(&session, &view, None, Vec::new(), executions, Vec::new());
         let expected = facts.value(pi_store::statusline::Field::Jobs).unwrap();
-        let (_, under) = ui.statusline_lines(&facts, 120, &session);
+        let (_, under) = ui.statusline_lines(&facts, 120, &under);
         under
             .into_iter()
             .flat_map(|row| row.line.spans)
@@ -614,7 +614,7 @@ async fn waiting_results_expand_and_open_the_original_output_without_delivering_
 
     let dir = tempfile::tempdir().unwrap();
     let mut tui = surface(dir.path());
-    let root = tui.core.lane().root().to_path_buf();
+    let root = tui.core.session().root().to_path_buf();
     let table = tui.drivers.background();
     let sink = pi_core::driver::background::Commands::new(table.clone());
     let command = format!("python3 -c '{}'", "long command ".repeat(30));
@@ -630,8 +630,8 @@ async fn waiting_results_expand_and_open_the_original_output_without_delivering_
     tui.ui.sync_background(table.background(&root));
 
     let flush = |tui: &mut crate::tui::Tui| {
-        let view = crate::tui::view_at(&mut tui.views, tui.core.lane().token());
-        tui.ui.flush(tui.core.lane(), view);
+        let view = crate::tui::view_at(&mut tui.views, tui.core.session().token());
+        tui.ui.flush(tui.core.session(), view);
     };
     let click = |tui: &mut crate::tui::Tui, column: u16, row: u16| {
         press(

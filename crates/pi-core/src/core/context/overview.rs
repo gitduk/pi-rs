@@ -1,8 +1,8 @@
 //! Global and directory budgets, all scaled to the full model window.
 
 use super::{messages, percent, percentage};
-use crate::core::lane::Lane;
 use crate::core::meter::ContextSample;
+use crate::core::session::Session;
 use llm::{estimate, figures};
 use pi_store::listing::{Role, Row};
 use std::cmp::Reverse;
@@ -12,10 +12,10 @@ const LARGEST_MESSAGES: usize = 3;
 // ones that are used are the ones worth reading.
 const MOST_SKILLS: usize = 8;
 
-pub(super) fn rows(lane: &Lane) -> Vec<Row> {
-    let spec = lane.agent().spec();
+pub(super) fn rows(session: &Session) -> Vec<Row> {
+    let spec = session.agent().spec();
     let window = spec.context_window as usize;
-    let brief = &lane.agent().brief;
+    let brief = &session.agent().brief;
     let defs = brief.registry.defs();
     let system = estimate::text(&brief.system);
     let mut tools: Vec<_> = defs
@@ -24,7 +24,7 @@ pub(super) fn rows(lane: &Lane) -> Vec<Row> {
         .collect();
     tools.sort_by_key(|(tool, tokens)| (Reverse(*tokens), &tool.name));
     let tool_tokens: usize = tools.iter().map(|(_, tokens)| tokens).sum();
-    let history = lane.session().map(|session| session.context_view());
+    let history = session.session().map(|session| session.context_view());
     let mut parts = [0; 5];
     let mut largest: Vec<(usize, usize)> = Vec::with_capacity(LARGEST_MESSAGES + 1);
     if let Some(history) = &history {
@@ -76,7 +76,7 @@ pub(super) fn rows(lane: &Lane) -> Vec<Row> {
             ]));
         }
     }
-    if let Some((used, window)) = lane.tally().ctx() {
+    if let Some((used, window)) = session.tally().ctx() {
         rows.push(Row::new([
             "last request".into(),
             format!(
@@ -93,7 +93,7 @@ pub(super) fn rows(lane: &Lane) -> Vec<Row> {
         (
             "system",
             system,
-            format!("{} blocks", lane.resolved().prompt_blocks.len()),
+            format!("{} blocks", session.resolved().prompt_blocks.len()),
         ),
         ("tools", tool_tokens, format!("{} definitions", defs.len())),
         (
@@ -117,8 +117,8 @@ pub(super) fn rows(lane: &Lane) -> Vec<Row> {
     let mut directories = Vec::with_capacity(3);
     let mut system_rows = vec![section("System", "WINDOW")];
     let mut remaining = brief.system.as_str();
-    let mut prompts = Vec::with_capacity(lane.resolved().prompt_blocks.len());
-    for block in &lane.resolved().prompt_blocks {
+    let mut prompts = Vec::with_capacity(session.resolved().prompt_blocks.len());
+    for block in &session.resolved().prompt_blocks {
         let (body, rest) = remaining.split_at(block.bytes);
         remaining = rest;
         prompts.push((block.name, estimate::text(body)));
@@ -193,7 +193,7 @@ pub(super) fn rows(lane: &Lane) -> Vec<Row> {
         rows.push(Row::new([""]));
         rows.extend(directory);
     }
-    trend(&mut rows, lane.tally());
+    trend(&mut rows, session.tally());
     rows
 }
 

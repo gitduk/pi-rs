@@ -4,7 +4,7 @@ use crate::tui::row::Row;
 use crate::tui::screen::{self, plain};
 use crate::tui::scrollback::ScrollbackRows;
 use pi_core::core::Core;
-use pi_core::core::lane::Lane;
+use pi_core::core::session::Session;
 use pi_store::keys::{Keys, Mode};
 use pi_store::session::Store;
 use ratatui::text::Line;
@@ -78,19 +78,19 @@ pub(super) fn a_turn(committed: bool) -> Option<crate::tui::view::Work> {
     Some(crate::tui::view::Work::new(doing))
 }
 
-// A lane just real enough to settle (real transcript/agent, `Run::Running`
+// A session just real enough to settle (real transcript/agent, `Run::Running`
 // standing in for the execution); the temp-dir guard comes back so it stays alive.
-pub(super) fn a_running_lane() -> (tempfile::TempDir, Lane) {
+pub(super) fn a_running_session() -> (tempfile::TempDir, Session) {
     let dir = tempfile::tempdir().expect("a temp dir");
-    let lane = running_lane(dir.path());
-    (dir, lane)
+    let session = running_session(dir.path());
+    (dir, session)
 }
 
-pub(super) fn running_lane(dir: &std::path::Path) -> Lane {
-    running_lane_as(dir, "s1")
+pub(super) fn running_session(dir: &std::path::Path) -> Session {
+    running_session_as(dir, "s1")
 }
 
-pub(super) fn running_lane_as(dir: &std::path::Path, id: &str) -> Lane {
+pub(super) fn running_session_as(dir: &std::path::Path, id: &str) -> Session {
     struct Mute;
     #[async_trait::async_trait]
     impl llm::Transport for Mute {
@@ -121,12 +121,12 @@ pub(super) fn running_lane_as(dir: &std::path::Path, id: &str) -> Lane {
         can_force_tool: true,
         pricing: llm::model::Pricing::default(),
     };
-    let mut resolved = pi_core::core::lane::a_resolved("");
+    let mut resolved = pi_core::core::session::a_resolved("");
     std::sync::Arc::make_mut(&mut resolved).watched =
         pi_core::core::resolve::watched(&pi_core::args::Pinned::default(), dir);
-    let mut lane = Lane::opened(pi_core::core::lane::Opening {
+    let mut session = Session::opened(pi_core::core::session::Opening {
         id: id.into(),
-        ..pi_core::core::lane::Opening::new(
+        ..pi_core::core::session::Opening::new(
             std::sync::Arc::new(agent::Agent::new(std::sync::Arc::new(Mute), spec)),
             resolved,
             tool::Ctx::new(ws),
@@ -134,8 +134,8 @@ pub(super) fn running_lane_as(dir: &std::path::Path, id: &str) -> Lane {
         )
     });
     // What every `start_*` leaves behind while its execution runs.
-    lane.begin(tokio_util::sync::CancellationToken::new());
-    lane
+    session.begin(tokio_util::sync::CancellationToken::new());
+    session
 }
 
 // What an earlier run filed for `k` in this session: one line, at the
@@ -154,7 +154,7 @@ pub(super) fn surface(dir: &std::path::Path) -> crate::tui::Tui {
         store: Store::new(dir.join("state")),
         catalog: Default::default(),
         pinned: pi_core::args::Pinned::default(),
-        lanes: pi_core::core::lanes::Lanes::of(running_lane(dir)),
+        sessions: pi_core::core::sessions::Sessions::of(running_session(dir)),
         executions: None,
         services: None,
         naming: false,
@@ -165,11 +165,11 @@ pub(super) fn surface(dir: &std::path::Path) -> crate::tui::Tui {
     crate::tui::Tui::on_test_screen(core)
 }
 
-// Put another lane in front, the way a checkout switch would, and
-// reconcile the surface against the lane it displaced.
-pub(super) fn switch_to(tui: &mut crate::tui::Tui, lane: Lane) {
-    let was = tui.core.lane().token();
-    tui.core.lanes.push_ahead(lane);
+// Put another session in front, the way a checkout switch would, and
+// reconcile the surface against the session it displaced.
+pub(super) fn switch_to(tui: &mut crate::tui::Tui, session: Session) {
+    let was = tui.core.session().token();
+    tui.core.sessions.push_ahead(session);
     tui.reconcile(was);
 }
 
@@ -240,9 +240,9 @@ pub(super) fn tree(name: &str, branch: Option<&str>) -> pi_core::core::worktree:
     }
 }
 
-// A lane as the bar holds one.
-pub(super) fn tab(mark: crate::tui::Mark, name: &str) -> crate::tui::Tab {
-    crate::tui::Tab {
+// A session as the bar holds one.
+pub(super) fn session_mark(mark: crate::tui::Mark, name: &str) -> crate::tui::SessionMark {
+    crate::tui::SessionMark {
         mark,
         name: name.into(),
     }
@@ -250,7 +250,7 @@ pub(super) fn tab(mark: crate::tui::Mark, name: &str) -> crate::tui::Tab {
 
 // The bar's row as text, without a screen to read it off.
 pub(super) fn bar(ui: &crate::tui::Ui, width: usize) -> String {
-    ratatui::text::Line::from(ui.tabs_strip(width)).to_string()
+    ratatui::text::Line::from(ui.sessions_strip(width)).to_string()
 }
 
 // The row the view's hit is marked on, and its text: a marked row of what

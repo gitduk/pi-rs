@@ -1,5 +1,5 @@
 //! What the config and the workspace decide for one checkout: the tools, the
-//! prompt, the ceiling, the commands. Startup, a reload and every new lane
+//! prompt, the ceiling, the commands. Startup, a reload and every new session
 //! come through here.
 
 use std::borrow::Cow;
@@ -34,14 +34,14 @@ pub struct Resolved {
     pub hooks: crate::core::hooks::Declared,
     /// The tail of the prompt a child run stands on: the workspace anchor,
     /// what the run is, and the instructions files. Rendered apart from the
-    /// lane's own because the subagent has its own prompt and the same tree,
+    /// session's own because the subagent has its own prompt and the same tree,
     /// machine and tier, but is addressed by neither of the tool-authoring
     /// blocks.
     pub standing: std::sync::Arc<str>,
     /// Model connections available to child calls, from this configuration snapshot.
     pub subagent_models: Option<subagent::ModelResolver>,
     pub(crate) models: Arc<super::models::Models>,
-    /// How far this run may reach. The lane needs it to decide whether the
+    /// How far this run may reach. The session needs it to decide whether the
     /// subagent, offered after this set is cut, belongs in it.
     pub ceiling: tool::Tier,
     /// The built-ins and the surface's words, plus one command per skill.
@@ -49,12 +49,12 @@ pub struct Resolved {
     /// to reach the prompt the same way everything else the config decides does.
     pub commands: std::sync::Arc<Vec<Command>>,
     /// The config files this was built from, as they stood: when one moves,
-    /// the lane is resolved again. Skills and scripts are read live, and the
+    /// the session is resolved again. Skills and scripts are read live, and the
     /// prompt's files are `prompt_files`, so neither is here.
     pub watched: Vec<Stamp>,
-    /// The catalog snapshot used for this lane's model connection.
+    /// The catalog snapshot used for this session's model connection.
     pub catalog_generation: super::catalog::Generation,
-    /// The script directories `brief` reads, for a lane to swap for ones whose
+    /// The script directories `brief` reads, for a session to swap for ones whose
     /// background wrappers are armed: the subagent keeps these.
     pub scripts: Vec<Arc<pi_tools::scripts::Dir>>,
     /// What the prompt was told from files, held through every reload.

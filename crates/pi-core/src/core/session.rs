@@ -1,5 +1,5 @@
 //! One checkout being worked in: its run state machine, its transcript, and
-//! what the Core does to the lanes it holds.
+//! what the Core does to the sessions it holds.
 //!
 //! The verbs stay on `Core` since most read the store, config and settings
 //! it holds.
@@ -16,7 +16,7 @@ use std::path::Path;
 use std::sync::{Arc, Mutex};
 
 use agent::event::{Receiver, Sender};
-use agent::session::{EntryId, Session};
+use agent::session::{EntryId, Session as Chat};
 use agent::{Agent, Archive, Event, Totals};
 use subagent::Subagent;
 use tokio_util::sync::CancellationToken;
@@ -30,9 +30,9 @@ use crate::input::{Rewound, Step, refused};
 use pi_store::session::{self, Store, Stored};
 use pi_store::settings::Settings;
 
-/// Where this lane's run stands.
+/// Where this session's run stands.
 ///
-/// One value rather than a flag beside an outcome: a lane is idle, or running,
+/// One value rather than a flag beside an outcome: a session is idle, or running,
 /// or holding the end of a run nobody has seen — never two of those, and the
 /// compiler is what should say so.
 pub enum Run {
@@ -40,14 +40,14 @@ pub enum Run {
     Idle,
     Running {
         operation: Option<crate::execution::Request>,
-        // What a stop cancels, and only for the lane in front.
+        // What a stop cancels, and only for the session in front.
         cancel: CancellationToken,
         // A stop caught the prompt on its way out: end the run, then unsend it.
         // Set while the run works, acted on when it ends.
         unsend: bool,
     },
     // Ended out of sight: marked until someone looks, and a rewind asked
-    // with the stop that waits for the lane to be in front.
+    // with the stop that waits for the session to be in front.
     Ended {
         ok: bool,
         // The stop asked for the prompt back while this was still running.
@@ -58,14 +58,14 @@ pub enum Run {
 /// One checkout being worked in, in three parts that change at different
 /// times: the conversation is swapped whole on `/new` and `/resume`; the
 /// checkout and the runner change only through this type's own methods.
-pub struct Lane {
+pub struct Session {
     token: u64,
     checkout: Checkout,
     talk: Conversation,
     runner: Runner,
 }
 
-// What the tree and the config decide; lives as long as the lane.
+// What the tree and the config decide; lives as long as the session.
 struct Checkout {
     environment: super::environment::Environment,
     // Shared so a run can take it along; `rearm` goes through `make_mut`, so
@@ -118,7 +118,7 @@ struct Conversation {
 // Where the transcript is: lent through `take_session`, given back through
 // `return_session`.
 enum Transcript {
-    Home(Session),
+    Home(Chat),
     // A run has it. Rows and notes filed meanwhile land when it comes home,
     // after everything the run committed; a note the run takes on its way
     // to a request lands there instead.
@@ -126,14 +126,14 @@ enum Transcript {
 }
 
 impl Transcript {
-    fn home(&self) -> Option<&Session> {
+    fn home(&self) -> Option<&Chat> {
         match self {
             Transcript::Home(session) => Some(session),
             Transcript::Lent(_) => None,
         }
     }
 
-    fn home_mut(&mut self) -> Option<&mut Session> {
+    fn home_mut(&mut self) -> Option<&mut Chat> {
         match self {
             Transcript::Home(session) => Some(session),
             Transcript::Lent(_) => None,
@@ -148,7 +148,7 @@ enum Held {
 }
 
 impl Held {
-    fn file(self, session: &mut Session) -> EntryId {
+    fn file(self, session: &mut Chat) -> EntryId {
         match self {
             Self::Plain(text) => session.push_plain(text),
             Self::Notice(text) => session.push_notice(text),
@@ -188,7 +188,7 @@ impl Conversation {
     fn new(
         id: String,
         created: u64,
-        session: Option<Session>,
+        session: Option<Chat>,
         name: Option<String>,
         role: Option<String>,
         claim: Option<session::Claim>,
@@ -221,12 +221,12 @@ impl Conversation {
     }
 }
 
-// One lane's transcript, ready to be written anywhere: nothing of it borrows
-// the lane, so it can outlive the frame that asked for the save.
+// One session's transcript, ready to be written anywhere: nothing of it borrows
+// the session, so it can outlive the frame that asked for the save.
 struct Written {
     save: Save,
     spent: Totals,
-    session: Session,
+    session: Chat,
     messages: crate::execution::messages::Snapshot,
 }
 
@@ -246,24 +246,24 @@ pub(crate) struct Save {
 }
 
 impl Save {
-    pub(crate) fn of(lane: &Lane, store: &Store) -> Self {
+    pub(crate) fn of(session: &Session, store: &Store) -> Self {
         Self {
-            _claim: lane.talk._claim.clone(),
+            _claim: session.talk._claim.clone(),
             store: store.clone(),
-            root: lane.root().to_path_buf(),
-            id: lane.talk.id.clone(),
-            model: lane.model().into(),
-            name: lane.talk.name.clone(),
-            title: lane.talk.title.clone(),
-            role: lane.talk.role.clone(),
-            created: lane.talk.created,
-            unsaved: lane.talk.unsaved.clone(),
+            root: session.root().to_path_buf(),
+            id: session.talk.id.clone(),
+            model: session.model().into(),
+            name: session.talk.name.clone(),
+            title: session.talk.title.clone(),
+            role: session.talk.role.clone(),
+            created: session.talk.created,
+            unsaved: session.talk.unsaved.clone(),
         }
     }
 
     pub(crate) fn write(
         &self,
-        session: &Session,
+        session: &Chat,
         messages: &crate::execution::messages::Snapshot,
         spent: Totals,
     ) -> anyhow::Result<()> {
@@ -307,7 +307,7 @@ impl Save {
         let at = self.store.path_of(&self.root, &self.id);
         let saved = match at.recorded() {
             Ok(true) => messages.save(&at),
-            Ok(false) => return self.write(&Session::new(), messages, Totals::default()),
+            Ok(false) => return self.write(&Chat::new(), messages, Totals::default()),
             Err(error) => Err(error),
         };
         self.record(saved)
@@ -327,13 +327,13 @@ impl Save {
 }
 
 impl Written {
-    fn of(lane: &Lane, store: &Store) -> Option<Self> {
-        let session = lane.talk.transcript.home()?;
+    fn of(session: &Session, store: &Store) -> Option<Self> {
+        let chat = session.talk.transcript.home()?;
         Some(Self {
-            save: Save::of(lane, store),
-            session: session.clone(),
-            spent: lane.spent(),
-            messages: lane.talk.messages.snapshot(),
+            save: Save::of(session, store),
+            session: chat.clone(),
+            spent: session.spent(),
+            messages: session.talk.messages.snapshot(),
         })
     }
 
@@ -342,19 +342,19 @@ impl Written {
     }
 }
 
-// What is running on the lane, and the channel its events arrive on.
+// What is running on the session, and the channel its events arrive on.
 struct Runner {
     run: Run,
-    // Where this lane's runs post what they are doing. One channel per lane,
+    // Where this session's runs post what they are doing. One channel per session,
     // so an event needs no label to say which screen it belongs on.
     events: Sender,
-    // The other end, drained by the surface into this lane's view whether or
+    // The other end, drained by the surface into this session's view whether or
     // not it is in front.
     inbox: Receiver,
 }
 
 /// Arm an agent for one checkout: hang the subagent tool on the brief, put
-/// that brief on the agent, and hand back the bundle the lane keeps.
+/// that brief on the agent, and hand back the bundle the session keeps.
 ///
 /// One place a brief is assembled, so startup, a reload and an opened
 /// checkout arm an agent the same way.
@@ -372,7 +372,7 @@ pub fn arm(
     let mut said = Vec::new();
     let executions =
         executions.map(|table| Arc::new(crate::driver::background::Commands::new(table)));
-    // Hooks ask where executions are kept, a child's gates as the lane's do.
+    // Hooks ask where executions are kept, a child's gates as the session's do.
     let ask: Arc<dyn ::execution::channel::Ask> = match &executions {
         Some(executions) => executions.clone(),
         None => Arc::new(::execution::channel::NoOne),
@@ -398,7 +398,7 @@ pub fn arm(
         subagent = subagent.with_skills(shelf.clone());
     }
     // Changed from here on a fresh `Arc`, since the child holds this one: it
-    // runs on the registry it came from, and only the lane's copy carries the tool.
+    // runs on the registry it came from, and only the session's copy carries the tool.
     offer_builtin(Arc::make_mut(&mut brief), Arc::new(subagent), &mut said);
     if executions.is_some() {
         offer_builtin(
@@ -416,7 +416,7 @@ pub fn arm(
         &mut said,
     );
 
-    // The lane's copy only: a child never hears the user, whose words are
+    // The session's copy only: a child never hears the user, whose words are
     // the only ones memory keeps.
     if resolved.remembers {
         offer_builtin(
@@ -427,8 +427,8 @@ pub fn arm(
             &mut said,
         );
     }
-    // The lane's copy only, as with the subagent: a child cannot reach the
-    // lane its prompt would come back to.
+    // The session's copy only, as with the subagent: a child cannot reach the
+    // session its prompt would come back to.
     if let Some(executions) = executions
         && tool::Tier::Exec.under(resolved.ceiling)
     {
@@ -467,8 +467,8 @@ fn offer_builtin(brief: &mut agent::Briefing, tool: Arc<dyn tool::Tool>, said: &
     }
 }
 
-/// The half of a lane the config decides, for tests that build one directly —
-/// the one fixture, since a lane cannot be opened without it.
+/// The half of a session the config decides, for tests that build one directly —
+/// the one fixture, since a session cannot be opened without it.
 #[cfg(any(test, feature = "testing"))]
 pub fn a_resolved(standing: &str) -> Arc<Resolved> {
     Arc::new(Resolved {
@@ -504,7 +504,7 @@ pub fn a_resolved(standing: &str) -> Arc<Resolved> {
     })
 }
 
-/// What a lane is opened with. The rest is the empty state every lane starts
+/// What a session is opened with. The rest is the empty state every session starts
 /// in, transcript included: `return_session` is what installs one.
 pub struct Opening {
     pub environment: super::environment::Environment,
@@ -518,12 +518,12 @@ pub struct Opening {
     pub role: Option<String>,
     /// The hold on `id`, when the opener already took it.
     pub claim: Option<session::Claim>,
-    /// What `id`'s row last showed, for the lane that takes it up again.
+    /// What `id`'s row last showed, for the session that takes it up again.
     pub kept: Option<pi_store::statusline::Shown>,
 }
 
 impl Opening {
-    /// The three a lane cannot be without; the rest is left undecided.
+    /// The three a session cannot be without; the rest is left undecided.
     pub fn new(
         agent: std::sync::Arc<Agent>,
         resolved: Arc<Resolved>,
@@ -545,14 +545,14 @@ impl Opening {
         }
     }
 }
-impl Lane {
+impl Session {
     pub fn environment(&self) -> &super::environment::Environment {
         &self.checkout.environment
     }
     pub(crate) fn environment_mut(&mut self) -> &mut super::environment::Environment {
         &mut self.checkout.environment
     }
-    /// A lane before anything has run in it: its own channel, and no transcript
+    /// A session before anything has run in it: its own channel, and no transcript
     /// until one is handed back with `return_session`.
     pub fn opened(parts: Opening) -> Self {
         let (events, inbox) = Self::channel();
@@ -583,16 +583,16 @@ impl Lane {
         }
     }
 
-    /// A lane is born with its own channel: nothing else can post to it, and
+    /// A session is born with its own channel: nothing else can post to it, and
     /// nothing it posts can land on another screen.
     fn channel() -> (Sender, Receiver) {
         agent::event::channel()
     }
 
-    /// The screen is on this lane again: drop the mark of a run that ended out
+    /// The screen is on this session again: drop the mark of a run that ended out
     /// of sight, and say whether its prompt was asked back.
     ///
-    /// Only an ended one: a lane still working must keep its `Running`, or the
+    /// Only an ended one: a session still working must keep its `Running`, or the
     /// token a stop reaches and the request to unsend go with it.
     pub fn take_ended(&mut self) -> Option<bool> {
         match self.runner.run {
@@ -604,8 +604,8 @@ impl Lane {
         }
     }
 
-    /// A command has given this lane's transcript back. The one place `Running`
-    /// ends: a lane left in it queues every later prompt and never drains.
+    /// A command has given this session's transcript back. The one place `Running`
+    /// ends: a session left in it queues every later prompt and never drains.
     /// Says whether the stop asked for the prompt back.
     pub fn finish(&mut self) -> bool {
         match std::mem::replace(&mut self.runner.run, Run::Idle) {
@@ -614,7 +614,7 @@ impl Lane {
         }
     }
 
-    /// Whether a run has this lane's transcript right now.
+    /// Whether a run has this session's transcript right now.
     pub fn is_running(&self) -> bool {
         matches!(self.runner.run, Run::Running { .. })
     }
@@ -626,7 +626,7 @@ impl Lane {
         )
     }
 
-    /// A run has taken this lane.
+    /// A run has taken this session.
     pub fn begin(&mut self, cancel: CancellationToken) {
         self.runner.run = Run::Running {
             operation: None,
@@ -682,12 +682,12 @@ impl Lane {
     }
 
     /// A run ended out of sight: whether it went well, and whether its prompt
-    /// was asked back. The other half of [`Lane::take_ended`].
+    /// was asked back. The other half of [`Session::take_ended`].
     pub fn end(&mut self, ok: bool, unsend: bool) {
         self.runner.run = Run::Ended { ok, unsend };
     }
 
-    /// Where this lane's run stands, for a surface that only draws it.
+    /// Where this session's run stands, for a surface that only draws it.
     pub fn run(&self) -> &Run {
         &self.runner.run
     }
@@ -782,12 +782,12 @@ impl Lane {
         &self.checkout.resolved
     }
 
-    /// The tree this lane's tools are confined to.
+    /// The tree this session's tools are confined to.
     pub fn workspace(&self) -> &tool::Workspace {
         &self.checkout.ctx.workspace
     }
 
-    /// What a surface draws this lane from: where it is, what it is doing, and
+    /// What a surface draws this session from: where it is, what it is doing, and
     /// what it is doing it under. One call rather than four reaches into it.
     pub fn snapshot(
         &self,
@@ -799,16 +799,16 @@ impl Lane {
     }
 
     /// The transcript is unavailable while an execution owns it.
-    pub fn session(&self) -> Option<&Session> {
+    pub fn session(&self) -> Option<&Chat> {
         self.talk.transcript.home()
     }
 
     /// The ask nobody has answered, when a run left one open.
     pub fn last_ask(&self) -> Option<EntryId> {
-        self.talk.transcript.home().and_then(Session::last_ask)
+        self.talk.transcript.home().and_then(Chat::last_ask)
     }
 
-    /// The checkout this lane works in.
+    /// The checkout this session works in.
     pub fn root(&self) -> &Path {
         self.checkout.ctx.workspace.root()
     }
@@ -829,7 +829,7 @@ impl Lane {
         &mut self.checkout.ctx
     }
 
-    /// The context an execution runs with: this lane's, with the execution's own way out.
+    /// The context an execution runs with: this session's, with the execution's own way out.
     pub fn ctx_for(&self, cancel: CancellationToken) -> Ctx {
         self.checkout.ctx.clone().with_cancel(cancel)
     }
@@ -846,17 +846,17 @@ impl Lane {
         }
     }
 
-    /// Pending operations submitted to this lane.
+    /// Pending operations submitted to this session.
     pub fn queue(&self) -> &crate::execution::queue::Queue {
         &self.talk.queue
     }
 
-    /// Stable identifier for this lane.
+    /// Stable identifier for this session.
     pub fn token(&self) -> u64 {
         self.token
     }
 
-    /// The model this lane's runs ask for.
+    /// The model this session's runs ask for.
     pub fn model(&self) -> &str {
         &self.checkout.agent.spec().model
     }
@@ -872,17 +872,17 @@ impl Lane {
         &self.checkout.agent
     }
 
-    /// What runs of this lane report as they go.
+    /// What runs of this session report as they go.
     pub fn sender(&self) -> &Sender {
         &self.runner.events
     }
 
-    /// What this lane has been told and not yet heard.
+    /// What this session has been told and not yet heard.
     pub fn inbox(&mut self) -> &mut Receiver {
         &mut self.runner.inbox
     }
 
-    /// The id this lane's session is saved under.
+    /// The id this session's session is saved under.
     pub fn id(&self) -> &str {
         &self.talk.id
     }
@@ -982,13 +982,13 @@ impl Lane {
         self.talk.tally.on(event);
     }
 
-    /// Start the run's count afresh, at the meter this lane runs on.
+    /// Start the run's count afresh, at the meter this session runs on.
     pub fn seed_meter(&mut self) {
         self.talk.tally.seed(self.checkout.agent.meter.clone());
     }
 
     /// Lend the transcript to an execution for the length of its run.
-    pub fn take_session(&mut self) -> Option<Session> {
+    pub fn take_session(&mut self) -> Option<Chat> {
         match std::mem::replace(&mut self.talk.transcript, Transcript::Lent(Arc::default())) {
             Transcript::Home(session) => Some(session),
             lent @ Transcript::Lent(_) => {
@@ -1002,9 +1002,9 @@ impl Lane {
     /// filed for the screen while it was away lands here, in the order it was
     /// drawn — the transcript a rebuild reads has to hold the rows the screen
     /// was shown.
-    pub fn return_session(&mut self, mut session: Session) {
+    pub fn return_session(&mut self, mut session: Chat) {
         let Transcript::Lent(held) = &mut self.talk.transcript else {
-            panic!("a lane holds one transcript: a second would drop the first")
+            panic!("a session holds one transcript: a second would drop the first")
         };
         let held = std::mem::take(&mut *held.lock().unwrap());
         for held in held {
@@ -1058,9 +1058,9 @@ impl Lane {
     }
 }
 
-// What tests stage a lane with, or read back off it, that nothing else may.
+// What tests stage a session with, or read back off it, that nothing else may.
 #[cfg(any(test, feature = "testing"))]
-impl Lane {
+impl Session {
     pub fn held(&self) -> usize {
         match &self.talk.transcript {
             Transcript::Home(_) => 0,
@@ -1072,48 +1072,50 @@ impl Lane {
 impl Core {
     /// Initialize interaction history before publishing a session's input endpoint.
     pub fn restore_messages(&mut self) -> anyhow::Result<()> {
-        for lane in self.lanes.all_mut() {
+        for session in self.sessions.all_mut() {
             anyhow::ensure!(
-                !lane.is_running() && lane.queue().is_empty() && lane.talk.ingress.is_none(),
+                !session.is_running()
+                    && session.queue().is_empty()
+                    && session.talk.ingress.is_none(),
                 "cannot restore message history after serving starts"
             );
-            let path = self.store.path_of(lane.root(), lane.id());
-            lane.talk.messages = crate::execution::messages::Messages::load(
-                message::SessionId::new(lane.id().to_owned())?,
+            let path = self.store.path_of(session.root(), session.id());
+            session.talk.messages = crate::execution::messages::Messages::load(
+                message::SessionId::new(session.id().to_owned())?,
                 &path,
             )?;
         }
         Ok(())
     }
 
-    /// Take a lane out by its token, and its session record with it: a run
+    /// Take a session out by its token, and its session record with it: a run
     /// that saved after its checkout went must not outlive it on disk.
     ///
-    /// The token is what names a lane here, not its place in the list: a place
+    /// The token is what names a session here, not its place in the list: a place
     /// moves as its neighbours go, and a surface holding one would take out
-    /// somebody else's lane. `None` for the lane in front, and for one gone.
-    pub fn remove_lane(&mut self, token: u64) -> Option<Lane> {
-        let lane = self.take_lane(token)?;
-        let _ = self.store.remove(lane.root(), lane.id());
-        Some(lane)
+    /// somebody else's session. `None` for the session in front, and for one gone.
+    pub fn remove_session(&mut self, token: u64) -> Option<Session> {
+        let session = self.take_session(token)?;
+        let _ = self.store.remove(session.root(), session.id());
+        Some(session)
     }
 
-    fn take_lane(&mut self, token: u64) -> Option<Lane> {
-        let lane = self.lanes.take(token)?;
-        lane.close_inputs();
+    fn take_session(&mut self, token: u64) -> Option<Session> {
+        let session = self.sessions.take(token)?;
+        session.close_inputs();
         if let Some(services) = &self.services {
-            services.unbind(lane.id());
+            services.unbind(session.id());
         }
-        Some(lane)
+        Some(session)
     }
     /// Save the transcript, on disk before this returns: what a move, a rewind
     /// or a name depends on being written.
     pub fn save(&mut self) -> anyhow::Result<()> {
-        self.save_lane(self.lanes.front())
+        self.save_session(self.sessions.front())
     }
-    /// The same for a lane that is not in front: a run that ended out of sight
+    /// The same for a session that is not in front: a run that ended out of sight
     /// still has to reach disk, and it is not the screen's turn that decides.
-    pub fn save_lane(&mut self, at: usize) -> anyhow::Result<()> {
+    pub fn save_session(&mut self, at: usize) -> anyhow::Result<()> {
         let Some(written) = self.written_at(at) else {
             return Ok(());
         };
@@ -1127,8 +1129,8 @@ impl Core {
     /// A turn is worth keeping even when it was interrupted, so this runs after
     /// every one — and serializing and syncing megabytes on the frame loop is a
     /// hitch the reader sees. Nothing waits for it here; a failure reaches the
-    /// bar and `/status` through `Lane::unsaved`.
-    pub fn save_lane_behind(&mut self, at: usize) {
+    /// bar and `/status` through `Session::unsaved`.
+    pub fn save_session_behind(&mut self, at: usize) {
         let Some(written) = self.written_at(at) else {
             return;
         };
@@ -1138,20 +1140,20 @@ impl Core {
     }
 
     fn written_at(&mut self, at: usize) -> Option<Written> {
-        let lane = self.lanes.all_mut().get_mut(at)?;
-        let written = Written::of(lane, &self.store)?;
-        lane.talk.filed = false;
+        let session = self.sessions.all_mut().get_mut(at)?;
+        let written = Written::of(session, &self.store)?;
+        session.talk.filed = false;
         Some(written)
     }
-    /// Save every lane holding rows filed since its last save; one nothing
+    /// Save every session holding rows filed since its last save; one nothing
     /// was filed in stays as it is on disk, or off it.
     ///
     /// Waited for, unlike a turn's own save: this runs where the run is ending
-    /// or the lane is leaving, and nothing after it can retry.
+    /// or the session is leaving, and nothing after it can retry.
     pub fn save_filed(&mut self) {
-        for at in 0..self.lanes.len() {
-            if self.lanes[at].talk.filed {
-                let _ = self.save_lane(at);
+        for at in 0..self.sessions.len() {
+            if self.sessions[at].talk.filed {
+                let _ = self.save_session(at);
             }
         }
     }
@@ -1164,7 +1166,7 @@ impl Core {
     pub fn rewind_to(&mut self, entry: agent::session::EntryId) -> (Rewound, anyhow::Result<()>) {
         // A rewind is refused while a run has the transcript, so this is the
         // idle path; without it there is nothing to go back through.
-        let Some(session) = self.lane_mut().talk.transcript.home_mut() else {
+        let Some(session) = self.session_mut().talk.transcript.home_mut() else {
             return (Rewound::Nothing, Ok(()));
         };
         let unsent = session.unsent_text(entry);
@@ -1184,39 +1186,39 @@ impl Core {
     }
     // Replace the conversation and spill namespace together.
     fn becomes(&mut self, talk: Conversation) {
-        let old_id = self.lane().id().to_owned();
+        let old_id = self.session().id().to_owned();
         if let Some(services) = &self.services {
             services.unbind(&old_id);
         }
-        let lane = self.lane_mut();
-        lane.close_inputs();
-        lane.talk = talk;
+        let session = self.session_mut();
+        session.close_inputs();
+        session.talk = talk;
         // The old session's views are not the new one's, and binding only adds
         // the views a session left: drop these before it reads back its own.
-        lane.checkout.ctx.viewed = Default::default();
-        lane.checkout.ctx = lane
+        session.checkout.ctx.viewed = Default::default();
+        session.checkout.ctx = session
             .checkout
             .ctx
             .clone()
-            .with_session(&lane.talk.id, pi_store::spill_root());
-        let resolved = self.lane().resolved().clone();
-        let archive = self.archive(self.lane().root().to_path_buf());
+            .with_session(&session.talk.id, pi_store::spill_root());
+        let resolved = self.session().resolved().clone();
+        let archive = self.archive(self.session().root().to_path_buf());
         let retry = resolved.retry;
         let executions = self.executions.clone();
         let services = self.services.clone();
-        self.lane_mut()
+        self.session_mut()
             .rearm(resolved, archive, retry, executions, services, |agent| {
                 // Detached children retain the meter belonging to their original session.
                 agent.meter = Arc::default();
             });
-        tracing::debug!(target: "pi::session", session = self.lane().id(), "session selected");
+        tracing::debug!(target: "pi::session", session = self.session().id(), "session selected");
     }
     // The session being left has to survive the switch, or it is thrown
     // away: saved first, and the switch refused when that fails. An empty
     // one with nothing filed since its last save has nothing to keep; a run
     // in flight saves its own.
     pub(super) fn leave(&mut self, what: &str) -> Result<(), String> {
-        let talk = &self.lane().talk;
+        let talk = &self.session().talk;
         let keep = talk
             .transcript
             .home()
@@ -1240,12 +1242,12 @@ impl Core {
     // the rebuilt screen is already empty and the id is the surface's business.
     pub(super) fn fresh_session(&mut self) {
         let id = session::new_id();
-        let claim = self.store.claim(self.lane().root(), &id).ok();
-        let role = self.lane().role();
+        let claim = self.store.claim(self.session().root(), &id).ok();
+        let role = self.session().role();
         self.becomes(Conversation::new(
             id,
             session::now(),
-            Some(Session::default()),
+            Some(Chat::default()),
             None,
             role,
             claim,
@@ -1268,12 +1270,12 @@ impl Core {
         );
         let messages = crate::execution::messages::Messages::load(
             message::SessionId::new(id.clone()).map_err(|e| refused("resume", e.into()))?,
-            &self.store.path_of(self.lane().root(), &id),
+            &self.store.path_of(self.session().root(), &id),
         )
         .map_err(|e| refused("resume", e))?;
         let spent = stored.spent;
         let kept =
-            pi_store::statusline::Shown::read(&self.store.session_dir(self.lane().root(), &id));
+            pi_store::statusline::Shown::read(&self.store.session_dir(self.session().root(), &id));
         let mut talk = Conversation::new(
             id,
             created,
@@ -1286,12 +1288,12 @@ impl Core {
         .titled(title);
         talk.messages = messages;
         self.becomes(talk);
-        self.lane().checkout.agent.meter.reset(spent);
+        self.session().checkout.agent.meter.reset(spent);
         // The id (timestamp+pid) is nothing to read; only a name — what the
         // user called it — is worth a line.
         Ok(
             match self
-                .lane()
+                .session()
                 .talk
                 .name
                 .lock()
@@ -1306,7 +1308,7 @@ impl Core {
     /// `/mv`: the conversation in front carries on in `dir`, and all the tree
     /// decides is decided again there; whole or not at all.
     pub(super) fn move_to(&mut self, dir: &str) -> Result<Step, String> {
-        let from = self.lane().root().to_path_buf();
+        let from = self.session().root().to_path_buf();
         let failed = |e: anyhow::Error| format!("not moved — {}", refused("mv", e));
         let target = match dir.strip_prefix('~') {
             Some(rest) if rest.is_empty() || rest.starts_with('/') => {
@@ -1325,7 +1327,7 @@ impl Core {
         if to == from {
             return Ok(Step::Notice(format!("already in {}", to.display())));
         }
-        let Some(empty) = self.lane().session().map(|s| s.is_empty()) else {
+        let Some(empty) = self.session().session().map(|s| s.is_empty()) else {
             return Err("a run has the transcript — wait for it to end".into());
         };
         // Filed under the root it was written in before anything moves.
@@ -1336,18 +1338,18 @@ impl Core {
         let locks = self.file_locks_at(&to);
         let mut said = self.adopt(config, ws, Some(settings), None)?;
         // Built, not kept: a `Ctx`'s tables key on absolute paths in one tree.
-        let id = self.lane().talk.id.clone();
-        let ws = self.lane().ctx().workspace.clone();
+        let id = self.session().talk.id.clone();
+        let ws = self.session().ctx().workspace.clone();
         let mut ctx = Ctx::new(ws).with_session(&id, pi_store::spill_root());
         if let Some(locks) = locks {
             ctx = ctx.with_file_locks(locks);
         }
-        *self.lane_mut().ctx_mut() = ctx;
+        *self.session_mut().ctx_mut() = ctx;
 
         // The record follows under the same id, with its artifacts and children.
-        let messages = self.lane().messages();
+        let messages = self.session().messages();
         let previous_archive = messages.detach_archive();
-        self.lane_mut().talk.reclaim(None);
+        self.session_mut().talk.reclaim(None);
         let claim = if self.store.filed(&from, &id) {
             match self.store.relocate(&to, &id) {
                 Ok(claim) => Some(claim),
@@ -1360,7 +1362,7 @@ impl Core {
         } else {
             self.store.claim(&to, &id).ok()
         };
-        self.lane_mut().talk.reclaim(claim);
+        self.session_mut().talk.reclaim(claim);
         if let Some(previous) = previous_archive {
             let moved = self.store.path_of(&to, &id);
             let path = if moved.exists() { &moved } else { &previous };
@@ -1370,10 +1372,11 @@ impl Core {
         if let Some(executions) = self.executions.clone() {
             let services = self.services.clone();
             executions.rehome(&from, &to, &id);
-            self.lane_mut().bind_inputs(&executions, services.as_ref());
+            self.session_mut()
+                .bind_inputs(&executions, services.as_ref());
         }
         // Earlier calls name paths against the old root; nothing rewrites them.
-        self.lane_mut().push_note(&format!(
+        self.session_mut().push_note(&format!(
             "The workspace moved from {} to {}: relative paths earlier in this \
              conversation are relative to {}.",
             from.display(),
@@ -1383,11 +1386,11 @@ impl Core {
         said.insert(0, format!("now in {}", to.display()));
         Ok(Step::Moved(crate::input::notice(said)))
     }
-    // Open a workspace as a new lane in front, on lane `like`'s agent; whole
+    // Open a workspace as a new session in front, on session `like`'s agent; whole
     // or not at all. Which session it takes up is the caller's.
-    pub(super) fn open_lane(&mut self, ws: tool::Workspace, like: usize) -> Result<(), String> {
+    pub(super) fn open_session(&mut self, ws: tool::Workspace, like: usize) -> Result<(), String> {
         let root = ws.root().to_path_buf();
-        let failed = |e| format!("nothing opened — {}", refused("tab", e));
+        let failed = |e| format!("nothing opened — {}", refused("session", e));
         let settings = Settings::load(self.pinned.config.as_deref(), &root).map_err(failed)?;
         let config = settings.config().map_err(failed)?;
         let config = self
@@ -1411,7 +1414,7 @@ impl Core {
 
         // The model travels; what the root decides does not. A switch changes
         // workspaces, and which model is answering was a decision made elsewhere.
-        let agent = &self.lanes[like].checkout.agent;
+        let agent = &self.sessions[like].checkout.agent;
         let archive = self.archive(root.clone());
         let mut ag = (**agent).clone();
         // Before `arm`, which hands the meter on to the subagent it builds.
@@ -1433,9 +1436,9 @@ impl Core {
             self.executions.clone(),
         );
 
-        // Built, not cloned from the lane being left: a `Ctx`'s tables key on
-        // absolute paths in one tree, and none of that lane's describe this.
-        // Share `FileLocks` with any open lane already in the same workspace.
+        // Built, not cloned from the session being left: a `Ctx`'s tables key on
+        // absolute paths in one tree, and none of that session's describe this.
+        // Share `FileLocks` with any open session already in the same workspace.
         let mut ctx = tool::Ctx::new(ws);
         if let Some(locks) = self.file_locks_at(&root) {
             ctx = ctx.with_file_locks(locks);
@@ -1447,7 +1450,7 @@ impl Core {
             resolved.commands.clone(),
             mcp,
         );
-        self.lanes.push_ahead(Lane::opened(Opening::new(
+        self.sessions.push_ahead(Session::opened(Opening::new(
             Arc::new(ag),
             resolved,
             ctx,
@@ -1455,10 +1458,10 @@ impl Core {
         )));
         if let Some(table) = self.executions.clone() {
             let services = self.services.clone();
-            self.lane_mut().bind_inputs(&table, services.as_ref());
+            self.session_mut().bind_inputs(&table, services.as_ref());
         }
         if let Some(notes) = self.refresh_model_config() {
-            Arc::make_mut(&mut self.lane_mut().checkout.resolved)
+            Arc::make_mut(&mut self.session_mut().checkout.resolved)
                 .notes
                 .extend(notes);
         }
@@ -1467,8 +1470,8 @@ impl Core {
     }
 
     fn file_locks_at(&self, root: &Path) -> Option<tool::FileLocks> {
-        self.lane_at(root)
-            .map(|existing| self.lanes[existing].ctx().file_locks.clone())
+        self.session_at(root)
+            .map(|existing| self.sessions[existing].ctx().file_locks.clone())
     }
 
     pub(super) fn refresh_front(&mut self) -> String {
@@ -1477,77 +1480,77 @@ impl Core {
         crate::input::notice(notes)
     }
 
-    /// Open a tab in the current workspace on a fresh session. A name is both
-    /// what the tab is called and the role `tell` reaches it by; why it is
+    /// Open a session in the current workspace on a fresh session. A name is both
+    /// what the session is called and the role `tell` reaches it by; why it is
     /// being opened is the caller's. Filing is the caller's too, so a run of
-    /// tabs lands in one save.
-    pub(super) fn open_tab(&mut self, name: Option<&str>) -> Result<(), String> {
-        self.leave("tab")?;
-        let ws = self.lane().workspace().clone();
-        self.open_lane(ws, self.lanes.front())?;
+    /// sessions lands in one save.
+    pub(super) fn open_named_session(&mut self, name: Option<&str>) -> Result<(), String> {
+        self.leave("session")?;
+        let ws = self.session().workspace().clone();
+        self.open_session(ws, self.sessions.front())?;
         self.fresh_session();
         if let Some(name) = name.map(str::trim).filter(|name| !name.is_empty()) {
-            self.lane_mut().set_name(Some(name.to_string()));
+            self.session_mut().set_name(Some(name.to_string()));
             self.grant_role(Some(name.to_string()));
         }
         Ok(())
     }
 
-    /// Close the active tab, preserving its saved session on disk.
-    pub(super) fn close_tab(&mut self) -> Result<Step, String> {
-        if self.lanes.len() <= 1 {
-            return Err("only one tab is open".into());
+    /// Close the active session, preserving its saved session on disk.
+    pub(super) fn close_session(&mut self) -> Result<Step, String> {
+        if self.sessions.len() <= 1 {
+            return Err("only one session is open".into());
         }
-        if self.lane().is_running() {
-            return Err("a run is active in this tab — stop it first".into());
+        if self.session().is_running() {
+            return Err("a run is active in this session — stop it first".into());
         }
-        self.leave("tab")?;
-        let closing = self.lane().token();
-        let front = self.lanes.front();
-        let next = if front + 1 < self.lanes.len() {
+        self.leave("session")?;
+        let closing = self.session().token();
+        let front = self.sessions.front();
+        let next = if front + 1 < self.sessions.len() {
             front + 1
         } else {
             front - 1
         };
-        self.lanes.show(next);
-        self.take_lane(closing);
+        self.sessions.show(next);
+        self.take_session(closing);
         Ok(Step::Notice(self.refresh_front()))
     }
 
-    /// Switch to the next or previous open tab, wrapping around.
-    pub fn step_lane(&mut self, forward: bool) -> Result<Option<String>, String> {
-        let n = self.lanes.len();
+    /// Switch to the next or previous open session, wrapping around.
+    pub fn step_session(&mut self, forward: bool) -> Result<Option<String>, String> {
+        let n = self.sessions.len();
         if n < 2 {
             return Ok(None);
         }
-        let at = self.lanes.front();
+        let at = self.sessions.front();
         let next = if forward {
             (at + 1) % n
         } else {
             (at + n - 1) % n
         };
-        self.switch_lane(next)
+        self.switch_session(next)
     }
 
-    /// Switch directly to the open tab at `next`.
-    pub fn select_lane(&mut self, next: usize) -> Result<Option<String>, String> {
-        if next >= self.lanes.len() || next == self.lanes.front() {
+    /// Switch directly to the open session at `next`.
+    pub fn select_session(&mut self, next: usize) -> Result<Option<String>, String> {
+        if next >= self.sessions.len() || next == self.sessions.front() {
             return Ok(None);
         }
-        self.switch_lane(next)
+        self.switch_session(next)
     }
 
-    fn switch_lane(&mut self, next: usize) -> Result<Option<String>, String> {
-        self.leave("tab")?;
-        self.lanes.show(next);
+    fn switch_session(&mut self, next: usize) -> Result<Option<String>, String> {
+        self.leave("session")?;
+        self.sessions.show(next);
         Ok(Some(self.refresh_front()))
     }
     // The newest session filed for the workspace in front, or a fresh one.
     pub(super) fn take_up_latest(&mut self) -> Vec<String> {
         // Asked with the root the next save will file under, so a workspace is
         // found by the same key it was stored by.
-        // One open in another tab or pi stays there; this lane starts its own.
-        match self.store.take_latest(self.lane().root()) {
+        // One open in another session or pi stays there; this session starts its own.
+        match self.store.take_latest(self.session().root()) {
             Ok((stored, claim)) => self.adopt_session(stored, claim).unwrap_or_else(|why| {
                 self.fresh_session();
                 vec![why]
@@ -1561,18 +1564,20 @@ impl Core {
             }
         }
     }
-    /// The tabs a restart left open, `(root, filed session)` in the order they
+    /// The sessions a restart left open, `(root, filed session)` in the order they
     /// were in, opened again around the one in front, each on its own session
     /// and model. What does not come back is said under the front one's banner,
     /// not fatal.
-    pub fn reopen(&mut self, lanes: &[(std::path::PathBuf, Option<String>)]) {
-        let front = self.lanes.ahead().token();
-        let like = self.lanes.front();
-        let claimed: std::collections::HashSet<&str> =
-            lanes.iter().filter_map(|(_, id)| id.as_deref()).collect();
+    pub fn reopen(&mut self, sessions: &[(std::path::PathBuf, Option<String>)]) {
+        let front = self.sessions.ahead().token();
+        let like = self.sessions.front();
+        let claimed: std::collections::HashSet<&str> = sessions
+            .iter()
+            .filter_map(|(_, id)| id.as_deref())
+            .collect();
         let mut order: Vec<u64> = Vec::new();
         let mut said = Vec::new();
-        for (root, id) in lanes {
+        for (root, id) in sessions {
             let ws = match tool::Workspace::new(root) {
                 Ok(ws) => ws,
                 Err(e) => {
@@ -1581,28 +1586,28 @@ impl Core {
                 }
             };
             let existing = match id.as_deref() {
-                Some(existing_id) => self.lanes.iter().find(|lane| {
-                    lane.root() == ws.root()
-                        && lane.id() == existing_id
-                        && !order.contains(&lane.token())
+                Some(existing_id) => self.sessions.iter().find(|session| {
+                    session.root() == ws.root()
+                        && session.id() == existing_id
+                        && !order.contains(&session.token())
                 }),
-                None => self.lanes.iter().find(|lane| {
-                    lane.root() == ws.root()
-                        && !order.contains(&lane.token())
-                        && !claimed.contains(lane.id())
+                None => self.sessions.iter().find(|session| {
+                    session.root() == ws.root()
+                        && !order.contains(&session.token())
+                        && !claimed.contains(session.id())
                 }),
             };
             if let Some(existing) = existing {
                 order.push(existing.token());
                 continue;
             }
-            if let Err(why) = self.open_lane(ws, like) {
+            if let Err(why) = self.open_session(ws, like) {
                 said.push(format!("{}: {why}", root.display()));
                 continue;
             }
             if let Some(id) = id {
                 // Carried over, not chosen: nothing to say about which one it is.
-                match self.store.take(self.lane().root(), id) {
+                match self.store.take(self.session().root(), id) {
                     Ok((stored, claim)) => {
                         let model = stored.model.clone();
                         match self.adopt_session(stored, claim) {
@@ -1624,12 +1629,12 @@ impl Core {
             } else {
                 self.fresh_session();
             }
-            order.push(self.lane().token());
+            order.push(self.session().token());
         }
-        self.lanes.sort_keeping(front, |lane| {
+        self.sessions.sort_keeping(front, |session| {
             order
                 .iter()
-                .position(|&token| token == lane.token())
+                .position(|&token| token == session.token())
                 .unwrap_or(usize::MAX)
         });
         said.extend(self.refresh_model_config().unwrap_or_default());
@@ -1638,8 +1643,8 @@ impl Core {
             tracing::warn!(target: "pi::session", said = %line, "reopen");
         }
         if !said.is_empty() {
-            let lane = self.lane_mut();
-            Arc::make_mut(&mut lane.checkout.resolved)
+            let session = self.session_mut();
+            Arc::make_mut(&mut session.checkout.resolved)
                 .notes
                 .extend(said);
         }
@@ -1647,7 +1652,7 @@ impl Core {
     // Back on the model the session last ran, as a `--resume` start is; says
     // only what that start would.
     fn rejoin(&mut self, model: &str) -> Vec<String> {
-        let root = self.lane().root().display().to_string();
+        let root = self.session().root().display().to_string();
         match self.dial_for(model, pi_store::config::ModelOrigin::Resumed) {
             Ok(None) => Vec::new(),
             Ok(Some(dialled)) => {
@@ -1664,23 +1669,25 @@ impl Core {
     pub(super) fn resume(&mut self, id: &str) -> Result<Vec<String>, String> {
         // Same id is normally a no-op (else totals would zero); unless the
         // transcript itself is gone (a panicked execution), which must be reported.
-        if id == self.lane().talk.id {
-            if self.lane().session().is_none() {
+        if id == self.session().talk.id {
+            if self.session().session().is_none() {
                 return Err(
-                    "this tab's transcript is gone — /new starts a session here".to_string()
+                    "this session's transcript is gone — /new starts a session here".to_string(),
                 );
             }
             return Ok(Vec::new());
         }
-        if self.lanes.iter().enumerate().any(|(i, lane)| {
-            i != self.lanes.front() && lane.root() == self.lane().root() && lane.id() == id
+        if self.sessions.iter().enumerate().any(|(i, session)| {
+            i != self.sessions.front()
+                && session.root() == self.session().root()
+                && session.id() == id
         }) {
-            return Err(format!("session `{id}` is already open in another tab"));
+            return Err(format!("session `{id}` is already open in another session"));
         }
         self.leave("resume")?;
         let (stored, claim) = self
             .store
-            .take(self.lane().root(), id)
+            .take(self.session().root(), id)
             .map_err(|e| refused("resume", e))?;
         self.adopt_session(stored, claim)
     }
@@ -1690,10 +1697,10 @@ impl Core {
 mod tests {
     use crate::core::tests::{Recording, a_repl};
 
-    // Lanes come back in the order given, the front one stays in front, and
+    // Sessions come back in the order given, the front one stays in front, and
     // what could not come back as asked is said rather than dropped.
     #[test]
-    fn reopened_lanes_keep_their_order_and_say_what_failed() {
+    fn reopened_sessions_keep_their_order_and_say_what_failed() {
         let dir = tempfile::tempdir().unwrap();
         let (front, other) = (dir.path().join("front"), dir.path().join("other"));
         std::fs::create_dir_all(&front).unwrap();
@@ -1707,12 +1714,16 @@ mod tests {
             (other.clone(), None),
         ]);
 
-        let roots: Vec<_> = core.lanes.iter().map(|l| l.root().to_path_buf()).collect();
+        let roots: Vec<_> = core
+            .sessions
+            .iter()
+            .map(|l| l.root().to_path_buf())
+            .collect();
         let real = |p: &std::path::Path| p.canonicalize().unwrap();
         assert_eq!(roots, [real(&other), real(&front), real(&other)]);
-        assert_ne!(core.lanes[0].id(), core.lanes[2].id());
-        assert_eq!(core.lane().root(), real(&front));
-        let notes = &core.lane().resolved().notes;
+        assert_ne!(core.sessions[0].id(), core.sessions[2].id());
+        assert_eq!(core.session().root(), real(&front));
+        let notes = &core.session().resolved().notes;
         let said = |what: &str, root: &std::path::Path| {
             notes
                 .iter()
@@ -1726,12 +1737,12 @@ mod tests {
     fn a_save_keeps_the_session_claim_after_its_owner_is_removed() {
         let dir = tempfile::tempdir().unwrap();
         let mut core = a_repl(dir.path(), std::sync::Arc::new(Recording::default()), "m");
-        let id = core.lane().id().to_string();
+        let id = core.session().id().to_string();
         let store = core.store.clone();
-        core.lane_mut()
+        core.session_mut()
             .talk
             .reclaim(Some(store.claim(dir.path(), &id).unwrap()));
-        let save = super::Save::of(core.lane(), &store);
+        let save = super::Save::of(core.session(), &store);
         drop(core);
         assert!(store.claim(dir.path(), &id).is_err());
         drop(save);
@@ -1744,11 +1755,11 @@ mod tests {
     async fn a_save_from_behind_never_lands_after_the_one_that_waited() {
         let dir = tempfile::tempdir().unwrap();
         let mut core = a_repl(dir.path(), std::sync::Arc::new(Recording::default()), "m");
-        let id = core.lane().id().to_string();
-        core.lane_mut().push_note("the earlier one");
-        core.save_lane_behind(0);
-        core.lane_mut().push_note("the later one");
-        core.save_lane(0).expect("the later save");
+        let id = core.session().id().to_string();
+        core.session_mut().push_note("the earlier one");
+        core.save_session_behind(0);
+        core.session_mut().push_note("the later one");
+        core.save_session(0).expect("the later save");
         crate::core::saves::flush().await;
 
         let path = core.store.path_of(dir.path(), &id);
@@ -1759,7 +1770,7 @@ mod tests {
     }
 
     // `/mv` into a subdirectory of a checkout names that checkout, as opening
-    // a lane there does: one answer to "which checkout is this path in".
+    // a session there does: one answer to "which checkout is this path in".
     #[test]
     fn moving_into_a_subdirectory_names_the_checkout_it_is_in() {
         let repo = crate::core::worktree::test_repo();
@@ -1768,49 +1779,49 @@ mod tests {
         std::fs::create_dir_all(&deep).unwrap();
         let mut core = a_repl(repo.path(), std::sync::Arc::new(Recording::default()), "m");
         core.move_to(&deep.display().to_string()).unwrap();
-        assert_eq!(core.lane().root(), deep.canonicalize().unwrap());
+        assert_eq!(core.session().root(), deep.canonicalize().unwrap());
     }
 
-    // An opened lane is cloned from another's agent, so it would share that
+    // An opened session is cloned from another's agent, so it would share that
     // meter unless given its own; a session taken up counts from its own file.
     #[test]
-    fn spend_is_one_lanes_and_one_sessions() {
+    fn spend_is_one_sessions_and_one_sessions() {
         let dir = tempfile::tempdir().unwrap();
         let mut core = a_repl(dir.path(), std::sync::Arc::new(Recording::default()), "m");
         let spent = agent::Totals {
             cost: 1.0,
             ..Default::default()
         };
-        core.lane().agent().meter.reset(spent);
+        core.session().agent().meter.reset(spent);
 
         let ws = tool::Workspace::new(dir.path()).unwrap();
-        core.open_lane(ws, 0).unwrap();
-        assert_eq!(core.lane().spent(), agent::Totals::default());
-        assert_eq!(core.lanes[0].spent(), spent);
+        core.open_session(ws, 0).unwrap();
+        assert_eq!(core.session().spent(), agent::Totals::default());
+        assert_eq!(core.sessions[0].spent(), spent);
 
-        core.lanes.show(0);
+        core.sessions.show(0);
         core.save().unwrap();
-        let left = core.lane().talk.id.clone();
+        let left = core.session().talk.id.clone();
         core.fresh_session();
-        assert_eq!(core.lane().spent(), agent::Totals::default());
+        assert_eq!(core.session().spent(), agent::Totals::default());
 
         core.resume(&left).unwrap();
-        assert_eq!(core.lane().spent(), spent, "the saved figure comes back");
+        assert_eq!(core.session().spent(), spent, "the saved figure comes back");
     }
 
-    // Every model call names the conversation the lane is on, and a new one
+    // Every model call names the conversation the session is on, and a new one
     // is named afresh: a host that routes by it sees one id per conversation.
     #[test]
-    fn the_context_names_the_conversation_the_lane_is_on() {
+    fn the_context_names_the_conversation_the_session_is_on() {
         let dir = tempfile::tempdir().unwrap();
         let mut core = a_repl(dir.path(), std::sync::Arc::new(Recording::default()), "m");
-        let first = core.lane().id().to_string();
-        assert_eq!(core.lane().ctx().session(), Some(first.as_str()));
+        let first = core.session().id().to_string();
+        assert_eq!(core.session().ctx().session(), Some(first.as_str()));
 
         core.fresh_session();
-        let fresh = core.lane().id().to_string();
+        let fresh = core.session().id().to_string();
         assert_ne!(fresh, first);
-        assert_eq!(core.lane().ctx().session(), Some(fresh.as_str()));
+        assert_eq!(core.session().ctx().session(), Some(fresh.as_str()));
     }
 
     #[test]
@@ -1821,11 +1832,11 @@ mod tests {
         let table = std::sync::Arc::new(crate::driver::background::Table::default());
         core.enable_background(table.clone());
         let service = crate::driver::background::Commands::new(table).start(
-            core.lane().root().to_path_buf().into(),
+            core.session().root().to_path_buf().into(),
             ::execution::background::Invocation::shell("service"),
             Default::default(),
         );
-        let old_messages = core.lane().messages();
+        let old_messages = core.session().messages();
         let wire = message::WireMessage {
             id: crate::execution::messages::new_id(),
             session: old_messages.session(),
@@ -1835,9 +1846,9 @@ mod tests {
             body: vec![message::Block::Text("work".into())],
         };
         let receipt = service.channel().message(wire.clone()).unwrap();
-        assert_eq!(core.lane().queue().lock().len(), 1);
+        assert_eq!(core.session().queue().lock().len(), 1);
         core.fresh_session();
-        assert!(core.lane().queue().is_empty());
+        assert!(core.session().queue().is_empty());
         assert!(matches!(
             old_messages
                 .response(&receipt.request)
@@ -1852,9 +1863,9 @@ mod tests {
         assert!(service.channel().message(wire.clone()).is_err());
         let mut next = wire;
         next.id = crate::execution::messages::new_id();
-        next.session = core.lane().messages().session();
+        next.session = core.session().messages().session();
         service.channel().message(next).unwrap();
-        assert_eq!(core.lane().queue().lock().len(), 1);
+        assert_eq!(core.session().queue().lock().len(), 1);
     }
 
     // A view carried over would let the next session edit unread, and tell
@@ -1864,11 +1875,11 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let mut core = a_repl(dir.path(), std::sync::Arc::new(Recording::default()), "m");
         let seen = dir.path().join("a.txt");
-        core.lane().ctx().note_view(&seen, "old");
+        core.session().ctx().note_view(&seen, "old");
         std::fs::write(&seen, "new").unwrap();
         core.fresh_session();
-        assert!(core.lane().ctx().viewed(&seen).is_none());
-        assert_eq!(core.lane().drift(), None);
+        assert!(core.session().ctx().viewed(&seen).is_none());
+        assert_eq!(core.session().drift(), None);
     }
 
     // A run takes the notes filed while it works; it leaves the rest, and
@@ -1878,17 +1889,17 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let mut core = a_repl(dir.path(), std::sync::Arc::new(Recording::default()), "m");
         assert!(
-            core.lane().notes().is_none(),
+            core.session().notes().is_none(),
             "a note at home is filed at once"
         );
-        let session = core.lane_mut().take_session().unwrap();
-        let notes = core.lane().notes().unwrap();
-        core.lane_mut().push_plain("a row");
-        core.lane_mut().push_note("taken");
-        core.lane_mut().push_note("left");
+        let session = core.session_mut().take_session().unwrap();
+        let notes = core.session().notes().unwrap();
+        core.session_mut().push_plain("a row");
+        core.session_mut().push_note("taken");
+        core.session_mut().push_note("left");
         assert_eq!(notes.take().as_deref(), Some("taken"));
-        core.lane_mut().return_session(session);
-        let filed: Vec<_> = (core.lane().session().unwrap().entries().iter())
+        core.session_mut().return_session(session);
+        let filed: Vec<_> = (core.session().session().unwrap().entries().iter())
             .filter_map(|e| match e {
                 agent::session::Entry::Note { note, .. } => Some(note.as_str()),
                 agent::session::Entry::Plain { text, .. } => Some(text.as_str()),
@@ -1906,22 +1917,22 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path().to_path_buf();
         let mut core = a_repl(&root, std::sync::Arc::new(Recording::default()), "m");
-        core.lane_mut().push_note("noted while idle");
+        core.session_mut().push_note("noted while idle");
         assert!(matches!(
             core.dispatch(Intent::Builtin(Builtin::New)),
             Step::Swap(_)
         ));
         assert!(core.store.filed(&root, "s1"));
 
-        let left = core.lane().id().to_string();
-        core.lane_mut().push_note("noted again");
+        let left = core.session().id().to_string();
+        core.session_mut().push_note("noted again");
         std::fs::write(root.join("blocker"), "").unwrap();
         core.store = pi_store::session::Store::new(root.join("blocker/state"));
         match core.dispatch(Intent::Builtin(Builtin::New)) {
             Step::Notice(why) => assert!(why.contains("not saved"), "{why}"),
             step => panic!("a session that cannot be saved is not left: {step:?}"),
         }
-        assert_eq!(core.lane().id(), left);
+        assert_eq!(core.session().id(), left);
     }
 
     // A rebuild from the config in force must not take the files' stamps as
@@ -1933,10 +1944,10 @@ mod tests {
         std::fs::write(&settings, "").unwrap();
         let mut core = a_repl(dir.path(), std::sync::Arc::new(Recording::default()), "m");
         core.pinned.config = Some(settings.display().to_string());
-        let was = core.lane().resolved().watched.clone();
+        let was = core.session().resolved().watched.clone();
         core.effort("high");
-        assert_eq!(core.lane().agent().brief.effort.name(), "high");
-        assert_eq!(core.lane().resolved().watched, was);
+        assert_eq!(core.session().agent().brief.effort.name(), "high");
+        assert_eq!(core.session().resolved().watched, was);
         assert!(core.refresh_config().is_some());
     }
 
@@ -1958,7 +1969,7 @@ mod tests {
         assert!(core.commands().iter().any(|c| c.word == "/haiku"));
     }
 
-    // The test lane's resolution with one script, `name`, written into `dir`
+    // The test session's resolution with one script, `name`, written into `dir`
     // and read into its registry.
     fn with_script(dir: &std::path::Path, name: &str, script: &str) -> super::Resolved {
         use std::sync::Arc;
@@ -1992,9 +2003,9 @@ mod tests {
         (agent, resolved)
     }
 
-    // Only the lane offers wrappers that can start background commands.
+    // Only the session offers wrappers that can start background commands.
     #[tokio::test]
-    async fn only_the_lane_offers_background_script_wrappers() {
+    async fn only_the_session_offers_background_script_wrappers() {
         use std::sync::Arc;
 
         let dir = tempfile::tempdir().unwrap();
@@ -2008,13 +2019,13 @@ mod tests {
         let ctx = tool::Ctx::new(tool::Workspace::new(dir.path()).unwrap());
         let off = |registry: &tool::Registry| registry.get("off").unwrap();
         let args = serde_json::json!({});
-        let lane = off(&agent.brief.registry).execute(args.clone(), &ctx).await;
-        assert!(lane.unwrap().flatten().contains("command #1"));
+        let session = off(&agent.brief.registry).execute(args.clone(), &ctx).await;
+        assert!(session.unwrap().flatten().contains("command #1"));
         assert!(resolved.brief.registry.get("off").is_none());
     }
 
     #[test]
-    fn a_lanes_shell_exposes_background_controls_without_a_separate_command_tool() {
+    fn a_sessions_shell_exposes_background_controls_without_a_separate_command_tool() {
         use std::sync::Arc;
 
         let (agent, _) = armed(super::a_resolved(""), Some(Arc::default()));
@@ -2036,7 +2047,7 @@ mod tests {
         );
     }
 
-    // A script cannot stand in for a tool the lane hands out: the built-in
+    // A script cannot stand in for a tool the session hands out: the built-in
     // keeps the name and says the script was skipped, rather than leaving
     // it silently gone.
     #[test]
@@ -2067,7 +2078,7 @@ mod tests {
             assert!(
                 (resolved.brief.registry.get(name))
                     .is_none_or(|t| t.description() == "my own tool"),
-                "the child gained a lane's tool"
+                "the child gained a session's tool"
             );
         }
     }
@@ -2109,22 +2120,22 @@ mod tests {
         let to = from.join("new_project");
         std::fs::create_dir(&to).unwrap();
         let mut core = a_repl(&from, std::sync::Arc::new(Recording::default()), "model-a");
-        core.lane_mut().push_note("said before the move");
+        core.session_mut().push_note("said before the move");
         core.save().unwrap();
 
         let step = core.move_to("new_project").unwrap();
         assert!(matches!(step, crate::input::Step::Moved(_)));
-        assert_eq!(core.lane().root(), to);
+        assert_eq!(core.session().root(), to);
         assert!(core.store.filed(&to, "s1"), "record moved");
         assert!(!core.store.path_of(&from, "s1").exists(), "kept once");
-        let session = core.lane().session().unwrap();
+        let session = core.session().session().unwrap();
         let text = serde_json::to_string(session.entries()).unwrap();
         assert!(text.contains("said before the move"), "transcript kept");
         assert!(text.contains("moved from"), "the model is told");
         assert!(core.store.claim(&to, "s1").is_err(), "still held here");
 
         assert!(core.move_to("nowhere").is_err(), "a missing dir is refused");
-        assert_eq!(core.lane().root(), to, "and changes nothing");
+        assert_eq!(core.session().root(), to, "and changes nothing");
     }
 
     // What the user said is handed back and goes with everything after it;
@@ -2136,7 +2147,7 @@ mod tests {
         use llm::message::{AssistantContent, Text};
         let dir = tempfile::tempdir().unwrap();
         let mut core = a_repl(dir.path(), std::sync::Arc::new(Recording::default()), "m");
-        let session = core.lane_mut().talk.transcript.home_mut().unwrap();
+        let session = core.session_mut().talk.transcript.home_mut().unwrap();
         let first = session.prompt("first");
         let reply =
             session.push_assistant(vec![AssistantContent::Text(Text { text: "ok".into() })]);
@@ -2145,7 +2156,9 @@ mod tests {
             core.dispatch(Intent::Builtin(Builtin::Rewind(id)))
         };
         let on_disk = |core: &crate::core::Core| {
-            let path = core.store.path_of(core.lane().root(), core.lane().id());
+            let path = core
+                .store
+                .path_of(core.session().root(), core.session().id());
             pi_store::session::Store::read(&path)
                 .unwrap()
                 .session
@@ -2183,7 +2196,9 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let mut core = a_repl(dir.path(), std::sync::Arc::new(Recording::default()), "m");
         let filed = |core: &crate::core::Core| {
-            let path = core.store.path_of(core.lane().root(), core.lane().id());
+            let path = core
+                .store
+                .path_of(core.session().root(), core.session().id());
             pi_store::session::Store::read(&path).unwrap().name
         };
 

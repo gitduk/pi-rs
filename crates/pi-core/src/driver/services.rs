@@ -54,7 +54,7 @@ pub struct Services {
     /// Session id → the socket bound for it, unlinked when dropped.
     sockets: Mutex<HashMap<String, Socket>>,
     /// Each session's status slots: a connection's latest text, kept only
-    /// while it is up. A row draws its session's, never another lane's.
+    /// while it is up. A row draws its session's, never another session's.
     slots: Mutex<HashMap<String, Slots>>,
     /// Where the next connection's slot number comes from.
     next_slot: Arc<AtomicU64>,

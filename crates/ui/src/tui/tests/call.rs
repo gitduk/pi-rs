@@ -4,29 +4,28 @@ use crate::tui::mouse::Target;
 use crate::tui::row::{Call, Row};
 use crate::tui::screen::plain;
 use crate::tui::scrollback::{Folds, scrollback_from};
-use pi_core::core::lane::Lane;
 use pi_store::icons;
 
 use super::harness::*;
 
 #[test]
 fn automatic_skills_share_one_row_live_and_on_rebuild() {
-    use agent::session::{Context, Session};
+    use agent::session::{Context, Session as Chat};
 
-    let mut session = Session::new();
+    let mut chat = Chat::new();
     for name in ["rust-best-practices", "rust-port", "rust-review"] {
-        session.push_context(Context {
+        chat.push_context(Context {
             source: skills::source(name),
             text: "instructions for the model".into(),
         });
     }
 
     let mut ui = test_ui(80, 24);
-    let (_dir, mut lane) = a_running_lane();
+    let (_dir, mut session) = a_running_session();
     let mut view = View::default();
-    let (first, rest) = session.entries().split_at(1);
+    let (first, rest) = chat.entries().split_at(1);
     ui.on_event(
-        &mut lane,
+        &mut session,
         &mut view,
         agent::Event::Committed {
             entries: first.to_vec(),
@@ -38,11 +37,11 @@ fn automatic_skills_share_one_row_live_and_on_rebuild() {
     let event = agent::Event::Committed {
         entries: rest.to_vec(),
     };
-    ui.on_event(&mut lane, &mut view, event.clone());
-    ui.on_event(&mut lane, &mut view, event);
+    ui.on_event(&mut session, &mut view, event.clone());
+    ui.on_event(&mut session, &mut view, event);
 
     let rebuilt = scrollback_from(
-        &session,
+        &chat,
         &paint,
         &mut Folds::default(),
         std::path::Path::new("/w/pi"),
@@ -133,7 +132,7 @@ fn a_prompt_joining_the_run_spends_the_unsend() {
     use agent::session::{Entry, EntryId};
 
     let mut ui = test_ui(80, 24);
-    let (_dir, mut lane) = a_running_lane();
+    let (_dir, mut session) = a_running_session();
     let mut view = View::default();
     let committed = |view: &View| {
         matches!(
@@ -146,7 +145,7 @@ fn a_prompt_joining_the_run_spends_the_unsend() {
     view.state.work = a_turn(false);
     // A note filed mid-run is not the user asking again.
     ui.on_event(
-        &mut lane,
+        &mut session,
         &mut view,
         commit(vec![Entry::Note {
             id: EntryId(1),
@@ -157,7 +156,7 @@ fn a_prompt_joining_the_run_spends_the_unsend() {
     assert!(!committed(&view), "a note leaves the prompt unsendable");
 
     ui.on_event(
-        &mut lane,
+        &mut session,
         &mut view,
         commit(vec![Entry::Ask {
             id: EntryId(2),
@@ -179,12 +178,12 @@ fn a_prompt_joining_the_run_spends_the_unsend() {
 #[test]
 fn an_errored_tool_adopts_its_full_body() {
     let mut ui = test_ui(80, 24);
-    let (_dir, mut lane) = a_running_lane();
+    let (_dir, mut session) = a_running_session();
     let mut view = View::default();
     let body = "edit refused:\nline one\nline two";
 
     ui.on_event(
-        &mut lane,
+        &mut session,
         &mut view,
         agent::Event::ToolQueued {
             id: "c1".into(),
@@ -193,7 +192,7 @@ fn an_errored_tool_adopts_its_full_body() {
         },
     );
     ui.on_event(
-        &mut lane,
+        &mut session,
         &mut view,
         agent::Event::ToolEnd {
             id: "c1".into(),
@@ -205,7 +204,7 @@ fn an_errored_tool_adopts_its_full_body() {
     );
     // What the loop files for the call: the error, and the screen it showed.
     ui.on_event(
-        &mut lane,
+        &mut session,
         &mut view,
         agent::Event::Committed {
             entries: vec![failed_entry(7, "c1", "edit", body)],
@@ -223,11 +222,11 @@ fn an_errored_tool_adopts_its_full_body() {
 #[test]
 fn a_wrapped_pending_batch_tags_every_row_it_takes() {
     let mut ui = test_ui(40, 24);
-    let (_dir, mut lane) = a_running_lane();
+    let (_dir, mut session) = a_running_session();
     let mut view = View::default();
 
     ui.on_event(
-        &mut lane,
+        &mut session,
         &mut view,
         agent::Event::ToolQueued {
             id: "c-long".into(),
@@ -237,7 +236,7 @@ fn a_wrapped_pending_batch_tags_every_row_it_takes() {
         },
     );
     ui.on_event(
-        &mut lane,
+        &mut session,
         &mut view,
         agent::Event::ToolQueued {
             id: "c-read".into(),
@@ -245,12 +244,12 @@ fn a_wrapped_pending_batch_tags_every_row_it_takes() {
             args: serde_json::json!({}),
         },
     );
-    ui.flush(&lane, &mut view);
+    ui.flush(&session, &mut view);
 
     // Collapsed, the batch is one row; open it so every call holds a
     // row, then the long one wraps.
     ui.key(
-        &lane,
+        &session,
         &mut view,
         mouse_event(
             crossterm::event::MouseEventKind::Down(crossterm::event::MouseButton::Left),
@@ -258,7 +257,7 @@ fn a_wrapped_pending_batch_tags_every_row_it_takes() {
         ),
         false,
     );
-    ui.flush(&lane, &mut view);
+    ui.flush(&session, &mut view);
 
     let tagged = live_pending_rows(&ui);
     assert_eq!(
@@ -268,7 +267,7 @@ fn a_wrapped_pending_batch_tags_every_row_it_takes() {
 
     // The tail of the wrapped batch answers; the rows after it do not.
     ui.key(
-        &lane,
+        &session,
         &mut view,
         mouse_event(
             crossterm::event::MouseEventKind::Down(crossterm::event::MouseButton::Left),
@@ -277,9 +276,9 @@ fn a_wrapped_pending_batch_tags_every_row_it_takes() {
         false,
     );
     assert!(!ui.live_tools_shown, "the wrapped batch's tail answers");
-    ui.flush(&lane, &mut view);
+    ui.flush(&session, &mut view);
     ui.key(
-        &lane,
+        &session,
         &mut view,
         mouse_event(
             crossterm::event::MouseEventKind::Down(crossterm::event::MouseButton::Left),
@@ -295,11 +294,11 @@ fn a_wrapped_pending_batch_tags_every_row_it_takes() {
 #[test]
 fn a_batch_in_flight_hands_its_remainder_to_the_row_that_opens() {
     let mut ui = test_ui(80, 24);
-    let (_dir, mut lane) = a_running_lane();
+    let (_dir, mut session) = a_running_session();
     let mut view = View::default();
-    read_queued(&mut ui, &mut lane, &mut view, "a", "a.rs");
-    read_queued(&mut ui, &mut lane, &mut view, "b", "b.rs");
-    ui.flush(&lane, &mut view);
+    read_queued(&mut ui, &mut session, &mut view, "a", "a.rs");
+    read_queued(&mut ui, &mut session, &mut view, "b", "b.rs");
+    ui.flush(&session, &mut view);
 
     // No row yet, so the batch is a line of its own: collapsed, the
     // newest with a count for the rest.
@@ -308,8 +307,8 @@ fn a_batch_in_flight_hands_its_remainder_to_the_row_that_opens() {
 
     // The first lands. Its row opens where the batch was drawn, and takes
     // the call still out with it. Each call keeps its own line.
-    read_landed(&mut ui, &mut lane, &mut view, 7, "a", "a.rs");
-    ui.flush(&lane, &mut view);
+    read_landed(&mut ui, &mut session, &mut view, 7, "a", "a.rs");
+    ui.flush(&session, &mut view);
     assert_eq!(
         live_pending_rows(&ui),
         0,
@@ -326,12 +325,12 @@ fn a_batch_in_flight_hands_its_remainder_to_the_row_that_opens() {
 #[test]
 fn a_modifying_call_keeps_its_line() {
     let mut ui = test_ui(80, 24);
-    let (_dir, mut lane) = a_running_lane();
+    let (_dir, mut session) = a_running_session();
     let mut view = View::default();
-    read_queued(&mut ui, &mut lane, &mut view, "a", "a.rs");
-    read_landed(&mut ui, &mut lane, &mut view, 7, "a", "a.rs");
+    read_queued(&mut ui, &mut session, &mut view, "a", "a.rs");
+    read_landed(&mut ui, &mut session, &mut view, 7, "a", "a.rs");
     ui.on_event(
-        &mut lane,
+        &mut session,
         &mut view,
         agent::Event::ToolQueued {
             id: "e".into(),
@@ -339,7 +338,7 @@ fn a_modifying_call_keeps_its_line() {
             args: serde_json::json!({"path": "b.rs"}),
         },
     );
-    ui.flush(&lane, &mut view);
+    ui.flush(&session, &mut view);
 
     assert_eq!(live_pending_rows(&ui), 1, "the edit holds a row of its own");
     let (live, _, _) = ui.live(&view, true, std::time::Instant::now());
@@ -359,10 +358,10 @@ fn a_modifying_call_keeps_its_line() {
 #[test]
 fn a_click_opens_what_a_running_call_printed() {
     let mut ui = test_ui(80, 24);
-    let (_dir, mut lane) = a_running_lane();
+    let (_dir, mut session) = a_running_session();
     let mut view = View::default();
     ui.on_event(
-        &mut lane,
+        &mut session,
         &mut view,
         agent::Event::ToolQueued {
             id: "c".into(),
@@ -371,7 +370,7 @@ fn a_click_opens_what_a_running_call_printed() {
         },
     );
     ui.on_event(
-        &mut lane,
+        &mut session,
         &mut view,
         agent::Event::ToolStart {
             id: "c".into(),
@@ -380,19 +379,19 @@ fn a_click_opens_what_a_running_call_printed() {
     );
     let printed: String = (1..=40).map(|n| format!("{n}\n")).collect();
     ui.on_event(
-        &mut lane,
+        &mut session,
         &mut view,
         agent::Event::ToolPrinted {
             id: "c".into(),
             text: printed,
         },
     );
-    ui.flush(&lane, &mut view);
+    ui.flush(&session, &mut view);
     let (closed, _, _) = ui.live(&view, false, std::time::Instant::now());
     assert_eq!(closed.len(), 1, "one line while closed");
 
     ui.key(
-        &lane,
+        &session,
         &mut view,
         mouse_event(
             crossterm::event::MouseEventKind::Down(crossterm::event::MouseButton::Left),
@@ -400,7 +399,7 @@ fn a_click_opens_what_a_running_call_printed() {
         ),
         false,
     );
-    ui.flush(&lane, &mut view);
+    ui.flush(&session, &mut view);
     let (open, _, _) = ui.live(&view, false, std::time::Instant::now());
     assert!(open.len() > 1, "the printed lines open under it");
     assert!(
@@ -413,7 +412,7 @@ fn a_click_opens_what_a_running_call_printed() {
     );
 
     ui.on_event(
-        &mut lane,
+        &mut session,
         &mut view,
         agent::Event::ToolEnd {
             id: "c".into(),
@@ -423,7 +422,7 @@ fn a_click_opens_what_a_running_call_printed() {
             took: std::time::Duration::ZERO,
         },
     );
-    ui.flush(&lane, &mut view);
+    ui.flush(&session, &mut view);
     assert!(
         !view.state.tools.iter().any(|t| t.open),
         "its end closes the view"
@@ -436,14 +435,14 @@ fn a_click_opens_what_a_running_call_printed() {
 #[test]
 fn a_click_after_a_prompt_opens_and_closes_its_own_call() {
     let mut ui = test_ui(80, 24);
-    let (_dir, mut lane) = a_running_lane();
+    let (_dir, mut session) = a_running_session();
     let mut view = View::default();
     for row in Row::prompt("go", 1, &Paint::new(false)) {
         view.surface.scrollback.push(row);
     }
     for (id, command) in [("c1", "seq 1 3"), ("c2", "seq 4 6")] {
         ui.on_event(
-            &mut lane,
+            &mut session,
             &mut view,
             agent::Event::ToolQueued {
                 id: id.into(),
@@ -452,7 +451,7 @@ fn a_click_after_a_prompt_opens_and_closes_its_own_call() {
             },
         );
         ui.on_event(
-            &mut lane,
+            &mut session,
             &mut view,
             agent::Event::ToolStart {
                 id: id.into(),
@@ -460,7 +459,7 @@ fn a_click_after_a_prompt_opens_and_closes_its_own_call() {
             },
         );
         ui.on_event(
-            &mut lane,
+            &mut session,
             &mut view,
             agent::Event::ToolPrinted {
                 id: id.into(),
@@ -468,7 +467,7 @@ fn a_click_after_a_prompt_opens_and_closes_its_own_call() {
             },
         );
     }
-    ui.flush(&lane, &mut view);
+    ui.flush(&session, &mut view);
     let at = ui
         .row_targets
         .iter()
@@ -483,16 +482,22 @@ fn a_click_after_a_prompt_opens_and_closes_its_own_call() {
 
 #[test]
 fn right_click_opens_the_resolved_file_on_the_visible_heading() {
-    use agent::session::{Drawn, Session, archive::Record};
+    use agent::session::{Drawn, Session as Chat, archive::Record};
     use crossterm::event::{MouseButton, MouseEventKind};
 
     let mut ui = test_ui(80, 24);
-    let (_dir, mut lane) = a_running_lane();
+    let (_dir, mut session) = a_running_session();
     let mut view = View::default();
-    let path = lane.root().join("notes.md");
-    read_queued(&mut ui, &mut lane, &mut view, "c1", "missing/../notes.md");
+    let path = session.root().join("notes.md");
+    read_queued(
+        &mut ui,
+        &mut session,
+        &mut view,
+        "c1",
+        "missing/../notes.md",
+    );
     ui.on_event(
-        &mut lane,
+        &mut session,
         &mut view,
         agent::Event::ToolStart {
             id: "c1".into(),
@@ -500,14 +505,14 @@ fn right_click_opens_the_resolved_file_on_the_visible_heading() {
         },
     );
     ui.on_event(
-        &mut lane,
+        &mut session,
         &mut view,
         agent::Event::ToolFile {
             id: "c1".into(),
             path: path.clone(),
         },
     );
-    ui.flush(&lane, &mut view);
+    ui.flush(&session, &mut view);
     let row = ui.regions.history.y
         + ui.row_targets
             .iter()
@@ -515,30 +520,30 @@ fn right_click_opens_the_resolved_file_on_the_visible_heading() {
             .unwrap() as u16;
     let click = mouse_event(MouseEventKind::Down(MouseButton::Right), row);
     assert!(matches!(
-        ui.key(&lane, &mut view, click, true),
+        ui.key(&session, &mut view, click, true),
         crate::tui::Asked::Own(crate::tui::Deed::OpenFile(file)) if file == path
     ));
     assert_eq!(ui.file_at(&view, ui.regions.history.right() - 1, row), None);
 
-    let mut session = Session::new();
-    session.push_drawn(vec![(
+    let mut chat = Chat::new();
+    chat.push_drawn(vec![(
         llm::message::ToolResult::text("c1", "read", "read notes.md"),
         Drawn {
             file: Some(path.as_path().into()),
             ..Default::default()
         },
     )]);
-    let entry = &session.entries()[0];
+    let entry = &chat.entries()[0];
     let record = serde_json::to_value(Record::from_entry(entry)).unwrap();
     let restored = serde_json::from_value::<Record>(record)
         .unwrap()
         .into_entry()
         .unwrap();
     assert_eq!(&restored, entry);
-    let session = Session::from_parts(vec![restored], 2, None);
+    let chat = Chat::from_parts(vec![restored], 2, None);
     let mut view = View::default();
-    ui.rebuild(&mut view, &session, &lane.root().join("new-workspace"));
-    ui.flush(&lane, &mut view);
+    ui.rebuild(&mut view, &chat, &session.root().join("new-workspace"));
+    ui.flush(&session, &mut view);
     let row = ui.regions.history.y
         + ui.row_targets
             .iter()
@@ -554,17 +559,17 @@ fn right_click_opens_the_resolved_file_on_the_visible_heading() {
 #[test]
 fn a_failing_call_never_joins_the_row() {
     let mut ui = test_ui(80, 24);
-    let (_dir, mut lane) = a_running_lane();
+    let (_dir, mut session) = a_running_session();
     let mut view = View::default();
-    read_queued(&mut ui, &mut lane, &mut view, "a", "a.rs");
-    read_landed(&mut ui, &mut lane, &mut view, 7, "a", "a.rs");
-    read_queued(&mut ui, &mut lane, &mut view, "b", "b.rs");
-    ui.flush(&lane, &mut view);
+    read_queued(&mut ui, &mut session, &mut view, "a", "a.rs");
+    read_landed(&mut ui, &mut session, &mut view, 7, "a", "a.rs");
+    read_queued(&mut ui, &mut session, &mut view, "b", "b.rs");
+    ui.flush(&session, &mut view);
     // Out and held: the row draws it.
     assert_eq!(live_pending_rows(&ui), 0);
 
     ui.on_event(
-        &mut lane,
+        &mut session,
         &mut view,
         agent::Event::ToolEnd {
             id: "b".into(),
@@ -574,7 +579,7 @@ fn a_failing_call_never_joins_the_row() {
             took: std::time::Duration::ZERO,
         },
     );
-    ui.flush(&lane, &mut view);
+    ui.flush(&session, &mut view);
 
     // The row is back to what it keeps, and the ✗ holds the line its own
     // row will take.
@@ -594,13 +599,13 @@ fn a_failing_call_never_joins_the_row() {
     // Filing it leaves the row where it was and puts the ✗ where its line
     // was: nothing moved.
     ui.on_event(
-        &mut lane,
+        &mut session,
         &mut view,
         agent::Event::Committed {
             entries: vec![failed_entry(8, "b", "read", "Error: no such file")],
         },
     );
-    ui.flush(&lane, &mut view);
+    ui.flush(&session, &mut view);
     let rows = drawn_rows(&view);
     assert_eq!(rows.len(), 2, "the row and the ✗ under it: {rows:?}");
     assert_eq!(rows[0], format!("{} read a.rs", icons::DONE_MARK));
@@ -618,10 +623,10 @@ fn a_failing_call_keeps_where_it_ran() {
     // The rows are read at the screen's width, so the drift check paints the
     // row at the width it is read back at.
     let mut ui = test_ui(80, 24);
-    let (_dir, mut lane) = a_running_lane();
+    let (_dir, mut session) = a_running_session();
     let mut view = View::default();
     ui.on_event(
-        &mut lane,
+        &mut session,
         &mut view,
         agent::Event::ToolQueued {
             id: "b".into(),
@@ -630,7 +635,7 @@ fn a_failing_call_keeps_where_it_ran() {
         },
     );
     ui.on_event(
-        &mut lane,
+        &mut session,
         &mut view,
         agent::Event::ToolEnd {
             id: "b".into(),
@@ -641,13 +646,13 @@ fn a_failing_call_keeps_where_it_ran() {
         },
     );
     ui.on_event(
-        &mut lane,
+        &mut session,
         &mut view,
         agent::Event::Committed {
             entries: vec![failed_entry(8, "b", "bash", "no such dir")],
         },
     );
-    ui.flush(&lane, &mut view);
+    ui.flush(&session, &mut view);
     let rows = drawn_rows(&view);
     assert!(
         rows.iter()
@@ -661,10 +666,10 @@ fn a_failing_call_keeps_where_it_ran() {
 #[test]
 fn a_call_keeps_how_long_it_ran() {
     let mut ui = test_ui(80, 24);
-    let (_dir, mut lane) = a_running_lane();
+    let (_dir, mut session) = a_running_session();
     let mut view = View::default();
     ui.on_event(
-        &mut lane,
+        &mut session,
         &mut view,
         agent::Event::ToolQueued {
             id: "b".into(),
@@ -673,7 +678,7 @@ fn a_call_keeps_how_long_it_ran() {
         },
     );
     ui.on_event(
-        &mut lane,
+        &mut session,
         &mut view,
         agent::Event::ToolEnd {
             id: "b".into(),
@@ -688,13 +693,13 @@ fn a_call_keeps_how_long_it_ran() {
         *took = Some(std::time::Duration::from_millis(5_400));
     }
     ui.on_event(
-        &mut lane,
+        &mut session,
         &mut view,
         agent::Event::Committed {
             entries: vec![entry],
         },
     );
-    ui.flush(&lane, &mut view);
+    ui.flush(&session, &mut view);
     let rows = drawn_rows(&view);
     let sep = icons::PART_SEP;
     assert!(
@@ -706,20 +711,20 @@ fn a_call_keeps_how_long_it_ran() {
 
 #[test]
 fn a_stopped_tool_call_is_silenced_in_tui() {
-    let mut session = agent::session::Session::new();
-    session.prompt("run check");
-    session.push_assistant(vec![llm::message::AssistantContent::ToolCall(
+    let mut chat = agent::session::Session::new();
+    chat.prompt("run check");
+    chat.push_assistant(vec![llm::message::AssistantContent::ToolCall(
         llm::message::ToolCall {
             id: "c1".into(),
             name: "bash".into(),
             args: serde_json::json!({ "command": "cargo check" }),
         },
     )]);
-    session.close_open(agent::session::STOPPED_CALL);
-    session.send_prompt("do something else", None::<String>);
+    chat.close_open(agent::session::STOPPED_CALL);
+    chat.send_prompt("do something else", None::<String>);
 
     // The rebuild draws nothing of it: the call it would leave is none.
-    let stopped_entry = &session.entries()[2];
+    let stopped_entry = &chat.entries()[2];
     assert!(matches!(stopped_entry, agent::session::Entry::Tool { .. }));
     assert!(
         crate::tui::scrollback::call_of(&mut Folds::default(), stopped_entry).is_none(),
@@ -741,9 +746,15 @@ fn live_pending_rows(ui: &crate::tui::Ui) -> usize {
 
 // A read taken into its batch; `read_landed` ends it. Between them they
 // decide what the screen draws.
-fn read_queued(ui: &mut crate::tui::Ui, lane: &mut Lane, view: &mut View, call: &str, path: &str) {
+fn read_queued(
+    ui: &mut crate::tui::Ui,
+    session: &mut pi_core::core::session::Session,
+    view: &mut View,
+    call: &str,
+    path: &str,
+) {
     ui.on_event(
-        lane,
+        session,
         view,
         agent::Event::ToolQueued {
             id: call.into(),
@@ -755,14 +766,14 @@ fn read_queued(ui: &mut crate::tui::Ui, lane: &mut Lane, view: &mut View, call: 
 
 fn read_landed(
     ui: &mut crate::tui::Ui,
-    lane: &mut Lane,
+    session: &mut pi_core::core::session::Session,
     view: &mut View,
     id: u64,
     call: &str,
     path: &str,
 ) {
     ui.on_event(
-        lane,
+        session,
         view,
         agent::Event::ToolEnd {
             id: call.into(),
@@ -773,7 +784,7 @@ fn read_landed(
         },
     );
     ui.on_event(
-        lane,
+        session,
         view,
         agent::Event::Committed {
             entries: vec![tool_entry(id, call, "read", path)],

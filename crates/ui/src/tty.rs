@@ -326,7 +326,7 @@ mod tests {
         assert_eq!(text_of(b"look at src/ui.rs"), "look at src/ui.rs");
         assert_eq!(text_of("なにか書く".as_bytes()), "なにか書く");
         assert_eq!(text_of(b"one\ntwo\n"), "one\ntwo\n");
-        // A control byte is a key: Enter, Tab, Ctrl-C, Backspace, Escape.
+        // A control byte is a key: Enter, Session, Ctrl-C, Backspace, Escape.
         assert_eq!(text_of(b"a\rb\tc\x03d\x7fe\x1bf"), "abcdef");
     }
 

@@ -8,16 +8,16 @@ use pi_store::listing::{Listing, Row};
 use pi_store::text;
 
 pub(super) fn listing(core: &Core, target: &Target) -> Listing {
-    let lane = core.lane();
-    let brief = &lane.agent().brief;
-    let blocks = &lane.resolved().prompt_blocks;
+    let session = core.session();
+    let brief = &session.agent().brief;
+    let blocks = &session.resolved().prompt_blocks;
     match target {
         Target::System => system(&brief.system, blocks, ""),
         Target::Prompt(name) => system(&brief.system, blocks, name),
         Target::Tools => tools(&brief.registry, ""),
         Target::Tool(name) => tools(&brief.registry, name),
-        Target::Messages => match lane.session() {
-            Some(session) => messages::listing(&session.context_view(), lane.agent().spec(), ""),
+        Target::Messages => match session.session() {
+            Some(chat) => messages::listing(&chat.context_view(), session.agent().spec(), ""),
             None => Listing::say([
                 "Message details are unavailable during a run. Try again after it finishes.",
             ]),

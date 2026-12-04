@@ -170,9 +170,9 @@ pub enum Action {
     AppCancel,
     // Leave, from anywhere: the cancel key twice.
     AppQuit,
-    LanePrev,
-    LaneNext,
-    LaneClose,
+    SessionPrev,
+    SessionNext,
+    SessionClose,
     ThinkFold,
     // Into Normal from Insert; the sequence's first character comes back off
     // the line.
@@ -474,25 +474,25 @@ const BINDINGS: &[Binding] = &[
     // Normal mode from here down: every key is a bare character, since this
     // layer only adds atop `Editor`. `normal.` prefixes an id only where needed.
     Binding {
-        id: "lane.prev",
-        action: A::LanePrev,
+        id: "session.prev",
+        action: A::SessionPrev,
         when: LINE.normal(),
         keys: &["H"],
-        note: "the previous open tab",
+        note: "the previous open session",
     },
     Binding {
-        id: "lane.next",
-        action: A::LaneNext,
+        id: "session.next",
+        action: A::SessionNext,
         when: LINE.normal(),
         keys: &["L"],
-        note: "the next open tab",
+        note: "the next open session",
     },
     Binding {
-        id: "lane.close",
-        action: A::LaneClose,
+        id: "session.close",
+        action: A::SessionClose,
         when: LINE.normal().empty(),
         keys: &["x"],
-        note: "close the current tab",
+        note: "close the current session",
     },
     // The window, where the lowercase pair moves through recall instead.
     Binding {
@@ -1581,7 +1581,7 @@ mod tests {
     }
 
     #[test]
-    fn normal_x_closes_tab_only_on_an_empty_line() {
+    fn normal_x_closes_session_only_on_an_empty_line() {
         let keys = Keys::default();
         let normal = |line_empty| Layers {
             mode: Mode::Normal,
@@ -1590,7 +1590,7 @@ mod tests {
         };
         assert_eq!(
             keys.action(press("x"), normal(true)),
-            Some(Action::LaneClose)
+            Some(Action::SessionClose)
         );
         assert_eq!(
             keys.action(press("x"), normal(false)),

@@ -8,10 +8,10 @@ use agent::seams::Note;
 use agent::session::Prompt;
 
 use super::background::Table;
-use crate::core::lane::Notes;
+use crate::core::session::Notes;
 use crate::execution::queue::{Pending, Queue, Queued};
 
-/// What a running turn takes at its request boundaries: notes, and the lane's
+/// What a running turn takes at its request boundaries: notes, and the session's
 /// queued inputs, joined rather than started.
 pub struct Input {
     root: PathBuf,
@@ -20,7 +20,7 @@ pub struct Input {
     queue: Option<Queue>,
     messages: Option<Calls>,
     joined: std::sync::Mutex<Vec<Joined>>,
-    checkpoint: Option<(crate::core::lane::Save, Arc<llm::meter::Meter>)>,
+    checkpoint: Option<(crate::core::session::Save, Arc<llm::meter::Meter>)>,
 }
 
 /// An input this run took, with the operation waiting to hear how it went.
@@ -84,14 +84,14 @@ impl Input {
 
     pub(crate) fn with_checkpoint(
         mut self,
-        save: crate::core::lane::Save,
+        save: crate::core::session::Save,
         meter: Arc<llm::meter::Meter>,
     ) -> Self {
         self.checkpoint = Some((save, meter));
         self
     }
 
-    /// The lane's queue: what the frontend submitted while this run holds it.
+    /// The session's queue: what the frontend submitted while this run holds it.
     pub(crate) fn with_queue(mut self, queue: Queue) -> Self {
         self.queue = Some(queue);
         self
@@ -302,7 +302,7 @@ impl agent::seams::Input for Input {
                     responder,
                     operation: request,
                 });
-            tracing::info!(target: "pi::session", lane = request.lane, request = request.id, message_id = linked.as_str(), "input joined the running turn");
+            tracing::info!(target: "pi::session", session = request.session, request = request.id, message_id = linked.as_str(), "input joined the running turn");
             return Some(prompt);
         }
     }

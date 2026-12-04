@@ -69,7 +69,7 @@ fn banner_height_tracks_wrapping_after_resizing() {
     use crate::tui::screen::{Piece, plain};
 
     let paint = Paint::new(true);
-    let mut resolved = (*pi_core::core::lane::a_resolved("")).clone();
+    let mut resolved = (*pi_core::core::session::a_resolved("")).clone();
     resolved.project = vec![
         (
             "tools".into(),
@@ -104,7 +104,7 @@ fn banner_height_tracks_wrapping_after_resizing() {
 #[test]
 fn banner_height_changes_invalidate_measurements() {
     let paint = Paint::new(true);
-    let resolved = pi_core::core::lane::a_resolved("");
+    let resolved = pi_core::core::session::a_resolved("");
     let mut row = Row::banner(&resolved, &paint);
     let width = 80;
     let mut heights = Vec::new();
@@ -207,7 +207,7 @@ fn mouse_scroll_reaches_both_ends_across_tool_and_prose_rows() {
     use crossterm::event::{Event, KeyModifiers, MouseEvent, MouseEventKind};
 
     let mut ui = test_ui(60, 12);
-    let (_dir, lane) = a_running_lane();
+    let (_dir, session) = a_running_session();
     let mut view = View::default();
     for i in 0..30 {
         view.surface
@@ -218,7 +218,7 @@ fn mouse_scroll_reaches_both_ends_across_tool_and_prose_rows() {
             true,
         ));
     }
-    ui.flush(&lane, &mut view);
+    ui.flush(&session, &mut view);
     let bottom = ui.drawn.clone();
     for kind in [MouseEventKind::ScrollUp, MouseEventKind::ScrollDown] {
         for _ in 0..view.surface.scrollback.len() * 2 {
@@ -228,8 +228,8 @@ fn mouse_scroll_reaches_both_ends_across_tool_and_prose_rows() {
                 row: ui.regions.history.y,
                 modifiers: KeyModifiers::NONE,
             });
-            ui.key(&lane, &mut view, event, false);
-            ui.flush(&lane, &mut view);
+            ui.key(&session, &mut view, event, false);
+            ui.flush(&session, &mut view);
         }
         match kind {
             MouseEventKind::ScrollUp => assert_eq!(ui.drawn[0], "explanation 0"),
@@ -245,7 +245,7 @@ fn a_tool_separator_does_not_toggle_the_preceding_group() {
     use crossterm::event::{Event, KeyModifiers, MouseButton, MouseEvent, MouseEventKind};
 
     let mut ui = test_ui(60, 14);
-    let (_dir, lane) = a_running_lane();
+    let (_dir, session) = a_running_session();
     let mut view = View::default();
     view.surface.scrollback.push(Row::steps(
         Step::Tool(call("read", "a.rs", "", "contents")),
@@ -254,7 +254,7 @@ fn a_tool_separator_does_not_toggle_the_preceding_group() {
     view.surface
         .scrollback
         .extend(Row::answer("explanation", &ui.paint));
-    ui.flush(&lane, &mut view);
+    ui.flush(&session, &mut view);
     let i = ui
         .row_targets
         .iter()
@@ -266,7 +266,7 @@ fn a_tool_separator_does_not_toggle_the_preceding_group() {
         MouseEventKind::Up(MouseButton::Left),
     ] {
         ui.key(
-            &lane,
+            &session,
             &mut view,
             Event::Mouse(MouseEvent {
                 kind,
@@ -283,7 +283,7 @@ fn a_tool_separator_does_not_toggle_the_preceding_group() {
 #[test]
 fn a_stream_after_tools_keeps_its_scrolled_position_when_it_lands() {
     let mut ui = test_ui(40, 12);
-    let (_dir, lane) = a_running_lane();
+    let (_dir, session) = a_running_session();
     let mut view = View::default();
     view.surface.scrollback.push(Row::steps(
         Step::Tool(call("read", "a.rs", "", "contents")),
@@ -292,16 +292,16 @@ fn a_stream_after_tools_keeps_its_scrolled_position_when_it_lands() {
     view.surface
         .stream
         .replace((1..=20).map(|i| format!("paragraph {i}\n\n")).collect());
-    ui.flush(&lane, &mut view);
+    ui.flush(&session, &mut view);
     ui.scroll_view(&mut view, true, 6);
-    ui.flush(&lane, &mut view);
+    ui.flush(&session, &mut view);
     let top = ui.drawn[0].clone();
     assert!(top.contains("paragraph"));
     view.surface.stream.push("paragraph 21\n\n");
-    ui.flush(&lane, &mut view);
+    ui.flush(&session, &mut view);
     assert_eq!(ui.drawn[0], top, "while the stream grows");
     ui.close(&mut view);
-    ui.flush(&lane, &mut view);
+    ui.flush(&session, &mut view);
     assert_eq!(ui.drawn[0], top, "when the separated paragraph lands");
 }
 
@@ -406,7 +406,7 @@ fn streamed(t: &mut Folds, scrollback: &mut Scrollback) {
 #[test]
 fn ctrl_t_toggles_thinking_visibility_and_tally() {
     let mut ui = test_ui(80, 16);
-    let (_dir, lane) = a_running_lane();
+    let (_dir, session) = a_running_session();
     let mut view = View::default();
 
     // Default is thinking hidden: thinking steps and live stream take no space,
@@ -423,24 +423,24 @@ fn ctrl_t_toggles_thinking_visibility_and_tally() {
             Step::Tool(call("bash", &format!("cmd {i}"), "", "")),
         );
     }
-    ui.flush(&lane, &mut view);
+    ui.flush(&session, &mut view);
     let hidden = ui.drawn.join("\n");
     assert!(!hidden.contains("thought"), "{hidden}");
     assert!(hidden.contains("8 bash"), "{hidden}");
     assert!(!hidden.contains("thinking line"), "{hidden}");
 
     // `ctrl+t` shows thinking lines and includes their tally.
-    ui.key(&lane, &mut view, ctrl('t'), false);
+    ui.key(&session, &mut view, ctrl('t'), false);
     assert!(ui.show_thinking);
-    ui.flush(&lane, &mut view);
+    ui.flush(&session, &mut view);
     let shown = ui.drawn.join("\n");
     assert!(shown.contains("1 thinking line"), "{shown}");
     assert!(shown.contains("8 bash"), "{shown}");
 
     // A second `ctrl+t` hides thinking again.
-    ui.key(&lane, &mut view, ctrl('t'), false);
+    ui.key(&session, &mut view, ctrl('t'), false);
     assert!(!ui.show_thinking);
-    ui.flush(&lane, &mut view);
+    ui.flush(&session, &mut view);
     let hidden_again = ui.drawn.join("\n");
     assert!(!hidden_again.contains("thought"), "{hidden_again}");
     assert!(!hidden_again.contains("thinking line"), "{hidden_again}");
@@ -537,17 +537,17 @@ fn rows_gone_below_the_window_leave_the_view_put() {
 #[test]
 fn a_wrapped_row_landing_below_moves_the_scroll_by_its_rows() {
     let mut ui = test_ui(20, 12);
-    let (_dir, lane) = a_running_lane();
+    let (_dir, session) = a_running_session();
     let mut view = View::default();
     view.surface.scrollback = (1..=12).map(|n| Row::notice(format!("row {n}"))).collect();
-    ui.flush(&lane, &mut view);
+    ui.flush(&session, &mut view);
     ui.scroll_view(&mut view, true, 2);
-    ui.flush(&lane, &mut view);
+    ui.flush(&session, &mut view);
     let (shown, scrolled) = (ui.drawn.clone(), view.surface.scroll.by);
 
     // 25 columns at a 19-column width: one line, two rows.
     view.surface.scrollback.push(Row::notice("x".repeat(25)));
-    ui.flush(&lane, &mut view);
+    ui.flush(&session, &mut view);
     assert_eq!(ui.drawn, shown, "the window stayed put");
     assert_eq!(view.surface.scroll.by, scrolled + 2, "on both wrapped rows");
 }
@@ -558,19 +558,19 @@ fn a_wrapped_row_landing_below_moves_the_scroll_by_its_rows() {
 fn folding_above_the_window_leaves_its_top_line_put() {
     let mut ui = test_ui(30, 8);
     ui.show_thinking = true;
-    let (_dir, lane) = a_running_lane();
+    let (_dir, session) = a_running_session();
     let mut view = View::default();
     view.surface.scrollback = vec![block(1, 6, true)].into();
     view.surface
         .scrollback
         .extend((1..=12).map(|n| Row::notice(format!("row {n}"))));
-    ui.flush(&lane, &mut view);
+    ui.flush(&session, &mut view);
     ui.scroll_view(&mut view, true, 6);
-    ui.flush(&lane, &mut view);
+    ui.flush(&session, &mut view);
     let top = ui.drawn[0].clone();
     assert!(top.contains("row"), "{top:?}");
     ui.toggle_thinking(&mut view);
-    ui.flush(&lane, &mut view);
+    ui.flush(&session, &mut view);
     assert_eq!(ui.drawn[0], top);
 }
 
@@ -579,12 +579,12 @@ fn folding_above_the_window_leaves_its_top_line_put() {
 #[test]
 fn a_page_scrolls_itself_and_leaves_the_transcript_where_it_was() {
     let mut ui = test_ui(30, 12);
-    let (_dir, lane) = a_running_lane();
+    let (_dir, session) = a_running_session();
     let mut view = View::default();
     view.surface.scrollback = (1..=30).map(|n| Row::notice(format!("row {n}"))).collect();
-    ui.flush(&lane, &mut view);
+    ui.flush(&session, &mut view);
     ui.scroll_view(&mut view, true, 4);
-    ui.flush(&lane, &mut view);
+    ui.flush(&session, &mut view);
     let (transcript, shown) = (view.surface.scroll, ui.drawn.clone());
     assert_eq!(transcript.by, 4, "the transcript is scrolled up");
 
@@ -593,16 +593,16 @@ fn a_page_scrolls_itself_and_leaves_the_transcript_where_it_was() {
             .map(|i| Line::from(format!("line {i}")).into())
             .collect(),
     );
-    ui.flush(&lane, &mut view);
+    ui.flush(&session, &mut view);
     ui.scroll_view(&mut view, true, 6);
-    ui.flush(&lane, &mut view);
+    ui.flush(&session, &mut view);
     assert_eq!(
         view.surface.scroll, transcript,
         "the page scrolled the transcript's window"
     );
 
     assert!(ui.close_page(), "the page was up");
-    ui.flush(&lane, &mut view);
+    ui.flush(&session, &mut view);
     assert_eq!(view.surface.scroll, transcript, "still where it was left");
     assert_eq!(ui.drawn, shown, "and the rows are the ones it was showing");
 }
@@ -613,7 +613,7 @@ fn a_page_scrolls_itself_and_leaves_the_transcript_where_it_was() {
 fn a_panel_dims_the_transcript_under_it() {
     use ratatui::style::Modifier;
     let mut ui = test_ui(30, 12);
-    let (_dir, lane) = a_running_lane();
+    let (_dir, session) = a_running_session();
     let mut view = View::default();
     view.surface.scrollback = vec![Row::notice("in the transcript")].into();
     let dimmed = |ui: &crate::tui::Ui| {
@@ -621,13 +621,13 @@ fn a_panel_dims_the_transcript_under_it() {
             .modifier
             .contains(Modifier::DIM)
     };
-    ui.flush(&lane, &mut view);
+    ui.flush(&session, &mut view);
     assert!(!dimmed(&ui));
     ui.open_answer(pi_store::listing::Listing::say(["/status answered"]));
-    ui.flush(&lane, &mut view);
+    ui.flush(&session, &mut view);
     assert!(dimmed(&ui), "under the panel");
     ui.read = None;
-    ui.flush(&lane, &mut view);
+    ui.flush(&session, &mut view);
     assert!(!dimmed(&ui), "the panel closed");
 }
 
@@ -637,7 +637,7 @@ fn a_panel_dims_the_transcript_under_it() {
 fn a_search_brings_each_line_holding_it_to_the_middle() {
     use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
     let mut ui = vim_ui_at(30, 12);
-    let (_dir, lane) = a_running_lane();
+    let (_dir, session) = a_running_session();
     let mut view = View::default();
     ui.open_page(
         (0..100)
@@ -645,8 +645,8 @@ fn a_search_brings_each_line_holding_it_to_the_middle() {
             .collect(),
     );
     let press = |ui: &mut crate::tui::Ui, view: &mut View, event| {
-        ui.key(&lane, view, event, false);
-        ui.flush(&lane, view);
+        ui.key(&session, view, event, false);
+        ui.flush(&session, view);
         let rule = pi_store::icons::OVER_RULE;
         assert_eq!(
             ui.screen.test_buffer()[(ui.regions.history.x, ui.regions.history.y)].symbol(),
@@ -656,7 +656,7 @@ fn a_search_brings_each_line_holding_it_to_the_middle() {
         current_hit(ui).map_or(String::new(), |(_, line)| line)
     };
     let key = |code| crate::tui::TermEvent::Key(KeyEvent::new(code, KeyModifiers::NONE));
-    ui.flush(&lane, &mut view);
+    ui.flush(&session, &mut view);
     press(&mut ui, &mut view, typed('/'));
     assert_eq!(
         ui.drawn[1].trim_end(),
@@ -699,17 +699,17 @@ fn a_search_brings_each_line_holding_it_to_the_middle() {
 fn a_command_page_searches_only_its_own_lines() {
     use ratatui::style::Modifier;
     let mut ui = vim_ui_at(30, 12);
-    let (_dir, lane) = a_running_lane();
+    let (_dir, session) = a_running_session();
     let mut view = View::default();
     view.surface.scrollback = vec![Row::notice("beta in the transcript")].into();
     let lines = ["alpha", "beta"].into_iter().map(String::from);
     let filler = (0..20).map(|n| format!("filler {n}"));
     ui.open_answer(pi_store::listing::Listing::say(lines.chain(filler)));
-    ui.flush(&lane, &mut view);
+    ui.flush(&session, &mut view);
     for c in "/beta".chars() {
-        ui.key(&lane, &mut view, typed(c), false);
+        ui.key(&session, &mut view, typed(c), false);
     }
-    ui.flush(&lane, &mut view);
+    ui.flush(&session, &mut view);
     // The cell `beta` starts on, on the row whose text is `line`.
     let marked = |line: &str| {
         let row = ui.drawn.iter().position(|r| r.trim() == line).unwrap();
@@ -727,20 +727,20 @@ fn a_command_page_searches_only_its_own_lines() {
 #[test]
 fn a_search_query_takes_the_line_editing_keys() {
     let mut ui = vim_ui_at(30, 12);
-    let (_dir, lane) = a_running_lane();
+    let (_dir, session) = a_running_session();
     let mut view = View::default();
     ui.open_page(vec![Line::from("head").into()]);
-    ui.flush(&lane, &mut view);
+    ui.flush(&session, &mut view);
     for c in "/one two".chars() {
-        ui.key(&lane, &mut view, typed(c), false);
+        ui.key(&session, &mut view, typed(c), false);
     }
-    ui.key(&lane, &mut view, ctrl('w'), false);
+    ui.key(&session, &mut view, ctrl('w'), false);
     let query = |ui: &crate::tui::Ui| ui.search_prompt().map(|(q, _)| q);
     assert_eq!(query(&ui).as_deref(), Some("/one "));
-    ui.key(&lane, &mut view, ctrl('u'), false);
+    ui.key(&session, &mut view, ctrl('u'), false);
     assert_eq!(query(&ui).as_deref(), Some("/"));
     assert!(ui.read.is_some());
-    ui.key(&lane, &mut view, ctrl('w'), false);
+    ui.key(&session, &mut view, ctrl('w'), false);
     assert_eq!(query(&ui), None, "back past the `/`, as backspace goes");
 }
 
@@ -749,7 +749,7 @@ fn a_search_query_takes_the_line_editing_keys() {
 #[test]
 fn a_search_counts_what_is_drawn_and_reaches_rows_below_the_window() {
     let mut ui = vim_ui_at(30, 12);
-    let (_dir, lane) = a_running_lane();
+    let (_dir, session) = a_running_session();
     let mut view = View::default();
     let long = (0..200)
         .map(|i| format!("w{i:03}"))
@@ -760,22 +760,22 @@ fn a_search_counts_what_is_drawn_and_reaches_rows_below_the_window() {
         Line::from("\x1b[31mred\x1b[0m").into(),
         Line::from(long).into(),
     ]);
-    ui.flush(&lane, &mut view);
+    ui.flush(&session, &mut view);
     let count = |ui: &crate::tui::Ui| ui.search_prompt().map(|(_, c)| c.trim().to_string());
     for c in "/31m".chars() {
-        ui.key(&lane, &mut view, typed(c), false);
+        ui.key(&session, &mut view, typed(c), false);
     }
-    ui.flush(&lane, &mut view);
+    ui.flush(&session, &mut view);
     assert_eq!(
         count(&ui).as_deref(),
         Some("0/0"),
         "the escape is not drawn"
     );
-    ui.key(&lane, &mut view, ctrl('u'), false);
+    ui.key(&session, &mut view, ctrl('u'), false);
     for c in "w199".chars() {
-        ui.key(&lane, &mut view, typed(c), false);
+        ui.key(&session, &mut view, typed(c), false);
     }
-    ui.flush(&lane, &mut view);
+    ui.flush(&session, &mut view);
     assert_eq!(count(&ui).as_deref(), Some("1/1"));
     assert!(
         ui.drawn.iter().any(|r| r.contains("w199")),
@@ -787,13 +787,13 @@ fn a_search_counts_what_is_drawn_and_reaches_rows_below_the_window() {
 #[test]
 fn a_paste_goes_on_the_query() {
     let mut ui = vim_ui_at(30, 12);
-    let (_dir, lane) = a_running_lane();
+    let (_dir, session) = a_running_session();
     let mut view = View::default();
     ui.open_page(vec![Line::from("head").into()]);
-    ui.flush(&lane, &mut view);
-    ui.key(&lane, &mut view, typed('/'), false);
+    ui.flush(&session, &mut view);
+    ui.key(&session, &mut view, typed('/'), false);
     ui.key(
-        &lane,
+        &session,
         &mut view,
         crate::tui::TermEvent::Paste("one\ntwo".into()),
         false,
@@ -805,13 +805,13 @@ fn a_paste_goes_on_the_query() {
 #[test]
 fn a_pasted_escape_does_not_reach_the_query() {
     let mut ui = vim_ui_at(30, 12);
-    let (_dir, lane) = a_running_lane();
+    let (_dir, session) = a_running_session();
     let mut view = View::default();
     ui.open_page(vec![Line::from("head").into()]);
-    ui.flush(&lane, &mut view);
-    ui.key(&lane, &mut view, typed('/'), false);
+    ui.flush(&session, &mut view);
+    ui.key(&session, &mut view, typed('/'), false);
     let paste = crate::tui::TermEvent::Paste("\x1b[31mone\x1b[0m".into());
-    ui.key(&lane, &mut view, paste, false);
+    ui.key(&session, &mut view, paste, false);
     assert_eq!(ui.search_prompt().map(|(q, _)| q).as_deref(), Some("/one"));
 }
 
@@ -847,7 +847,7 @@ fn a_step_after_moving_the_view_goes_from_the_view() {
     use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
     // `gg` is a pair, which only vim keys give the time to type.
     let mut ui = vim_ui();
-    let (_dir, lane) = a_running_lane();
+    let (_dir, session) = a_running_session();
     let mut view = View::default();
     // Filler first: a hit centred on its jump is not on the view `gg` gives.
     let filler = (0..30).map(|_| "filler".to_string());
@@ -857,12 +857,12 @@ fn a_step_after_moving_the_view_goes_from_the_view() {
             .collect(),
     );
     let press = |ui: &mut crate::tui::Ui, view: &mut View, event| {
-        ui.key(&lane, view, event, false);
-        ui.flush(&lane, view);
+        ui.key(&session, view, event, false);
+        ui.flush(&session, view);
         ui.search_prompt()
             .map(|(_, count)| count.trim().to_string())
     };
-    ui.flush(&lane, &mut view);
+    ui.flush(&session, &mut view);
     press(&mut ui, &mut view, typed('/'));
     press(&mut ui, &mut view, typed('4'));
     let enter = crate::tui::TermEvent::Key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
@@ -908,12 +908,12 @@ fn a_clicked_fold_opens_under_the_line_clicked() {
     use crossterm::event::{Event, KeyModifiers, MouseButton, MouseEvent, MouseEventKind};
     let mut ui = test_ui(30, 24);
     ui.show_thinking = true;
-    let (_dir, lane) = a_running_lane();
+    let (_dir, session) = a_running_session();
     let mut view = View::default();
     view.surface.scrollback = (1..=20).map(|n| Row::notice(format!("row {n}"))).collect();
     view.surface.scrollback.push(block(1, 6, true));
     view.surface.scrollback.push(Row::notice("after"));
-    ui.flush(&lane, &mut view);
+    ui.flush(&session, &mut view);
     let at = |ui: &crate::tui::Ui| {
         ui.row_targets
             .iter()
@@ -932,9 +932,9 @@ fn a_clicked_fold_opens_under_the_line_clicked() {
             row,
             modifiers: KeyModifiers::NONE,
         });
-        ui.key(&lane, &mut view, event, false);
+        ui.key(&session, &mut view, event, false);
     }
-    ui.flush(&lane, &mut view);
+    ui.flush(&session, &mut view);
     assert_eq!(
         view.surface.scrollback[20].folded(),
         Some(false),
@@ -947,19 +947,19 @@ fn a_clicked_fold_opens_under_the_line_clicked() {
 // the next frame leaves it where the key put it.
 #[test]
 fn rows_landing_after_a_scroll_key_leave_where_it_went() {
-    let (_dir, lane) = a_running_lane();
+    let (_dir, session) = a_running_session();
     let scrolled = |landing: usize| {
         let mut ui = test_ui(30, 12);
         let mut view = View::default();
         view.surface.scrollback = (1..=30).map(|n| Row::notice(format!("row {n}"))).collect();
-        ui.flush(&lane, &mut view);
+        ui.flush(&session, &mut view);
         ui.scroll_view(&mut view, true, 3);
         for n in 0..landing {
             view.surface
                 .scrollback
                 .push(Row::notice(format!("new {n}")));
         }
-        ui.flush(&lane, &mut view);
+        ui.flush(&session, &mut view);
         ui.drawn.clone()
     };
     assert_eq!(scrolled(4), scrolled(0));
@@ -970,23 +970,23 @@ fn rows_landing_after_a_scroll_key_leave_where_it_went() {
 #[test]
 fn a_top_row_in_the_stream_holds_as_it_grows_and_lands() {
     let mut ui = test_ui(30, 12);
-    let (_dir, lane) = a_running_lane();
+    let (_dir, session) = a_running_session();
     let mut view = View::default();
     view.surface.scrollback = (1..=5).map(|n| Row::notice(format!("row {n}"))).collect();
     view.surface
         .stream
         .replace((1..=20).map(|n| format!("said {n}\n\n")).collect());
-    ui.flush(&lane, &mut view);
+    ui.flush(&session, &mut view);
     ui.scroll_view(&mut view, true, 6);
-    ui.flush(&lane, &mut view);
+    ui.flush(&session, &mut view);
     let top = ui.drawn[0].clone();
     assert!(top.contains("said"), "the top row is the stream's: {top:?}");
     view.surface.stream.push("said 21\n\nsaid 22\n\n");
-    ui.flush(&lane, &mut view);
+    ui.flush(&session, &mut view);
     assert_eq!(ui.drawn[0], top, "as it grew");
     ui.close(&mut view);
     view.surface.scrollback.push(Row::notice("next"));
-    ui.flush(&lane, &mut view);
+    ui.flush(&session, &mut view);
     assert_eq!(ui.drawn[0], top, "as it landed");
 }
 
@@ -995,31 +995,31 @@ fn a_top_row_in_the_stream_holds_as_it_grows_and_lands() {
 #[test]
 fn a_search_hit_in_the_stream_holds_as_it_grows() {
     let mut ui = test_ui(30, 12);
-    let (_dir, lane) = a_running_lane();
+    let (_dir, session) = a_running_session();
     let mut view = View::default();
     view.surface.scrollback = (1..=5).map(|n| Row::notice(format!("row {n}"))).collect();
     view.surface
         .stream
         .replace((1..=20).map(|n| format!("said {n}\n\n")).collect());
-    ui.flush(&lane, &mut view);
-    ui.key(&lane, &mut view, ctrl('s'), false);
+    ui.flush(&session, &mut view);
+    ui.key(&session, &mut view, ctrl('s'), false);
     for c in "said 3".chars() {
-        ui.key(&lane, &mut view, typed(c), false);
+        ui.key(&session, &mut view, typed(c), false);
     }
-    ui.flush(&lane, &mut view);
+    ui.flush(&session, &mut view);
     let came = current_hit(&ui).expect("the hit came up");
     assert_eq!(came.1, "said 3");
     assert!(came.0 > 0, "midway, not on top");
     view.surface.stream.push("said 21\n\nsaid 22\n\n");
-    ui.flush(&lane, &mut view);
+    ui.flush(&session, &mut view);
     assert_eq!(current_hit(&ui), Some(came), "and stayed as it grew");
     // `/` found the view on the newest rows: esc goes back to them, grown.
     let esc = crate::tui::TermEvent::Key(crossterm::event::KeyEvent::new(
         crossterm::event::KeyCode::Esc,
         crossterm::event::KeyModifiers::NONE,
     ));
-    ui.key(&lane, &mut view, esc, false);
-    ui.flush(&lane, &mut view);
+    ui.key(&session, &mut view, esc, false);
+    ui.flush(&session, &mut view);
     assert!(
         ui.drawn.iter().any(|r| r.trim() == "said 22"),
         "the newest rows"
@@ -1031,18 +1031,18 @@ fn a_search_hit_in_the_stream_holds_as_it_grows() {
 #[test]
 fn a_search_hit_on_the_newest_rows_holds_as_the_stream_grows() {
     let mut ui = test_ui(30, 12);
-    let (_dir, lane) = a_running_lane();
+    let (_dir, session) = a_running_session();
     let mut view = View::default();
     view.surface.scrollback = (1..=5).map(|n| Row::notice(format!("row {n}"))).collect();
     view.surface
         .stream
         .replace((1..=3).map(|n| format!("said {n}\n\n")).collect());
-    ui.flush(&lane, &mut view);
-    ui.key(&lane, &mut view, ctrl('s'), false);
+    ui.flush(&session, &mut view);
+    ui.key(&session, &mut view, ctrl('s'), false);
     for c in "said 2".chars() {
-        ui.key(&lane, &mut view, typed(c), false);
+        ui.key(&session, &mut view, typed(c), false);
     }
-    ui.flush(&lane, &mut view);
+    ui.flush(&session, &mut view);
     let at = |ui: &crate::tui::Ui| ui.drawn.iter().position(|r| r.trim() == "said 2");
     let found = at(&ui);
     assert!(found.is_some(), "on screen");
@@ -1051,7 +1051,7 @@ fn a_search_hit_on_the_newest_rows_holds_as_the_stream_grows() {
             .map(|n| format!("said {n}\n\n"))
             .collect::<String>(),
     );
-    ui.flush(&lane, &mut view);
+    ui.flush(&session, &mut view);
     assert_eq!(at(&ui), found, "where it was found");
 }
 
@@ -1060,11 +1060,11 @@ fn a_search_hit_on_the_newest_rows_holds_as_the_stream_grows() {
 #[test]
 fn a_double_click_takes_wrapped_code_whole() {
     let mut ui = test_ui(20, 8);
-    let (_dir, lane) = a_running_lane();
+    let (_dir, session) = a_running_session();
     let mut view = View::default();
     let answer = Row::answer("run `cargo test --workspace` now", &Paint::new(true));
     view.surface.scrollback = answer.into();
-    ui.flush(&lane, &mut view);
+    ui.flush(&session, &mut view);
     let first = ui.drawn.iter().position(|r| r.starts_with("run")).unwrap();
     let at = crate::tui::select::Point {
         row: first + 1,
@@ -1084,12 +1084,12 @@ fn a_double_click_takes_wrapped_code_whole() {
 fn a_double_click_takes_a_cell_of_a_wide_table() {
     for width in [30, 13] {
         let mut ui = test_ui(width, 40);
-        let (_dir, lane) = a_running_lane();
+        let (_dir, session) = a_running_session();
         let mut view = View::default();
         let table = "| name | what it does |\n|---|---|\n| pi | a very long description of it |\n\
                      | 中文 | 宽 x |\n| --- | --- |\n";
         view.surface.scrollback = Row::answer(table, &Paint::new(true)).into();
-        ui.flush(&lane, &mut view);
+        ui.flush(&session, &mut view);
         let pick = |needle: &str| {
             let row = ui.drawn.iter().position(|r| r.contains(needle)).unwrap();
             let byte = ui.drawn[row].find(needle).unwrap();
@@ -1121,7 +1121,7 @@ fn a_double_click_takes_a_cell_of_a_wide_table() {
 fn the_search_lists_its_hits_and_enter_keeps_the_pick() {
     use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
     let mut ui = vim_ui_at(40, 16);
-    let (_dir, lane) = a_running_lane();
+    let (_dir, session) = a_running_session();
     let mut view = View::default();
     let lines = ["head", "a cat", "dog", "cat and cat", "bird", "the cat"];
     let filler = (0..30).map(|n| format!("filler {n}"));
@@ -1132,9 +1132,9 @@ fn the_search_lists_its_hits_and_enter_keeps_the_pick() {
     );
     let key = |code| crate::tui::TermEvent::Key(KeyEvent::new(code, KeyModifiers::NONE));
     let mut press = |ui: &mut crate::tui::Ui, event| {
-        ui.key(&lane, &mut view, event, false);
+        ui.key(&session, &mut view, event, false);
         // The list is laid out on the frame that answers.
-        ui.flush(&lane, &mut view);
+        ui.flush(&session, &mut view);
     };
     press(&mut ui, typed('/'));
     for c in "cat".chars() {
@@ -1170,7 +1170,7 @@ fn the_rewind_list_follows_prompts_without_changing_the_transcript() {
 
     for rebuilt in [false, true] {
         let mut ui = test_ui(48, 20);
-        let (_dir, lane) = a_running_lane();
+        let (_dir, open) = a_running_session();
         let mut view = View::default();
         let mut session = Session::new();
         for n in 0..5 {
@@ -1203,7 +1203,7 @@ fn the_rewind_list_follows_prompts_without_changing_the_transcript() {
             )]);
         }
         if rebuilt {
-            ui.rebuild(&mut view, &session, lane.root());
+            ui.rebuild(&mut view, &session, open.root());
         }
         let entries = format!("{:?}", session.entries());
         ui.said = session
@@ -1217,7 +1217,7 @@ fn the_rewind_list_follows_prompts_without_changing_the_transcript() {
         let ids: Vec<_> = session.rewind_nodes().iter().map(|n| n.id()).collect();
         ui.open_page(vec![ratatui::text::Line::from("a command's answer").into()]);
         ui.seed("/rewind ");
-        ui.flush(&lane, &mut view);
+        ui.flush(&open, &mut view);
         assert!(ui.page().is_none(), "the transcript is visible");
 
         let assert_visible =
@@ -1244,33 +1244,33 @@ fn the_rewind_list_follows_prompts_without_changing_the_transcript() {
         assert_visible(&ui, &view, ids[4]);
         for id in ids[..4].iter().rev() {
             ui.key(
-                &lane,
+                &open,
                 &mut view,
                 crate::tui::TermEvent::Key(KeyEvent::new(KeyCode::Up, KeyModifiers::NONE)),
                 false,
             );
-            ui.flush(&lane, &mut view);
+            ui.flush(&open, &mut view);
             assert_visible(&ui, &view, *id);
         }
         ui.key(
-            &lane,
+            &open,
             &mut view,
             crate::tui::TermEvent::Key(KeyEvent::new(KeyCode::Down, KeyModifiers::NONE)),
             false,
         );
-        ui.flush(&lane, &mut view);
+        ui.flush(&open, &mut view);
         assert_visible(&ui, &view, ids[1]);
         ui.editor.set_line("/rewind !pwd");
-        ui.flush(&lane, &mut view);
+        ui.flush(&open, &mut view);
         assert_eq!(ui.menu().len(), 1);
         assert_visible(&ui, &view, ids[2]);
         ui.key(
-            &lane,
+            &open,
             &mut view,
             crate::tui::TermEvent::Key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE)),
             false,
         );
-        ui.flush(&lane, &mut view);
+        ui.flush(&open, &mut view);
         assert!(ui.menu().is_empty());
         assert_eq!(
             format!("{:?}", session.entries()),
@@ -1286,11 +1286,11 @@ fn the_rewind_list_follows_prompts_without_changing_the_transcript() {
 fn a_page_lies_over_the_commands() {
     use pi_core::driver::background::Invocation;
     let mut ui = test_ui(80, 24);
-    let (_dir, lane) = a_running_lane();
+    let (_dir, session) = a_running_session();
     let mut view = View::default();
     ui.jobs_open = true;
     ui.executions = vec![background_command(1, Invocation::shell("serve"))];
-    ui.flush(&lane, &mut view);
+    ui.flush(&session, &mut view);
     assert_eq!(ui.regions.executions.height, 1, "the execution has its row");
 
     ui.open_page(
@@ -1298,7 +1298,7 @@ fn a_page_lies_over_the_commands() {
             .map(|i| Line::from(format!("line {i}")).into())
             .collect(),
     );
-    ui.flush(&lane, &mut view);
+    ui.flush(&session, &mut view);
     assert_eq!(
         ui.regions.history.bottom(),
         ui.regions.statusline.y,
@@ -1308,7 +1308,7 @@ fn a_page_lies_over_the_commands() {
     assert!(ui.jump_at(last), "the bottom hint jumps to the page's end");
     assert!((0..24).all(|row| ui.command_at(row).is_none()));
     ui.on_mouse_click(&mut view, 0, last);
-    ui.flush(&lane, &mut view);
+    ui.flush(&session, &mut view);
     assert!(!ui.jump_at(last), "no hint remains at the end");
     assert_eq!(
         ui.drawn[(last - ui.regions.history.y) as usize],
@@ -1567,10 +1567,10 @@ fn the_wheel_under_a_page_leaves_the_window_alone() {
     use crossterm::event::{Event, KeyModifiers, MouseEvent, MouseEventKind};
 
     let mut ui = test_ui(60, 16);
-    let (_dir, lane) = a_running_lane();
+    let (_dir, session) = a_running_session();
     let mut view = View::default();
     view.surface.scrollback.push(step_calls(30));
-    ui.flush(&lane, &mut view);
+    ui.flush(&session, &mut view);
     let window_before = view.surface.scrollback[0]
         .line(0, &ui.paint, 60)
         .0
@@ -1583,15 +1583,15 @@ fn the_wheel_under_a_page_leaves_the_window_alone() {
             .map(|i| crate::tui::browse::PageLine::from(Line::from(format!("page {i}"))))
             .collect(),
     );
-    ui.flush(&lane, &mut view);
+    ui.flush(&session, &mut view);
     let event = Event::Mouse(MouseEvent {
         kind: MouseEventKind::ScrollUp,
         column: 2,
         row: ui.regions.history.y,
         modifiers: KeyModifiers::NONE,
     });
-    ui.key(&lane, &mut view, event, false);
-    ui.flush(&lane, &mut view);
+    ui.key(&session, &mut view, event, false);
+    ui.flush(&session, &mut view);
 
     assert_eq!(
         view.surface.scrollback[0]
@@ -1636,7 +1636,7 @@ fn the_wheel_turns_a_window_by_its_bar_alone() {
     use crossterm::event::{Event, KeyModifiers, MouseEvent, MouseEventKind};
 
     let mut ui = test_ui(60, 16);
-    let (_dir, lane) = a_running_lane();
+    let (_dir, session) = a_running_session();
     let mut view = View::default();
     for i in 0..20 {
         view.surface
@@ -1645,7 +1645,7 @@ fn the_wheel_turns_a_window_by_its_bar_alone() {
     }
     view.surface.scrollback.push(step_calls(30));
     let group = view.surface.scrollback.len() - 1;
-    ui.flush(&lane, &mut view);
+    ui.flush(&session, &mut view);
     // The screen row of the group's bar, or of one of its steps.
     let at = |ui: &crate::tui::Ui, view: &View, bar: bool| {
         (0..ui.regions.history.height)
@@ -1661,7 +1661,7 @@ fn the_wheel_turns_a_window_by_its_bar_alone() {
     };
     // Point at the cell, then turn the wheel there: a bar takes the wheel
     // only where the reader pointed.
-    let wheel = |lane: &pi_core::core::lane::Lane,
+    let wheel = |session: &pi_core::core::session::Session,
                  ui: &mut crate::tui::Ui,
                  view: &mut View,
                  col: u16,
@@ -1678,8 +1678,8 @@ fn the_wheel_turns_a_window_by_its_bar_alone() {
             row,
             modifiers: KeyModifiers::NONE,
         });
-        ui.key(lane, view, event, false);
-        ui.flush(lane, view);
+        ui.key(session, view, event, false);
+        ui.flush(session, view);
     };
     let head = |view: &View| {
         view.surface.scrollback[group]
@@ -1692,12 +1692,12 @@ fn the_wheel_turns_a_window_by_its_bar_alone() {
     // scrolls the transcript like any other.
     let before = head(&view);
     let bar = at(&ui, &view, true);
-    wheel(&lane, &mut ui, &mut view, 2, bar, true);
+    wheel(&session, &mut ui, &mut view, 2, bar, true);
     assert_ne!(head(&view), before, "the bar turns the window");
 
     let window = head(&view);
     let bar = at(&ui, &view, true);
-    wheel(&lane, &mut ui, &mut view, 40, bar, true);
+    wheel(&session, &mut ui, &mut view, 40, bar, true);
     assert_eq!(
         head(&view),
         window,
@@ -1707,25 +1707,25 @@ fn the_wheel_turns_a_window_by_its_bar_alone() {
     // Back to the newest rows, where the group shows again.
     for _ in 0..64 {
         let top = ui.regions.history.y;
-        wheel(&lane, &mut ui, &mut view, 40, top, false);
+        wheel(&session, &mut ui, &mut view, 40, top, false);
     }
 
     // At the window's ends the bar keeps the wheel: history stays put.
     for _ in 0..64 {
         let bar = at(&ui, &view, true);
-        wheel(&lane, &mut ui, &mut view, 2, bar, true);
+        wheel(&session, &mut ui, &mut view, 2, bar, true);
     }
     let top = ui.drawn.clone();
     let bar = at(&ui, &view, true);
-    wheel(&lane, &mut ui, &mut view, 2, bar, true);
+    wheel(&session, &mut ui, &mut view, 2, bar, true);
     assert_eq!(ui.drawn, top, "at the top the history does not move");
     for _ in 0..64 {
         let bar = at(&ui, &view, true);
-        wheel(&lane, &mut ui, &mut view, 2, bar, false);
+        wheel(&session, &mut ui, &mut view, 2, bar, false);
     }
     let bottom = ui.drawn.clone();
     let bar = at(&ui, &view, true);
-    wheel(&lane, &mut ui, &mut view, 2, bar, false);
+    wheel(&session, &mut ui, &mut view, 2, bar, false);
     assert_eq!(ui.drawn, bottom, "at the bottom too");
 }
 
@@ -1754,7 +1754,7 @@ fn a_bar_under_a_still_pointer_stays_with_history() {
     use crossterm::event::{Event, KeyModifiers, MouseEvent, MouseEventKind};
 
     let mut ui = test_ui(60, 16);
-    let (_dir, lane) = a_running_lane();
+    let (_dir, session) = a_running_session();
     let mut view = View::default();
     view.surface.scrollback.push(step_calls(30));
     for i in 0..20 {
@@ -1763,11 +1763,11 @@ fn a_bar_under_a_still_pointer_stays_with_history() {
             .extend(Row::answer(&format!("line {i}"), &ui.paint));
     }
     view.surface.scrollback.push(step_calls(30));
-    ui.flush(&lane, &mut view);
+    ui.flush(&session, &mut view);
 
     // The wheel turns where the pointer was put; a scroll moves content under
     // it without pointing at anything.
-    let turn = |lane: &pi_core::core::lane::Lane,
+    let turn = |session: &pi_core::core::session::Session,
                 ui: &mut crate::tui::Ui,
                 view: &mut View,
                 col: u16,
@@ -1783,8 +1783,8 @@ fn a_bar_under_a_still_pointer_stays_with_history() {
             row,
             modifiers: KeyModifiers::NONE,
         });
-        ui.key(lane, view, event, false);
-        ui.flush(lane, view);
+        ui.key(session, view, event, false);
+        ui.flush(session, view);
     };
 
     // Park the pointer, then scroll the older group's bar under it.
@@ -1798,7 +1798,7 @@ fn a_bar_under_a_still_pointer_stays_with_history() {
             landed = true;
             break;
         }
-        turn(&lane, &mut ui, &mut view, 40, park, true);
+        turn(&session, &mut ui, &mut view, 40, park, true);
     }
     assert!(landed, "the older window's bar reached the pointer");
 
@@ -1806,7 +1806,7 @@ fn a_bar_under_a_still_pointer_stays_with_history() {
         .line(0, &Paint::new(false), 60)
         .0
         .to_string();
-    turn(&lane, &mut ui, &mut view, 2, park, true);
+    turn(&session, &mut ui, &mut view, 2, park, true);
     assert_eq!(
         view.surface.scrollback[0]
             .line(0, &Paint::new(false), 60)
@@ -1839,7 +1839,7 @@ fn an_opened_line_that_wraps_counts_against_the_budget() {
 #[test]
 fn a_question_the_window_left_behind_pins_to_the_top_row() {
     let mut ui = test_ui(40, 8);
-    let (_dir, lane) = a_running_lane();
+    let (_dir, session) = a_running_session();
     let mut view = View::default();
     let paint = Paint::new(false);
     let mut rows = Row::prompt("first question", 0, &paint);
@@ -1847,7 +1847,7 @@ fn a_question_the_window_left_behind_pins_to_the_top_row() {
     rows.extend(Row::prompt("second question", 1, &paint));
     rows.extend((11..=20).map(|n| Row::notice(format!("row {n}"))));
     view.surface.scrollback = rows.into();
-    ui.flush(&lane, &mut view);
+    ui.flush(&session, &mut view);
     let height = ui.regions.history.height as usize;
     assert!(
         ui.drawn[0].contains("second question"),
@@ -1867,7 +1867,7 @@ fn a_question_the_window_left_behind_pins_to_the_top_row() {
     // Ten rows up from the newest puts the question on the window's last row:
     // below what it shows, not above it.
     view.surface.scroll.by = 10;
-    ui.flush(&lane, &mut view);
+    ui.flush(&session, &mut view);
     assert!(
         ui.drawn[..height]
             .iter()
@@ -1891,7 +1891,7 @@ fn a_question_the_window_left_behind_pins_to_the_top_row() {
 fn the_heading_follows_the_question_the_window_is_under() {
     use crate::tui::mouse::Target;
     let mut ui = test_ui(40, 8);
-    let (_dir, lane) = a_running_lane();
+    let (_dir, session) = a_running_session();
     let mut view = View::default();
     let paint = Paint::new(false);
     let mut rows = Row::prompt("first question", 0, &paint);
@@ -1901,7 +1901,7 @@ fn the_heading_follows_the_question_the_window_is_under() {
     view.surface.scrollback = rows.into();
     let scroll_to = |ui: &mut crate::tui::Ui, view: &mut View, by: usize| {
         view.surface.scroll = crate::tui::view::Scroll { by, top: None };
-        ui.flush(&lane, view);
+        ui.flush(&session, view);
         let height = ui.regions.history.height as usize;
         (ui.row_targets[0], ui.drawn[..height].to_vec())
     };
@@ -1951,7 +1951,7 @@ fn the_heading_follows_the_question_the_window_is_under() {
 fn a_pinned_question_leaves_the_newest_rows_where_they_are() {
     let mut ui = vim_ui_at(30, 12);
     ui.vim = Some(pi_store::keys::Mode::Normal);
-    let (_dir, lane) = a_running_lane();
+    let (_dir, session) = a_running_session();
     let mut view = View::default();
     view.surface.scrollback.append(Row::prompt(
         "a question that wraps because it is long",
@@ -1964,12 +1964,12 @@ fn a_pinned_question_leaves_the_newest_rows_where_they_are() {
             &ui.paint,
         ));
     }
-    ui.flush(&lane, &mut view);
+    ui.flush(&session, &mut view);
     let bottom = ui.drawn.clone();
     assert_eq!(view.surface.scroll, crate::tui::view::Scroll::newest());
     for key in ['J', 'J', 'j'] {
-        ui.key(&lane, &mut view, typed(key), false);
-        ui.flush(&lane, &mut view);
+        ui.key(&session, &mut view, typed(key), false);
+        ui.flush(&session, &mut view);
         assert_eq!(
             view.surface.scroll,
             crate::tui::view::Scroll::newest(),
@@ -1977,11 +1977,11 @@ fn a_pinned_question_leaves_the_newest_rows_where_they_are() {
         );
         assert_eq!(ui.drawn, bottom, "{key} drew another window");
     }
-    ui.key(&lane, &mut view, typed('K'), false);
-    ui.flush(&lane, &mut view);
+    ui.key(&session, &mut view, typed('K'), false);
+    ui.flush(&session, &mut view);
     assert!(!view.surface.scroll.newest_rows(), "K scrolls up");
-    ui.key(&lane, &mut view, typed('J'), false);
-    ui.flush(&lane, &mut view);
+    ui.key(&session, &mut view, typed('J'), false);
+    ui.flush(&session, &mut view);
     assert_eq!(view.surface.scroll, crate::tui::view::Scroll::newest());
     assert_eq!(ui.drawn, bottom, "and J takes it back down");
 }

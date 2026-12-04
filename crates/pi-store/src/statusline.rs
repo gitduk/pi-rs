@@ -103,7 +103,7 @@ impl Default for Layout {
             lines: vec![Line {
                 place: Place::Bottom,
                 left: vec![
-                    Item::Field(Field::Tabs),
+                    Item::Field(Field::Sessions),
                     Item::Field(Field::Model),
                     Item::Styled(Styled {
                         field: Field::Spent,
@@ -359,9 +359,9 @@ pub enum Item {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, serde::Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Field {
-    /// The open tabs, folded to the room the rest of the row leaves; a lone
-    /// tab draws nothing.
-    Tabs,
+    /// The open sessions, folded to the room the rest of the row leaves; a lone
+    /// session draws nothing.
+    Sessions,
     /// The answer to the last keypress, for a second.
     Flash,
     /// The model, as its endpoint names it; the provider prefix only
@@ -636,7 +636,7 @@ fn flat<'de, D: Deserializer<'de>>(d: D) -> Result<Vec<Item>, D::Error> {
         true => Ok(items),
         false => Err(D::Error::custom(
             "a group and a condition hold texts, fields, scripts and conditions, \
-             but not `tabs` or another group",
+             but not `sessions` or another group",
         )),
     }
 }
@@ -645,8 +645,8 @@ fn flat_holds(item: &Item) -> bool {
     match item {
         Item::Group(_) => false,
         Item::Condition(c) => c.items.iter().all(flat_holds),
-        Item::Field(part) => *part != Field::Tabs,
-        Item::Styled(s) => s.field != Field::Tabs,
+        Item::Field(part) => *part != Field::Sessions,
+        Item::Styled(s) => s.field != Field::Sessions,
         Item::Text(_) | Item::Script(_) => true,
     }
 }
@@ -676,7 +676,7 @@ mod tests {
     #[test]
     fn fields_are_bare_names_and_text_carries_a_tone() {
         let layout: Layout = serde_json::from_str(
-            r#"{"lines":[{"left":["tabs",{"text":"main*","style":"ok"}],"right":["flash"]},{}]}"#,
+            r#"{"lines":[{"left":["sessions",{"text":"main*","style":"ok"}],"right":["flash"]},{}]}"#,
         )
         .unwrap();
         assert_eq!(layout.lines.len(), 2);
@@ -715,8 +715,8 @@ mod tests {
         };
         assert!(matches!(&g.group[1], Item::Styled(s) if s.field == Field::Cost));
 
-        let tabs = parse(r#"{"lines":[{"left":[{"group":["tabs"]}]}]}"#).unwrap_err();
-        assert!(tabs.contains("not `tabs`"), "{tabs}");
+        let sessions = parse(r#"{"lines":[{"left":[{"group":["sessions"]}]}]}"#).unwrap_err();
+        assert!(sessions.contains("not `sessions`"), "{sessions}");
         let clock = parse(r#"{"lines":[{"left":["clock"]}]}"#).unwrap_err();
         assert!(clock.contains("unknown variant `clock`"), "{clock}");
         // One list: pi's own names and the status line's, read as one.
@@ -726,19 +726,20 @@ mod tests {
 
     #[test]
     fn a_condition_names_the_field_its_items_wait_on() {
-        let line: Line =
-            serde_json::from_str(r#"{"left":[{"unless":"tabs","items":[{"text":" "},"branch"]}]}"#)
-                .unwrap();
+        let line: Line = serde_json::from_str(
+            r#"{"left":[{"unless":"sessions","items":[{"text":" "},"branch"]}]}"#,
+        )
+        .unwrap();
         let Item::Condition(c) = &line.left[0] else {
             panic!("{line:?}");
         };
-        assert_eq!((c.field, c.keeps), (Field::Tabs, Kept::Silent));
+        assert_eq!((c.field, c.keeps), (Field::Sessions, Kept::Silent));
         assert_eq!(c.items.len(), 2);
 
         // A condition lays out as a group does, so the checkouts stay out of it.
-        let bad = r#"{"lines":[{"left":[{"unless":"diff","items":["tabs"]}]}]}"#;
+        let bad = r#"{"lines":[{"left":[{"unless":"diff","items":["sessions"]}]}]}"#;
         let why = parse(bad).unwrap_err();
-        assert!(why.contains("not `tabs`"), "{why}");
+        assert!(why.contains("not `sessions`"), "{why}");
 
         // The other polarity reads the same field the other way round.
         let line: Line =
@@ -783,7 +784,7 @@ mod tests {
 
     #[test]
     fn a_refusal_says_where_and_why() {
-        let bad = r#"{"lines":[{"left":["tabs",{"field":"model","style":{"color":"add"}}]}]}"#;
+        let bad = r#"{"lines":[{"left":["sessions",{"field":"model","style":{"color":"add"}}]}]}"#;
         let why = parse(bad).unwrap_err();
         assert!(why.contains("lines[0].left[1]"), "{why}");
         assert!(why.contains("`add` is not a colour"), "{why}");

@@ -26,7 +26,7 @@ pub(super) enum ContextSample {
 /// the run in flight's own figures, not the session's.
 ///
 /// A zero count reads as a dash (the provider stated nothing); every other
-/// zero drops its part. Owned, not borrowed, so it outlives the lane.
+/// zero drops its part. Owned, not borrowed, so it outlives the session.
 #[derive(Debug, Default, Clone, PartialEq)]
 pub struct Snapshot {
     pub elapsed: Option<Duration>,

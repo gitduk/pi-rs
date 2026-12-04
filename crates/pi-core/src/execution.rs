@@ -19,16 +19,16 @@ use pi_store::listing::Listing;
 pub struct Request {
     pub id: u64,
     pub origin: Origin,
-    pub lane: u64,
+    pub session: u64,
 }
 
 impl Request {
-    pub fn new(origin: Origin, lane: u64) -> Self {
+    pub fn new(origin: Origin, session: u64) -> Self {
         static NEXT: AtomicU64 = AtomicU64::new(1);
         Self {
             id: NEXT.fetch_add(1, Ordering::Relaxed),
             origin,
-            lane,
+            session,
         }
     }
 }
@@ -132,7 +132,7 @@ fn rewind_output(core: &Core, outcome: &Rewound, unsaved: Option<String>) -> Str
         Rewound::Unsent(_) => "unsent".into(),
         Rewound::Kept => {
             let at = core
-                .lane()
+                .session()
                 .session()
                 .and_then(|s| s.last_node())
                 .map(|n| pi_store::text::clip(n.show(), 60))
@@ -550,7 +550,7 @@ pub async fn tool(
     }
 }
 
-/// A removal's outcome, for the surface to settle against the lanes.
+/// A removal's outcome, for the surface to settle against the sessions.
 pub struct RemovedWorktrees {
     pub request: Request,
     pub removal: crate::input::Removal,
@@ -558,7 +558,7 @@ pub struct RemovedWorktrees {
 }
 
 /// Removes checkouts off the loop: git and the disk run where the screen does
-/// not wait, and the lanes close when the surface takes the result.
+/// not wait, and the sessions close when the surface takes the result.
 pub async fn remove_worktrees(
     request: Request,
     removal: crate::input::Removal,

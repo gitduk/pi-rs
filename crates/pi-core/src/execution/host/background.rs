@@ -1,6 +1,6 @@
 //! Admit automatic inputs for every idle session, without a selected-session policy.
 
-use crate::core::{Core, lane::Lane};
+use crate::core::{Core, session::Session};
 use crate::driver::{Origin, background::Table};
 use crate::execution::{
     Request,
@@ -9,7 +9,7 @@ use crate::execution::{
 use std::sync::Arc;
 
 pub struct Deferred {
-    pub lane: u64,
+    pub session: u64,
     pub message: String,
 }
 
@@ -19,27 +19,27 @@ impl Core {
         let Some(table) = &self.executions else {
             return Vec::new();
         };
-        self.lanes
+        self.sessions
             .all()
             .iter()
-            .filter_map(|lane| admit(lane, table))
+            .filter_map(|session| admit(session, table))
             .collect()
     }
 }
 
-pub(super) fn admit(lane: &Lane, table: &Arc<Table>) -> Option<Deferred> {
+pub(super) fn admit(session: &Session, table: &Arc<Table>) -> Option<Deferred> {
     // A run holds the transcript but still reads what queues behind it.
-    if lane.session().is_none() && !lane.is_running() {
+    if session.session().is_none() && !session.is_running() {
         return None;
     }
-    let delivery = table.claim_result(lane.root(), lane.id())?;
-    let admitted = lane
+    let delivery = table.claim_result(session.root(), session.id())?;
+    let admitted = session
         .messages()
-        .admit_wire(delivery.message(lane.messages().session()));
+        .admit_wire(delivery.message(session.messages().session()));
     let input = match admitted {
         Ok(crate::execution::messages::Admission::Accepted(input)) => input.presentation(
             delivery.due.label.clone(),
-            delivery.due.note_for(lane.ctx()),
+            delivery.due.note_for(session.ctx()),
         ),
         Ok(crate::execution::messages::Admission::Existing { .. }) => {
             delivery.commit();
@@ -48,15 +48,15 @@ pub(super) fn admit(lane: &Lane, table: &Arc<Table>) -> Option<Deferred> {
         Err(error) => {
             let message = error.to_string();
             return delivery.refused(&message).then_some(Deferred {
-                lane: lane.token(),
+                session: session.token(),
                 message,
             });
         }
     };
     if delivery.commit() {
-        lane.queue().push(Queued {
+        session.queue().push(Queued {
             input: Pending::Prompt(input),
-            request: Request::new(Origin::Background, lane.token()),
+            request: Request::new(Origin::Background, session.token()),
             line: None,
             note: String::new(),
         });

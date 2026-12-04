@@ -2,7 +2,7 @@ use crate::tui::row::Row;
 use crate::tui::view::Scroll;
 use crate::tui::{Asked, Deed, Intent, Origin, View, front_view, view_at};
 use agent::Event;
-use pi_core::core::lane::Lane;
+use pi_core::core::session::Session;
 use pi_core::input::Builtin;
 use pi_store::keys::Mode;
 use pi_store::listing::Listing;
@@ -25,7 +25,7 @@ async fn recall_belongs_to_the_session() {
     tui.ui
         .editor
         .seed_history("s1".into(), vec!["what the first was asked".to_string()]);
-    switch_to(&mut tui, running_lane_as(dir.path(), "s2"));
+    switch_to(&mut tui, running_session_as(dir.path(), "s2"));
 
     let landed = tui.ui.editor.history();
     assert_eq!(
@@ -37,38 +37,38 @@ async fn recall_belongs_to_the_session() {
     assert_eq!(tui.ui.editor.owner(), Some("s2"));
 }
 
-// `/new` and `/resume` give the lane in front another session without moving
+// `/new` and `/resume` give the session in front another session without moving
 // it: recall follows the session, not the switch.
 #[tokio::test]
-async fn recall_follows_a_session_the_lane_stayed_for() {
+async fn recall_follows_a_session_the_session_stayed_for() {
     let dir = tempfile::tempdir().expect("a checkout");
     let mut tui = surface(dir.path());
     let store = tui.core.store.clone();
     filed_recall(&store, dir.path(), "s1", "asked in s1");
-    // A list read for a session this lane no longer holds, as `/new` leaves.
+    // A list read for a session this session no longer holds, as `/new` leaves.
     tui.ui
         .editor
         .seed_history("left behind".into(), vec!["asked elsewhere".to_string()]);
 
-    let was = tui.core.lane().token();
+    let was = tui.core.session().token();
     tui.reconcile(was);
 
     assert_eq!(
         tui.ui.editor.history(),
         ["asked in s1"],
-        "the lane's own session is what k recalls"
+        "the session's own session is what k recalls"
     );
 }
 
-// A flash belongs to the lane it answered: carried across a switch it
+// A flash belongs to the session it answered: carried across a switch it
 // would name the wrong checkout on the row that says which one is in front.
 #[tokio::test]
-async fn a_flash_does_not_follow_the_surface_to_another_lane() {
+async fn a_flash_does_not_follow_the_surface_to_another_session() {
     let dir = tempfile::tempdir().expect("a temp dir");
     let mut tui = surface(dir.path());
 
     tui.ui.flash("nothing running to stop");
-    switch_to(&mut tui, running_lane(dir.path()));
+    switch_to(&mut tui, running_session(dir.path()));
     assert!(tui.ui.flash.is_none(), "the flash was left behind");
 }
 
@@ -78,10 +78,10 @@ async fn a_restart_confirmation_draws_once_and_its_note_reaches_the_model() {
     let mut tui = surface(dir.path());
     let mut session = agent::session::Session::default();
     session.send_prompt("the earlier request", None);
-    tui.core.lane_mut().return_session(session);
-    tui.core.lane_mut().finish();
+    tui.core.session_mut().return_session(session);
+    tui.core.session_mut().finish();
     tui.rebuild_front();
-    let before = tui.core.lane().session().unwrap().context().len();
+    let before = tui.core.session().session().unwrap().context().len();
 
     let line = (
         "restarted into a new build of v2.8.8".to_string(),
@@ -90,9 +90,9 @@ async fn a_restart_confirmation_draws_once_and_its_note_reaches_the_model() {
     tui.restarted(&line);
     assert!(tui.ui.flash.is_none());
     tui.ui.flash("another notice");
-    let view = front_view(&mut tui.views, tui.core.lane());
+    let view = front_view(&mut tui.views, tui.core.session());
     tui.ui.tidy(view);
-    tui.ui.flush(tui.core.lane(), view);
+    tui.ui.flush(tui.core.session(), view);
     let buf = tui.ui.screen.test_buffer();
     assert!((0..tui.ui.regions.statusline.y).any(|y| {
         (0..buf.area.width)
@@ -102,8 +102,8 @@ async fn a_restart_confirmation_draws_once_and_its_note_reaches_the_model() {
     }));
 
     tui.core.save_filed();
-    let lane = tui.core.lane();
-    let path = tui.core.store.path_of(lane.root(), lane.id());
+    let session = tui.core.session();
+    let path = tui.core.store.path_of(session.root(), session.id());
     let stored = pi_store::session::Store::read(&path).expect("the confirmation was saved");
     let session = stored.into_session();
     // The row is the person's; the note beside it is the model's. One may
@@ -120,7 +120,7 @@ async fn a_restart_confirmation_draws_once_and_its_note_reaches_the_model() {
         before + 1,
         "only the note is added"
     );
-    let view = front_view(&mut tui.views, tui.core.lane());
+    let view = front_view(&mut tui.views, tui.core.session());
     tui.ui.rebuild(view, &session, dir.path());
     let rows = drawn_rows(view);
     assert!(rows.iter().any(|row| row.contains("the earlier request")));
@@ -139,33 +139,33 @@ async fn consecutive_restart_confirmations_fold_across_resume_and_live_updates()
     for _ in 0..2 {
         session.push_notice(&line.0);
     }
-    tui.core.lane_mut().return_session(session);
-    tui.core.lane_mut().finish();
+    tui.core.session_mut().return_session(session);
+    tui.core.session_mut().finish();
     tui.rebuild_front();
-    let view = front_view(&mut tui.views, tui.core.lane());
+    let view = front_view(&mut tui.views, tui.core.session());
     let rows = drawn_rows(view);
     assert_eq!(rows.len(), 1);
     assert!(rows[0].ends_with("×2"), "{rows:?}");
 
     tui.restarted(&line);
-    let entries = tui.core.lane().session().unwrap().entries().to_vec();
+    let entries = tui.core.session().session().unwrap().entries().to_vec();
     // Two rows and one note: each restart files what the person reads and
     // what the model does.
     assert_eq!(entries.len(), 4, "every restart remains recorded");
-    let view = front_view(&mut tui.views, tui.core.lane());
+    let view = front_view(&mut tui.views, tui.core.session());
     tui.ui.adopt(view, &entries);
     let live = drawn_rows(view);
     assert_eq!(live.len(), 1);
     assert!(live[0].ends_with("×3"), "{live:?}");
 
     tui.core.save_filed();
-    let lane = tui.core.lane();
-    let path = tui.core.store.path_of(lane.root(), lane.id());
+    let session = tui.core.session();
+    let path = tui.core.store.path_of(session.root(), session.id());
     let session = pi_store::session::Store::read(&path)
         .expect("the restarts were saved")
         .into_session();
     assert_eq!(session.entries(), entries);
-    let view = front_view(&mut tui.views, tui.core.lane());
+    let view = front_view(&mut tui.views, tui.core.session());
     tui.ui.rebuild(view, &session, dir.path());
     assert_eq!(drawn_rows(view), live);
 }
@@ -173,69 +173,70 @@ async fn consecutive_restart_confirmations_fold_across_resume_and_live_updates()
 // `rebuild` (used by `/resume` and a rewind) clears the banner along with
 // the rest, so a switch back must not read that as never drawn and re-open it.
 #[tokio::test]
-async fn switching_back_to_a_rebuilt_lane_keeps_its_transcript() {
+async fn switching_back_to_a_rebuilt_session_keeps_its_transcript() {
     let dir = tempfile::tempdir().expect("a temp dir");
     let mut tui = surface(dir.path());
-    let lane = running_lane(dir.path());
-    let mut view = crate::tui::View::opening(&pi_core::core::lane::a_resolved(""), &tui.ui.paint);
+    let session = running_session(dir.path());
+    let mut view =
+        crate::tui::View::opening(&pi_core::core::session::a_resolved(""), &tui.ui.paint);
     // As `rebuild` leaves it: the conversation, and no banner.
     view.surface.scrollback = vec![Row::notice("what was said before")].into();
     view.surface.opened = false;
-    // The screen the lane comes back with, keyed by the lane it was built
-    // for: a lane no longer carries its own.
-    tui.views.insert(lane.token(), view);
-    switch_to(&mut tui, lane);
+    // The screen the session comes back with, keyed by the session it was built
+    // for: a session no longer carries its own.
+    tui.views.insert(session.token(), view);
+    switch_to(&mut tui, session);
 
     // By content, not by count: the banner this would lay over it is one
     // row too, so a length check cannot tell them apart.
-    let token = tui.core.lanes[1].token();
-    let rows = lane_rows(&mut tui, token);
+    let token = tui.core.sessions[1].token();
+    let rows = session_rows(&mut tui, token);
     assert!(
         rows.iter().any(|r| r.contains("what was said before")),
         "the transcript survives the switch: {rows:?}"
     );
 }
 
-// A lane out of front keeps what its run posts in its own view as it comes,
+// A session out of front keeps what its run posts in its own view as it comes,
 // so the screen that moves to it finds it there, not a backlog to replay.
 #[tokio::test]
-async fn what_a_lane_out_of_front_posted_is_in_its_view_already() {
+async fn what_a_session_out_of_front_posted_is_in_its_view_already() {
     let dir = tempfile::tempdir().expect("a temp dir");
     let mut tui = surface(dir.path());
-    let lane = running_lane(dir.path());
-    let token = lane.token();
-    let sent = lane.sender().clone();
-    tui.core.lanes.push(lane);
+    let session = running_session(dir.path());
+    let token = session.token();
+    let sent = session.sender().clone();
+    tui.core.sessions.push(session);
 
     sent.send(Event::Warning("said behind you".into()))
         .await
-        .expect("the lane is listening");
-    tui.serve_lanes();
+        .expect("the session is listening");
+    tui.serve_sessions();
     assert!(
-        lane_rows(&mut tui, token)
+        session_rows(&mut tui, token)
             .iter()
             .any(|r| r.contains("said behind you")),
-        "a lane out of front did not take what its run posted"
+        "a session out of front did not take what its run posted"
     );
 
-    // The screen moves to it, the way a tab switch does: still there once.
-    let was = tui.core.lane().token();
-    tui.core.lanes.show(1);
+    // The screen moves to it, the way a session switch does: still there once.
+    let was = tui.core.session().token();
+    tui.core.sessions.show(1);
     tui.reconcile(was);
-    let rows = lane_rows(&mut tui, token);
+    let rows = session_rows(&mut tui, token);
     assert_eq!(
         rows.iter()
             .filter(|r| r.contains("said behind you"))
             .count(),
         1,
-        "what the lane posted is on its screen once: {rows:?}"
+        "what the session posted is on its screen once: {rows:?}"
     );
 }
 
-// A lane left `Running` queues every later prompt into a queue that only
+// A session left `Running` queues every later prompt into a queue that only
 // drains once it stops running, so every execution kind must come back idle.
 #[tokio::test]
-async fn every_kind_of_command_leaves_its_lane_idle() {
+async fn every_kind_of_command_leaves_its_session_idle() {
     let dir = tempfile::tempdir().expect("a temp dir");
     let kinds = || {
         vec![
@@ -258,7 +259,7 @@ async fn every_kind_of_command_leaves_its_lane_idle() {
         tui.settle(crate::tui::run::Done {
             request: pi_core::execution::Request::new(
                 pi_core::driver::Origin::Typed,
-                tui.core.lanes[0].token(),
+                tui.core.sessions[0].token(),
             ),
             kind,
             ran: Some((
@@ -268,8 +269,8 @@ async fn every_kind_of_command_leaves_its_lane_idle() {
         })
         .await;
         assert!(
-            !tui.core.lanes[0].is_running(),
-            "a {what} left its lane running"
+            !tui.core.sessions[0].is_running(),
+            "a {what} left its session running"
         );
     }
     // And the same when the execution panicked and brought no transcript home.
@@ -278,15 +279,15 @@ async fn every_kind_of_command_leaves_its_lane_idle() {
         tui.settle(crate::tui::run::Done {
             request: pi_core::execution::Request::new(
                 pi_core::driver::Origin::Typed,
-                tui.core.lanes[0].token(),
+                tui.core.sessions[0].token(),
             ),
             kind,
             ran: None,
         })
         .await;
         assert!(
-            !tui.core.lanes[0].is_running(),
-            "a panicked {what} left its lane running"
+            !tui.core.sessions[0].is_running(),
+            "a panicked {what} left its session running"
         );
     }
 }
@@ -306,22 +307,22 @@ async fn a_panicked_bang_does_not_lay_its_transcript_down_again() {
         relayed: None,
         context: Vec::new(),
     });
-    tui.core.lane_mut().return_session(s);
-    let token = tui.core.lane().token();
+    tui.core.session_mut().return_session(s);
+    let token = tui.core.session().token();
     // The rows as the screen has them, and the archive as it was saved.
     {
-        let session = tui.core.lane().session().expect("the transcript");
+        let session = tui.core.session().session().expect("the transcript");
         tui.ui.rebuild(
             view_at(&mut tui.views, token),
             session,
-            tui.core.lane().root(),
+            tui.core.session().root(),
         );
     }
-    tui.core.save_lane(0).expect("saved");
+    tui.core.save_session(0).expect("saved");
 
     // The execution took the transcript and panicked with it, the way `start_bash`
     // lends one out. Nothing comes back but the archive on disk.
-    let _ = tui.core.lane_mut().take_session();
+    let _ = tui.core.session_mut().take_session();
 
     // The execution panicked: no lines, and no transcript came home.
     tui.settle(crate::tui::run::Done {
@@ -336,7 +337,7 @@ async fn a_panicked_bang_does_not_lay_its_transcript_down_again() {
         &[],
     ));
 
-    let rows = lane_rows(&mut tui, token);
+    let rows = session_rows(&mut tui, token);
     assert_eq!(
         rows.iter().filter(|r| *r == "!ls").count(),
         1,
@@ -357,7 +358,7 @@ async fn a_stopped_run_does_not_tell_the_model_a_request_was_cancelled() {
             tui.settle(crate::tui::run::Done {
                 request: pi_core::execution::Request::new(
                     pi_core::driver::Origin::Typed,
-                    tui.core.lanes[0].token(),
+                    tui.core.sessions[0].token(),
                 ),
                 kind,
                 ran: Some((session, Err(agent::AgentError::Cancelled.into()))),
@@ -365,7 +366,7 @@ async fn a_stopped_run_does_not_tell_the_model_a_request_was_cancelled() {
             .await;
             let mut back = tui
                 .core
-                .lanes
+                .sessions
                 .at_mut(0)
                 .take_session()
                 .expect("the transcript back");
@@ -395,12 +396,12 @@ async fn a_stopped_run_does_not_tell_the_model_a_request_was_cancelled() {
 #[test]
 fn a_flash_is_transient_and_stays_out_of_the_transcript() {
     let mut ui = test_ui(40, 8);
-    let (_dir, lane) = a_running_lane();
+    let (_dir, session) = a_running_session();
     let mut view = View::default();
     let before = view.surface.scrollback.len();
 
     ui.flash("the only checkout there is");
-    ui.flush(&lane, &mut view);
+    ui.flush(&session, &mut view);
     assert!(ui.flash.is_some());
     assert_eq!(
         view.surface.scrollback.len(),
@@ -418,7 +419,7 @@ fn a_flash_is_transient_and_stays_out_of_the_transcript() {
             .checked_sub(window)
             .expect("a clock"),
     ));
-    ui.flush(&lane, &mut view);
+    ui.flush(&session, &mut view);
     assert!(ui.flash.is_none(), "the expired flash was dropped");
 }
 
@@ -427,11 +428,11 @@ fn a_flash_is_transient_and_stays_out_of_the_transcript() {
 #[test]
 fn the_bar_keeps_its_row_when_a_flash_comes_and_goes() {
     let mut ui = test_ui(40, 8);
-    let (_dir, lane) = a_running_lane();
+    let (_dir, session) = a_running_session();
     let mut view = View::default();
-    ui.tabs = vec![tab(crate::tui::Mark::Front, "main")];
+    ui.sessions = vec![session_mark(crate::tui::Mark::Front, "main")];
 
-    ui.flush(&lane, &mut view);
+    ui.flush(&session, &mut view);
     let quiet = ui.regions.history.height;
     assert_eq!(
         ui.regions.statusline.height, 1,
@@ -439,17 +440,17 @@ fn the_bar_keeps_its_row_when_a_flash_comes_and_goes() {
     );
 
     ui.flash("the only checkout there is");
-    ui.flush(&lane, &mut view);
+    ui.flush(&session, &mut view);
     assert_eq!(
         ui.regions.history.height, quiet,
         "a flash moves nothing above it"
     );
 }
 
-// The bar lists open tabs in lane order, using branch (or dir name) and
-// disambiguating tabs that share the same label via `·name` or `#2`.
+// The bar lists open sessions in session order, using branch (or dir name) and
+// disambiguating sessions that share the same label via `·name` or `#2`.
 #[test]
-fn the_bar_disambiguates_multiple_tabs_in_one_workspace() {
+fn the_bar_disambiguates_multiple_sessions_in_one_workspace() {
     let dir = tempfile::tempdir().expect("a temp dir");
     let mut tui = surface(dir.path());
     let base = dir
@@ -458,15 +459,15 @@ fn the_bar_disambiguates_multiple_tabs_in_one_workspace() {
         .expect("dir name")
         .to_string_lossy()
         .into_owned();
-    let mut second = running_lane_as(dir.path(), "s2");
+    let mut second = running_session_as(dir.path(), "s2");
     second.set_name(Some("very-long-session-name".into()));
-    let third = running_lane_as(dir.path(), "s3");
-    tui.core.lanes.push(second);
-    tui.core.lanes.push(third);
-    tui.refresh_tabs();
+    let third = running_session_as(dir.path(), "s3");
+    tui.core.sessions.push(second);
+    tui.core.sessions.push(third);
+    tui.refresh_sessions();
 
     let clipped = pi_store::text::clip("very-long-session-name", 12);
-    let names: Vec<&str> = tui.ui.tabs.iter().map(|t| t.name.as_str()).collect();
+    let names: Vec<&str> = tui.ui.sessions.iter().map(|t| t.name.as_str()).collect();
     assert_eq!(
         names,
         vec![
@@ -480,56 +481,56 @@ fn the_bar_disambiguates_multiple_tabs_in_one_workspace() {
     assert!(shown.contains(&format!("{base}#2")), "{shown:?}");
 }
 
-// `L`/`H` walk open lanes forward/back in lane order and wrap at both ends.
+// `L`/`H` walk open sessions forward/back in session order and wrap at both ends.
 #[tokio::test]
-async fn stepping_open_tabs_walks_lane_order_and_wraps_both_ways() {
+async fn stepping_open_sessions_walks_session_order_and_wraps_both_ways() {
     let d0 = tempfile::tempdir().expect("dir0");
     let d1 = tempfile::tempdir().expect("dir1");
     let d2 = tempfile::tempdir().expect("dir2");
     let mut tui = surface(d0.path());
-    tui.core.lanes.push(running_lane_as(d1.path(), "s1"));
-    tui.core.lanes.push(running_lane_as(d2.path(), "s2"));
+    tui.core.sessions.push(running_session_as(d1.path(), "s1"));
+    tui.core.sessions.push(running_session_as(d2.path(), "s2"));
 
-    tui.carry(crate::tui::Deed::StepLane(true)).await;
-    assert_eq!(tui.core.lanes.front(), 1);
-    tui.carry(crate::tui::Deed::StepLane(true)).await;
-    assert_eq!(tui.core.lanes.front(), 2);
-    tui.carry(crate::tui::Deed::StepLane(true)).await;
-    assert_eq!(tui.core.lanes.front(), 0, "wraps forward");
+    tui.carry(crate::tui::Deed::StepSession(true)).await;
+    assert_eq!(tui.core.sessions.front(), 1);
+    tui.carry(crate::tui::Deed::StepSession(true)).await;
+    assert_eq!(tui.core.sessions.front(), 2);
+    tui.carry(crate::tui::Deed::StepSession(true)).await;
+    assert_eq!(tui.core.sessions.front(), 0, "wraps forward");
 
-    tui.carry(crate::tui::Deed::StepLane(false)).await;
-    assert_eq!(tui.core.lanes.front(), 2, "wraps back");
-    tui.carry(crate::tui::Deed::StepLane(false)).await;
-    assert_eq!(tui.core.lanes.front(), 1);
+    tui.carry(crate::tui::Deed::StepSession(false)).await;
+    assert_eq!(tui.core.sessions.front(), 2, "wraps back");
+    tui.carry(crate::tui::Deed::StepSession(false)).await;
+    assert_eq!(tui.core.sessions.front(), 1);
 }
 
-// Clicking a tab selects it directly; scrolling the mouse wheel over the tab
-// strip steps through open tabs.
+// Clicking a session selects it directly; scrolling the mouse wheel over the session
+// strip steps through open sessions.
 #[tokio::test]
-async fn clicking_or_scrolling_the_tab_strip_switches_tabs() {
+async fn clicking_or_scrolling_the_session_strip_switches_sessions() {
     use crossterm::event::{KeyModifiers, MouseButton, MouseEvent, MouseEventKind};
 
     let d0 = tempfile::tempdir().expect("dir0");
     let d1 = tempfile::tempdir().expect("dir1");
     let d2 = tempfile::tempdir().expect("dir2");
     let mut tui = surface(d0.path());
-    tui.core.lanes.push(running_lane_as(d1.path(), "s1"));
-    tui.core.lanes.push(running_lane_as(d2.path(), "s2"));
-    tui.refresh_tabs();
+    tui.core.sessions.push(running_session_as(d1.path(), "s1"));
+    tui.core.sessions.push(running_session_as(d2.path(), "s2"));
+    tui.refresh_sessions();
     let flush = |tui: &mut crate::tui::Tui| {
-        let view = crate::tui::view_at(&mut tui.views, tui.core.lane().token());
-        tui.ui.flush(tui.core.lane(), view);
+        let view = crate::tui::view_at(&mut tui.views, tui.core.session().token());
+        tui.ui.flush(tui.core.session(), view);
     };
     flush(&mut tui);
 
-    let hit = tui.ui.tab_hits[0].clone();
+    let hit = tui.ui.session_hits[0].clone();
     let strip = tui.ui.regions.strip(hit.place);
     let row = strip.y + hit.row as u16;
-    let (_, tab2_cols) = hit.tabs.iter().find(|(i, _)| *i == 2).unwrap();
+    let (_, session2_cols) = hit.sessions.iter().find(|(i, _)| *i == 2).unwrap();
     let mouse = |tui: &mut crate::tui::Tui, kind, column| {
-        let view = crate::tui::view_at(&mut tui.views, tui.core.lane().token());
+        let view = crate::tui::view_at(&mut tui.views, tui.core.session().token());
         tui.ui.key(
-            tui.core.lane(),
+            tui.core.session(),
             view,
             crate::tui::TermEvent::Mouse(MouseEvent {
                 kind,
@@ -543,56 +544,60 @@ async fn clicking_or_scrolling_the_tab_strip_switches_tabs() {
     let crate::tui::Asked::Own(deed) = mouse(
         &mut tui,
         MouseEventKind::Down(MouseButton::Left),
-        strip.x + tab2_cols.start as u16,
+        strip.x + session2_cols.start as u16,
     ) else {
-        panic!("expected SelectLane deed");
+        panic!("expected SelectSession deed");
     };
-    assert!(matches!(deed, crate::tui::Deed::SelectLane(2)));
+    assert!(matches!(deed, crate::tui::Deed::SelectSession(2)));
     tui.carry(deed).await;
-    assert_eq!(tui.core.lanes.front(), 2);
+    assert_eq!(tui.core.sessions.front(), 2);
 
     flush(&mut tui);
-    let hit = tui.ui.tab_hits[0].clone();
+    let hit = tui.ui.session_hits[0].clone();
     let col = tui.ui.regions.strip(hit.place).x + hit.strip.start as u16;
     let crate::tui::Asked::Own(next) = mouse(&mut tui, MouseEventKind::ScrollDown, col) else {
-        panic!("expected StepLane deed");
+        panic!("expected StepSession deed");
     };
     tui.carry(next).await;
-    assert_eq!(tui.core.lanes.front(), 0);
+    assert_eq!(tui.core.sessions.front(), 0);
     let crate::tui::Asked::Own(prev) = mouse(&mut tui, MouseEventKind::ScrollUp, col) else {
-        panic!("expected StepLane deed");
+        panic!("expected StepSession deed");
     };
     tui.carry(prev).await;
-    assert_eq!(tui.core.lanes.front(), 2);
+    assert_eq!(tui.core.sessions.front(), 2);
 }
 
-// A checkout deleted from the shell leaves its lane a dead end; dropping
-// idle ones keeps the bar's tab honest, with front unmoved.
+// A checkout deleted from the shell leaves its session a dead end; dropping
+// idle ones keeps the bar's session honest, with front unmoved.
 #[test]
-fn a_lane_whose_checkout_vanished_is_dropped_and_current_follows() {
+fn a_session_whose_checkout_vanished_is_dropped_and_current_follows() {
     let dir = tempfile::tempdir().expect("a checkout");
     let mut tui = surface(dir.path());
-    let gone = vanished_lane();
-    tui.core.lanes.push(gone);
-    assert_eq!(tui.core.lanes.len(), 2);
+    let gone = vanished_session();
+    tui.core.sessions.push(gone);
+    assert_eq!(tui.core.sessions.len(), 2);
 
-    tui.drop_vanished_lanes();
-    assert_eq!(tui.core.lanes.len(), 1);
-    assert_eq!(tui.core.lanes.front(), 0);
+    tui.drop_vanished_sessions();
+    assert_eq!(tui.core.sessions.len(), 1);
+    assert_eq!(tui.core.sessions.front(), 0);
     assert!(
         tui.ui.flash.is_none(),
-        "the lane leaving the bar is the whole notice"
+        "the session leaving the bar is the whole notice"
     );
 
-    // A vanished lane before the one in front shifts its index down.
+    // A vanished session before the one in front shifts its index down.
     let mut tui = surface(dir.path());
-    let earlier = vanished_lane();
-    tui.core.lanes.insert(0, earlier);
-    tui.core.lanes.show(1);
-    tui.core.lanes.at_mut(1).finish();
-    tui.drop_vanished_lanes();
-    assert_eq!(tui.core.lanes.len(), 1);
-    assert_eq!(tui.core.lanes.front(), 0, "the front lane follows its lane");
+    let earlier = vanished_session();
+    tui.core.sessions.insert(0, earlier);
+    tui.core.sessions.show(1);
+    tui.core.sessions.at_mut(1).finish();
+    tui.drop_vanished_sessions();
+    assert_eq!(tui.core.sessions.len(), 1);
+    assert_eq!(
+        tui.core.sessions.front(),
+        0,
+        "the front session follows its session"
+    );
 }
 
 // The read is kept across a switch inside a repository, but a checkout it
@@ -651,66 +656,70 @@ fn a_switch_into_a_checkout_the_list_has_not_read_reads_it_again() {
     );
 }
 
-// A vanished lane that sits before a running one waits: removing it
-// would shift the index the running lane's end reports back by.
+// A vanished session that sits before a running one waits: removing it
+// would shift the index the running session's end reports back by.
 #[test]
-fn a_vanished_lane_before_a_running_one_waits_for_it() {
+fn a_vanished_session_before_a_running_one_waits_for_it() {
     let dir = tempfile::tempdir().expect("a checkout");
     let mut tui = surface(dir.path());
-    let gone = vanished_lane();
-    tui.core.lanes.push(gone);
-    let (_run_dir, running) = a_running_lane();
-    tui.core.lanes.push(running);
-    assert_eq!(tui.core.lanes.len(), 3);
+    let gone = vanished_session();
+    tui.core.sessions.push(gone);
+    let (_run_dir, running) = a_running_session();
+    tui.core.sessions.push(running);
+    assert_eq!(tui.core.sessions.len(), 3);
 
-    tui.drop_vanished_lanes();
-    assert_eq!(tui.core.lanes.len(), 3, "the run's lane must not move");
+    tui.drop_vanished_sessions();
+    assert_eq!(
+        tui.core.sessions.len(),
+        3,
+        "the run's session must not move"
+    );
 
-    // The run over, the same pass now reaches the vanished lane.
-    tui.core.lanes.at_mut(2).finish();
-    tui.drop_vanished_lanes();
-    assert_eq!(tui.core.lanes.len(), 2);
+    // The run over, the same pass now reaches the vanished session.
+    tui.core.sessions.at_mut(2).finish();
+    tui.drop_vanished_sessions();
+    assert_eq!(tui.core.sessions.len(), 2);
 }
 
-// The bar answers what a lane has finished, not what it's doing: a lane
+// The bar answers what a session has finished, not what it's doing: a session
 // working out of sight is plain, and only an ended run wears a mark.
 #[test]
-fn only_a_finished_lane_wears_a_mark_in_the_bar() {
+fn only_a_finished_session_wears_a_mark_in_the_bar() {
     let dir = tempfile::tempdir().expect("a checkout");
     let mut tui = surface(dir.path());
-    let (_run_dir, behind) = a_running_lane();
-    tui.core.lanes.push(behind);
-    tui.refresh_tabs();
+    let (_run_dir, behind) = a_running_session();
+    tui.core.sessions.push(behind);
+    tui.refresh_sessions();
 
-    let marks = |tui: &crate::tui::Tui| tui.ui.tabs.iter().map(|t| t.mark).collect::<Vec<_>>();
+    let marks = |tui: &crate::tui::Tui| tui.ui.sessions.iter().map(|t| t.mark).collect::<Vec<_>>();
     assert_eq!(
         marks(&tui),
         vec![crate::tui::Mark::Front, crate::tui::Mark::Plain],
-        "a lane working out of sight is just a lane"
+        "a session working out of sight is just a session"
     );
 
-    tui.core.lanes.at_mut(1).end(true, false);
-    tui.refresh_tabs();
+    tui.core.sessions.at_mut(1).end(true, false);
+    tui.refresh_sessions();
     assert_eq!(
         marks(&tui),
         vec![crate::tui::Mark::Front, crate::tui::Mark::Done]
     );
 
-    tui.core.lanes.at_mut(1).end(false, false);
-    tui.refresh_tabs();
+    tui.core.sessions.at_mut(1).end(false, false);
+    tui.refresh_sessions();
     assert_eq!(
         marks(&tui),
         vec![crate::tui::Mark::Front, crate::tui::Mark::Failed]
     );
 }
 
-// A lane whose checkout has a driving execution has not finished between
+// A session whose checkout has a driving execution has not finished between
 // rounds: `Done` is its mark only once the claim is released.
 #[test]
-fn a_driven_lane_has_not_finished() {
+fn a_driven_session_has_not_finished() {
     let dir = tempfile::tempdir().expect("a checkout");
     let mut tui = surface(dir.path());
-    let (_run_dir, mut behind) = a_running_lane();
+    let (_run_dir, mut behind) = a_running_session();
     behind.end(true, false);
     let execution = ::execution::background::RunSink::start(
         &pi_core::driver::background::Commands::new(tui.drivers.background()),
@@ -719,51 +728,53 @@ fn a_driven_lane_has_not_finished() {
         Default::default(),
     );
     execution.channel().drive(true);
-    tui.core.lanes.push(behind);
-    tui.refresh_tabs();
+    tui.core.sessions.push(behind);
+    tui.refresh_sessions();
     assert_eq!(
-        tui.ui.tabs[1].mark,
+        tui.ui.sessions[1].mark,
         crate::tui::Mark::Plain,
-        "the driver owes this lane another turn"
+        "the driver owes this session another turn"
     );
 
     execution.channel().drive(false);
-    tui.refresh_tabs();
+    tui.refresh_sessions();
     assert_eq!(
-        tui.ui.tabs[1].mark,
+        tui.ui.sessions[1].mark,
         crate::tui::Mark::Done,
         "nothing more is coming"
     );
 }
 
-// Nowhere to go flashes, rather than walking: one tab has no next.
+// Nowhere to go flashes, rather than walking: one session has no next.
 #[tokio::test]
-async fn a_lone_tab_flashes_when_stepped() {
+async fn a_lone_session_flashes_when_stepped() {
     let dir = tempfile::tempdir().expect("a checkout");
     let mut tui = surface(dir.path());
-    tui.carry(crate::tui::Deed::StepLane(true)).await;
+    tui.carry(crate::tui::Deed::StepSession(true)).await;
     assert_eq!(
         tui.ui.flash.as_ref().map(|(text, _)| text.as_str()),
-        Some("the only tab there is")
+        Some("the only session there is")
     );
 }
 
-// A half-typed line belongs to the lane it was typed at: a switch parks
-// it on that lane's view, and it returns to the editor when the lane does.
+// A half-typed line belongs to the session it was typed at: a switch parks
+// it on that session's view, and it returns to the editor when the session does.
 #[tokio::test]
-async fn a_draft_is_parked_on_the_lane_it_was_typed_at_and_comes_back() {
+async fn a_draft_is_parked_on_the_session_it_was_typed_at_and_comes_back() {
     let first = tempfile::tempdir().expect("a checkout");
     let second = tempfile::tempdir().expect("another checkout");
     let mut tui = surface(first.path());
-    tui.ui.editor.set_line("half a thought meant for this lane");
+    tui.ui
+        .editor
+        .set_line("half a thought meant for this session");
 
-    let was = tui.core.lanes.front();
-    switch_to(&mut tui, running_lane_as(second.path(), "s2"));
+    let was = tui.core.sessions.front();
+    switch_to(&mut tui, running_session_as(second.path(), "s2"));
 
     assert_eq!(
-        view_at(&mut tui.views, tui.core.lanes[was].token()).draft,
-        "half a thought meant for this lane",
-        "the draft is parked on the lane that was left"
+        view_at(&mut tui.views, tui.core.sessions[was].token()).draft,
+        "half a thought meant for this session",
+        "the draft is parked on the session that was left"
     );
     assert_eq!(
         tui.ui.editor.text(),
@@ -771,16 +782,16 @@ async fn a_draft_is_parked_on_the_lane_it_was_typed_at_and_comes_back() {
         "the checkout in front starts its own clean line"
     );
 
-    let from = tui.core.lane().token();
-    tui.core.lanes.show(was);
+    let from = tui.core.session().token();
+    tui.core.sessions.show(was);
     tui.reconcile(from);
     assert_eq!(
         tui.ui.editor.text(),
-        "half a thought meant for this lane",
-        "the draft is back in the editor with its lane"
+        "half a thought meant for this session",
+        "the draft is back in the editor with its session"
     );
     assert_eq!(
-        view_at(&mut tui.views, tui.core.lanes[was].token()).draft,
+        view_at(&mut tui.views, tui.core.sessions[was].token()).draft,
         "",
         "the parked draft was taken up, not left behind"
     );
@@ -819,41 +830,46 @@ async fn a_switch_mid_recall_keeps_the_line_being_typed() {
     tui.ui
         .editor
         .seed_history("s1".into(), vec!["an older prompt".to_string()]);
-    tui.ui.editor.set_line("half a thought meant for this lane");
+    tui.ui
+        .editor
+        .set_line("half a thought meant for this session");
     tui.ui.editor.up();
     assert_eq!(tui.ui.editor.text(), "an older prompt");
 
-    let was = tui.core.lanes.front();
+    let was = tui.core.sessions.front();
     // Another session, not just another checkout: the switch must rebind.
-    switch_to(&mut tui, running_lane_as(second.path(), "s2"));
+    switch_to(&mut tui, running_session_as(second.path(), "s2"));
 
     assert_eq!(
-        view_at(&mut tui.views, tui.core.lanes[was].token()).draft,
-        "half a thought meant for this lane",
+        view_at(&mut tui.views, tui.core.sessions[was].token()).draft,
+        "half a thought meant for this session",
         "the composing line is parked, not the recalled one"
     );
 }
 
-// Normal: `L`/`H` step open tabs, the lowercase pair is left to the caret,
+// Normal: `L`/`H` step open sessions, the lowercase pair is left to the caret,
 // and `J`/`K` take the window half a screen at a time.
 #[test]
 fn normal_capitals_step_the_checkouts_and_the_window() {
     let mut ui = vim_ui();
     ui.vim = Some(Mode::Normal);
-    let (_dir, lane) = a_running_lane();
+    let (_dir, session) = a_running_session();
     let mut view = View::default();
 
-    let next = ui.key(&lane, &mut view, typed('L'), false);
-    assert!(matches!(next, Asked::Own(Deed::StepLane(true))), "{next:?}");
-    let prev = ui.key(&lane, &mut view, typed('H'), false);
+    let next = ui.key(&session, &mut view, typed('L'), false);
     assert!(
-        matches!(prev, Asked::Own(Deed::StepLane(false))),
+        matches!(next, Asked::Own(Deed::StepSession(true))),
+        "{next:?}"
+    );
+    let prev = ui.key(&session, &mut view, typed('H'), false);
+    assert!(
+        matches!(prev, Asked::Own(Deed::StepSession(false))),
         "{prev:?}"
     );
 
-    // The lowercase pair stays in the lane it is typed in.
+    // The lowercase pair stays in the session it is typed in.
     for lower in ['h', 'l'] {
-        let intent = ui.key(&lane, &mut view, typed(lower), false);
+        let intent = ui.key(&session, &mut view, typed(lower), false);
         assert!(
             matches!(intent, Asked::Own(Deed::Nothing)),
             "`{lower}`: {intent:?}"
@@ -862,10 +878,10 @@ fn normal_capitals_step_the_checkouts_and_the_window() {
 
     // And the window moves without the caret: scrolled up by J, back by K.
     view.surface.scroll = Scroll::newest();
-    ui.key(&lane, &mut view, typed('K'), false);
+    ui.key(&session, &mut view, typed('K'), false);
     let up = view.surface.scroll.by;
     assert!(up > 0, "K went back through the window: {up}");
-    ui.key(&lane, &mut view, typed('J'), false);
+    ui.key(&session, &mut view, typed('J'), false);
     assert!(
         view.surface.scroll.by < up,
         "J came forward again: {}",
@@ -923,7 +939,7 @@ async fn a_turn_that_adopts_project_settings_refreshes_edit_completion() {
     tui.settle(crate::tui::run::Done {
         request: pi_core::execution::Request::new(
             crate::tui::Origin::Typed,
-            tui.core.lane().token(),
+            tui.core.session().token(),
         ),
         kind: crate::tui::run::Kind::Turn,
         ran: Some((
@@ -959,7 +975,7 @@ fn a_saved_settings_file_lands_without_being_asked_and_a_broken_one_once() {
     tui.refresh_files();
     assert_eq!(tui.core.refresh_config(), None, "nothing moved");
 
-    let view = front_view(&mut tui.views, tui.core.lane());
+    let view = front_view(&mut tui.views, tui.core.session());
     view.state.work = a_turn(false);
     view.state.work.as_mut().expect("a running turn").since =
         std::time::Instant::now() - std::time::Duration::from_secs(2);
@@ -969,11 +985,11 @@ fn a_saved_settings_file_lands_without_being_asked_and_a_broken_one_once() {
     let (said, _) = tui.ui.flash.as_ref().expect("the edit is taken up");
     assert!(said.starts_with("reloaded — "), "{said:?}");
     assert_eq!(
-        tui.core.lane().agent().brief.effort,
+        tui.core.session().agent().brief.effort,
         llm::request::Effort::High
     );
-    let view = front_view(&mut tui.views, tui.core.lane());
-    tui.ui.flush(tui.core.lane(), view);
+    let view = front_view(&mut tui.views, tui.core.session());
+    tui.ui.flush(tui.core.session(), view);
     assert_eq!(
         drawn_rows(view),
         before,
@@ -998,7 +1014,7 @@ fn a_saved_settings_file_lands_without_being_asked_and_a_broken_one_once() {
     tui.refresh_files();
     assert_eq!(tui.ui.flash.as_ref(), Some(&said), "and not again");
     assert_eq!(
-        drawn_rows(front_view(&mut tui.views, tui.core.lane())),
+        drawn_rows(front_view(&mut tui.views, tui.core.session())),
         before,
         "a failed reload also stays out of the transcript"
     );
@@ -1007,12 +1023,12 @@ fn a_saved_settings_file_lands_without_being_asked_and_a_broken_one_once() {
     tui.refresh_files();
     assert!(tui.ui.flash.as_ref().unwrap().0.starts_with("reloaded — "));
     assert_eq!(
-        tui.core.lane().agent().brief.effort,
+        tui.core.session().agent().brief.effort,
         llm::request::Effort::Low
     );
 }
 
-// A reload reaches everything the config installed, not just what lanes
+// A reload reaches everything the config installed, not just what sessions
 // read directly: the compactor holds its own connection, re-dialled on change.
 #[test]
 fn a_reload_installs_a_new_compactor() {
@@ -1026,14 +1042,14 @@ fn a_reload_installs_a_new_compactor() {
     .expect("a settings file");
     tui.core.pinned.config = Some(file.display().to_string());
 
-    let before = tui.core.lane().agent().compactor.clone();
+    let before = tui.core.session().agent().compactor.clone();
     let said = tui.core.reload();
 
     assert!(
         !said.iter().any(|s| s.starts_with("nothing reloaded")),
         "{said:?}"
     );
-    let after = tui.core.lane().agent().compactor.clone();
+    let after = tui.core.session().agent().compactor.clone();
     assert!(
         !std::sync::Arc::ptr_eq(&before, &after),
         "a reload installs a compactor built from what the file now says"
@@ -1053,12 +1069,12 @@ fn a_key_only_reload_replaces_the_running_connection() {
     std::fs::write(&file, settings("old-test-key")).unwrap();
     tui.core.pinned.config = Some(file.display().to_string());
     tui.core.try_reload().unwrap();
-    let before = tui.core.lane().agent().model.clone();
+    let before = tui.core.session().agent().model.clone();
     std::fs::write(&file, settings("new-test-key")).unwrap();
     tui.core.try_reload().unwrap();
     assert!(!std::sync::Arc::ptr_eq(
         &before,
-        &tui.core.lane().agent().model
+        &tui.core.session().agent().model
     ));
     assert_eq!(
         tui.core.config().key_for("local/m").as_deref(),
@@ -1066,7 +1082,7 @@ fn a_key_only_reload_replaces_the_running_connection() {
     );
 }
 
-// A reload follows the running model's entry: a changed one moves the lane
+// A reload follows the running model's entry: a changed one moves the session
 // onto it; a broken one keeps the old wire, says so, and the rest still lands.
 #[test]
 fn a_reload_follows_the_running_models_entry_or_says_why_not() {
@@ -1087,7 +1103,7 @@ fn a_reload_follows_the_running_models_entry_or_says_why_not() {
         "{said:?}"
     );
     assert!(!said.iter().any(|s| s.starts_with("assuming")), "{said:?}");
-    assert_eq!(tui.core.lane().agent().spec().context_window, 12_345);
+    assert_eq!(tui.core.session().agent().spec().context_window, 12_345);
 
     std::fs::write(&file, "effort = \"high\"\n").expect("a file with no endpoint");
     let said = tui.core.reload();
@@ -1095,9 +1111,9 @@ fn a_reload_follows_the_running_models_entry_or_says_why_not() {
         said.iter().any(|s| s.contains("not re-dialled")),
         "{said:?}"
     );
-    assert_eq!(tui.core.lane().agent().spec().context_window, 12_345);
+    assert_eq!(tui.core.session().agent().spec().context_window, 12_345);
     assert_eq!(
-        tui.core.lane().agent().brief.effort,
+        tui.core.session().agent().brief.effort,
         llm::request::Effort::High,
         "the rest of the file still lands"
     );
@@ -1110,9 +1126,9 @@ async fn leaving_with_a_run_in_flight_takes_the_transcript_back() {
     use agent::session::Session;
     let dir = tempfile::tempdir().expect("a checkout");
     let mut tui = surface(dir.path());
-    let token = tui.core.lane().token();
+    let token = tui.core.session().token();
     tui.core
-        .lane_mut()
+        .session_mut()
         .begin(tokio_util::sync::CancellationToken::new());
 
     let mut carried = Session::new();
@@ -1125,37 +1141,40 @@ async fn leaving_with_a_run_in_flight_takes_the_transcript_back() {
 
     tui.settle_all("The user exited pi.").await;
 
-    assert!(!tui.core.lane().is_running(), "the lane is idle again");
+    assert!(
+        !tui.core.session().is_running(),
+        "the session is idle again"
+    );
     assert_eq!(
-        tui.core.lane().session().map(|s| s.is_empty()),
+        tui.core.session().session().map(|s| s.is_empty()),
         Some(false),
         "the transcript came home"
     );
 }
 
-// The rows one lane's screen shows, the way a frame reads them.
-fn lane_rows(tui: &mut crate::tui::Tui, token: u64) -> Vec<String> {
+// The rows one session's screen shows, the way a frame reads them.
+fn session_rows(tui: &mut crate::tui::Tui, token: u64) -> Vec<String> {
     drawn_rows(view_at(&mut tui.views, token))
 }
 
-// An idle lane whose workspace has been deleted from disk —
-// exactly what `drop_vanished_lanes` exists to find.
-fn vanished_lane() -> Lane {
-    let (_dir, mut lane) = a_running_lane();
-    lane.finish();
-    std::fs::remove_dir_all(lane.root()).expect("the checkout goes");
-    lane
+// An idle session whose workspace has been deleted from disk —
+// exactly what `drop_vanished_sessions` exists to find.
+fn vanished_session() -> Session {
+    let (_dir, mut session) = a_running_session();
+    session.finish();
+    std::fs::remove_dir_all(session.root()).expect("the checkout goes");
+    session
 }
 
-// A lane whose transcript is gone cannot resume what it is running;
+// A session whose transcript is gone cannot resume what it is running;
 // answering "no switch" would leave the user waiting with nothing said.
 #[test]
 fn resuming_an_own_id_with_no_transcript_says_so() {
     let dir = tempfile::tempdir().expect("a checkout");
     let mut tui = surface(dir.path());
-    let id = tui.core.lane().id().to_string();
+    let id = tui.core.session().id().to_string();
     assert!(
-        tui.core.lane().session().is_none(),
+        tui.core.session().session().is_none(),
         "there is nothing to switch to"
     );
 
@@ -1172,15 +1191,15 @@ fn resuming_an_own_id_with_no_transcript_says_so() {
 #[test]
 fn a_now_intent_runs_with_the_transcript_a_run_has() {
     let dir = tempfile::tempdir().expect("a checkout");
-    let (lane_dir, running) = a_running_lane();
+    let (session_dir, running) = a_running_session();
     let mut tui = surface(dir.path());
     switch_to(&mut tui, running);
 
     // A transcript to be kept: the claim is about what these leave behind, and a
-    // lane born without one could not tell the two answers apart.
+    // session born without one could not tell the two answers apart.
     let mut session = agent::session::Session::new();
     session.prompt("the first question");
-    tui.core.lane_mut().return_session(session);
+    tui.core.session_mut().return_session(session);
 
     for intent in [
         Intent::Builtin(Builtin::Help),
@@ -1200,11 +1219,11 @@ fn a_now_intent_runs_with_the_transcript_a_run_has() {
         );
         let _ = tui.core.dispatch(intent);
         assert!(
-            tui.core.lane().session().is_some(),
+            tui.core.session().session().is_some(),
             "a `Now` intent may not take the transcript, or hand one back"
         );
     }
-    drop(lane_dir);
+    drop(session_dir);
 }
 
 // A line from an execution that has to wait keeps where it came from, or the turn
@@ -1213,7 +1232,7 @@ fn a_now_intent_runs_with_the_transcript_a_run_has() {
 async fn a_queued_line_remembers_the_command_it_came_from() {
     let dir = tempfile::tempdir().expect("a checkout");
     let mut tui = surface(dir.path());
-    let token = tui.core.lane().token();
+    let token = tui.core.session().token();
 
     tui.admit(
         Asked::Core(Intent::Prompt("from the phone".into())),
@@ -1240,7 +1259,7 @@ async fn a_queued_line_remembers_the_command_it_came_from() {
 async fn a_typed_followup_waits_for_the_run_and_survives_cancellation() {
     let dir = tempfile::tempdir().unwrap();
     let mut tui = surface(dir.path());
-    let token = tui.core.lane().token();
+    let token = tui.core.session().token();
     tui.admit(
         Asked::Core(Intent::Bash("echo first".into())),
         Origin::Typed,
@@ -1268,7 +1287,7 @@ async fn a_typed_followup_waits_for_the_run_and_survives_cancellation() {
     };
     assert!(!tui.deliver_prompt(ask.clone(), Origin::Typed, Some("new direction".into()),));
     assert!(!tui.core.runtime_busy(), "no second run was started");
-    assert!(tui.core.lane_mut().stop(false));
+    assert!(tui.core.session_mut().stop(false));
     tui.settle(crate::tui::run::Done {
         request: pi_core::execution::Request::new(pi_core::driver::Origin::Typed, token),
         kind: crate::tui::run::Kind::Turn,
@@ -1297,15 +1316,20 @@ async fn a_typed_followup_waits_for_the_run_and_survives_cancellation() {
     assert!(tui.deliver_admitted(waited, queued.request, queued.line));
     let completed = completed_run(&mut tui).await;
     tui.present_settlement(pi_core::execution::host::Settlement::Returned(completed));
-    assert_eq!(tui.core.lane().session().unwrap().last_prompt(), Some(&ask));
+    assert_eq!(
+        tui.core.session().session().unwrap().last_prompt(),
+        Some(&ask)
+    );
 }
 
-// New inputs retain admission order and remain isolated from other lanes.
+// New inputs retain admission order and remain isolated from other sessions.
 #[test]
-fn followups_wait_behind_commands_and_remote_input_in_their_own_lane() {
+fn followups_wait_behind_commands_and_remote_input_in_their_own_session() {
     let dir = tempfile::tempdir().unwrap();
     let mut tui = surface(dir.path());
-    let queue = front_view(&mut tui.views, tui.core.lane()).queued.clone();
+    let queue = front_view(&mut tui.views, tui.core.session())
+        .queued
+        .clone();
     tui.admit(
         Asked::Core(Intent::Bash("echo first".into())),
         Origin::Typed,
@@ -1330,14 +1354,14 @@ fn followups_wait_behind_commands_and_remote_input_in_their_own_lane() {
     );
     assert_eq!(queue.lock().len(), 4);
 
-    switch_to(&mut tui, running_lane(dir.path()));
+    switch_to(&mut tui, running_session(dir.path()));
     tui.deliver_prompt(
-        crate::tui::clipboard::prompt("another lane".into(), None, &[]),
+        crate::tui::clipboard::prompt("another session".into(), None, &[]),
         Origin::Typed,
-        Some("another lane".into()),
+        Some("another session".into()),
     );
     assert_eq!(
-        front_view(&mut tui.views, tui.core.lane())
+        front_view(&mut tui.views, tui.core.session())
             .queued
             .lock()
             .len(),
@@ -1359,7 +1383,7 @@ fn followups_wait_behind_commands_and_remote_input_in_their_own_lane() {
     assert_eq!(pending.prompt().text, "second direction");
     assert!(queue.is_empty());
     assert_eq!(
-        front_view(&mut tui.views, tui.core.lane())
+        front_view(&mut tui.views, tui.core.session())
             .queued
             .lock()
             .len(),
@@ -1384,11 +1408,13 @@ async fn up_inside_a_multiline_draft_keeps_steering_and_waiting_commands() {
         Origin::Typed,
         Some("new direction".into()),
     );
-    let queue = front_view(&mut tui.views, tui.core.lane()).queued.clone();
+    let queue = front_view(&mut tui.views, tui.core.session())
+        .queued
+        .clone();
     tui.ui.editor.set_line("first line\nsecond line");
     let asked = tui.ui.key(
-        tui.core.lane(),
-        front_view(&mut tui.views, tui.core.lane()),
+        tui.core.session(),
+        front_view(&mut tui.views, tui.core.session()),
         crate::tui::TermEvent::Key(KeyEvent::new(KeyCode::Up, KeyModifiers::NONE)),
         true,
     );
@@ -1443,7 +1469,9 @@ async fn recalling_steering_and_waiting_commands_keeps_submission_order_and_remo
         Origin::Typed,
         Some("second direction".into()),
     );
-    let queue = front_view(&mut tui.views, tui.core.lane()).queued.clone();
+    let queue = front_view(&mut tui.views, tui.core.session())
+        .queued
+        .clone();
     let ids: Vec<_> = queue
         .lock()
         .iter()
@@ -1452,8 +1480,8 @@ async fn recalling_steering_and_waiting_commands_keeps_submission_order_and_remo
         .collect();
     tui.ui.editor.set_line("draft");
     let asked = tui.ui.key(
-        tui.core.lane(),
-        front_view(&mut tui.views, tui.core.lane()),
+        tui.core.session(),
+        front_view(&mut tui.views, tui.core.session()),
         crate::tui::TermEvent::Key(KeyEvent::new(KeyCode::Up, KeyModifiers::NONE)),
         true,
     );
@@ -1466,7 +1494,7 @@ async fn recalling_steering_and_waiting_commands_keeps_submission_order_and_remo
         tui.ui.editor.text(),
         "!echo first\nfirst direction\n!echo second\nsecond direction\ndraft"
     );
-    assert!(tui.core.lane().is_running());
+    assert!(tui.core.session().is_running());
     assert_eq!(queue.pop_front().unwrap().request.origin, Origin::Input(1));
     assert!(queue.is_empty());
 }
@@ -1477,9 +1505,9 @@ async fn recalling_steering_and_waiting_commands_keeps_submission_order_and_remo
 async fn queued_command_results_open_one_turn_under_their_label() {
     let dir = tempfile::tempdir().expect("a checkout");
     let mut tui = surface(dir.path());
-    tui.core.lane_mut().finish();
+    tui.core.session_mut().finish();
     tui.core
-        .lane_mut()
+        .session_mut()
         .return_session(agent::session::Session::new());
     tui.core.enable_background(tui.drivers.background());
     let execution = ::execution::background::RunSink::start(
@@ -1503,7 +1531,7 @@ async fn queued_command_results_open_one_turn_under_their_label() {
     tui.present_settlement(pi_core::execution::host::Settlement::Returned(completed));
     let asks: Vec<&agent::session::Prompt> = tui
         .core
-        .lane()
+        .session()
         .session()
         .into_iter()
         .flat_map(|session| session.entries())
@@ -1528,7 +1556,7 @@ async fn queued_command_results_open_one_turn_under_their_label() {
 async fn remote_submissions_use_the_same_parser_as_local_lines() {
     let dir = tempfile::tempdir().expect("a checkout");
     let mut tui = surface(dir.path());
-    tui.core.lane_mut().finish();
+    tui.core.session_mut().finish();
     let execution = ::execution::background::RunSink::start(
         &pi_core::driver::background::Commands::new(tui.drivers.background()),
         dir.path().to_path_buf().into(),
@@ -1547,7 +1575,7 @@ async fn remote_submissions_use_the_same_parser_as_local_lines() {
             pi_core::input::read(
                 line,
                 tui.core.commands(),
-                Some(&tui.core.lane().agent().brief.registry)
+                Some(&tui.core.session().agent().brief.registry)
             )
         );
     }
@@ -1558,7 +1586,7 @@ async fn remote_submissions_use_the_same_parser_as_local_lines() {
 #[tokio::test]
 async fn a_note_is_filed_only_for_a_line_that_starts_a_turn() {
     fn noted(tui: &crate::tui::Tui, text: &str) -> bool {
-        (tui.core.lane().session().map(|s| s.entries().to_vec()))
+        (tui.core.session().session().map(|s| s.entries().to_vec()))
             .unwrap_or_default()
             .iter()
             .any(|e| matches!(e, agent::session::Entry::Note { note, .. } if note.contains(text)))
@@ -1566,9 +1594,9 @@ async fn a_note_is_filed_only_for_a_line_that_starts_a_turn() {
 
     let dir = tempfile::tempdir().expect("a checkout");
     let mut tui = surface(dir.path());
-    tui.core.lane_mut().finish();
+    tui.core.session_mut().finish();
     tui.core
-        .lane_mut()
+        .session_mut()
         .return_session(agent::session::Session::new());
     let execution = ::execution::background::RunSink::start(
         &pi_core::driver::background::Commands::new(tui.drivers.background()),
@@ -1631,35 +1659,35 @@ async fn a_queued_line_keeps_its_note_until_the_run_takes_both() {
         ),
         "a line sent under a run waits for it"
     );
-    let held = (tui.core.lane().notes()).expect("the run holds the transcript");
+    let held = (tui.core.session().notes()).expect("the run holds the transcript");
     assert!(
         held.take().is_none(),
         "the note waits with its line, not with the request in flight"
     );
-    let queued = (front_view(&mut tui.views, tui.core.lane())
+    let queued = (front_view(&mut tui.views, tui.core.session())
         .queued
         .pop_front())
-    .expect("the line waits on its lane");
+    .expect("the line waits on its session");
     assert_eq!(queued.note, "This is loop round 6.");
 }
 
 // A note filed while idle waits for the next turn's save; quitting or a
 // restart into an update must not take it with them unsaved.
 #[tokio::test]
-async fn leaving_saves_what_an_idle_lane_filed() {
+async fn leaving_saves_what_an_idle_session_filed() {
     let dir = tempfile::tempdir().expect("a checkout");
     let mut tui = surface(dir.path());
-    tui.core.lane_mut().finish();
+    tui.core.session_mut().finish();
     tui.core
-        .lane_mut()
+        .session_mut()
         .return_session(agent::session::Session::new());
-    let path = tui.core.store.path_of(dir.path(), tui.core.lane().id());
+    let path = tui.core.store.path_of(dir.path(), tui.core.session().id());
     // Nothing said: leaving writes no empty session to be offered back.
     tui.settle_all("The user exited pi.").await;
     assert!(!path.exists());
 
     tui.core
-        .lane_mut()
+        .session_mut()
         .push_note("The user stopped background command #2.");
     tui.settle_all("The user exited pi.").await;
     let stored = pi_store::session::Store::read(&path).expect("saved on the way out");
@@ -1684,14 +1712,14 @@ async fn leaving_with_a_command_preserves_its_stop_cause_on_resume() {
             tui.core.fixture_completion(crate::tui::run::Done {
                 request: pi_core::execution::Request::new(
                     pi_core::driver::Origin::Typed,
-                    tui.core.lane().token(),
+                    tui.core.session().token(),
                 ),
                 kind: crate::tui::run::Kind::Turn,
                 ran: Some((carried, Err(agent::AgentError::Cancelled.into()))),
             });
         } else {
-            tui.core.lane_mut().finish();
-            tui.core.lane_mut().return_session(carried);
+            tui.core.session_mut().finish();
+            tui.core.session_mut().return_session(carried);
         }
         tui.core.enable_background(tui.drivers.background());
         let stop = tokio_util::sync::CancellationToken::new();
@@ -1708,7 +1736,7 @@ async fn leaving_with_a_command_preserves_its_stop_cause_on_resume() {
                 ..Again::default()
             },
         );
-        let path = tui.core.store.path_of(dir.path(), tui.core.lane().id());
+        let path = tui.core.store.path_of(dir.path(), tui.core.session().id());
 
         tui.settle_all("The user exited pi.").await;
         tui.core.hand_over_background();
@@ -1722,10 +1750,10 @@ async fn leaving_with_a_command_preserves_its_stop_cause_on_resume() {
         assert!(context.contains("did not finish normally"), "{context}");
 
         let mut resumed = surface(dir.path());
-        resumed.core.lane_mut().finish();
+        resumed.core.session_mut().finish();
         resumed
             .core
-            .lane_mut()
+            .session_mut()
             .return_session(stored.into_session());
         resumed.core.enable_background(resumed.drivers.background());
         resumed.core.revive_commands();
@@ -1747,13 +1775,23 @@ async fn leaving_with_a_command_preserves_its_stop_cause_on_resume() {
 fn a_line_draws_the_models_name_and_the_input_keeps_its_identity() {
     let dir = tempfile::tempdir().expect("a checkout");
     let mut tui = surface(dir.path());
-    let view = crate::tui::front_view(&mut tui.views, tui.core.lane());
-    let facts =
-        crate::tui::statusline::Facts::of(tui.core.lane(), view, None, Vec::new(), &[], Vec::new());
+    let view = crate::tui::front_view(&mut tui.views, tui.core.session());
+    let facts = crate::tui::statusline::Facts::of(
+        tui.core.session(),
+        view,
+        None,
+        Vec::new(),
+        &[],
+        Vec::new(),
+    );
     assert_eq!(
         facts.value(pi_store::statusline::Field::Model).as_deref(),
         Some("m"),
         "the bar draws the endpoint's name"
     );
-    assert_eq!(tui.core.lane().model(), "local/m", "/status names it whole");
+    assert_eq!(
+        tui.core.session().model(),
+        "local/m",
+        "/status names it whole"
+    );
 }

@@ -14,8 +14,13 @@ Releases before 3.0.0 are recorded in the commit history, not here.
 - `/role` is written to the session file as it changes: the metadata diff
   skipped the field, so the role showed on the status line and `/resume` never
   learned it.
-- `/role <name>` sets the role of the session in front, and `/role new <name>`
-  opens a tab already wearing it. `/role` alone drops the role in front.
+- `/session coder reviewer` opens one session per name, each named and
+  addressed by that name, so a team is started in one line; `/session` alone
+  still opens an unnamed one. A name that fails to open stops the run and says
+  how many came up. `/session close` is unchanged, so a role cannot be called
+  `close`.
+- `/role <name>` sets the role of the session in front; `/role` alone drops it.
+  `/role new <name>` is gone: `/session <name>` already opens a session wearing the name.
 - A tab with a role is named by it: `coder`, `reviewer`, rather than the
   branch or session name they all share. Tabs without one are named as before.
 - The status line draws the role of the session in front, not the one this pi
@@ -56,8 +61,21 @@ Releases before 3.0.0 are recorded in the commit history, not here.
   `reply_to` values is the conversation across sessions. `event` frames take a
   new optional `reply_to`, carried to the model beside `source` and `reason`.
 
+### Changed
+
+- One concept, one word: what the code called a lane and the screen called a
+  tab are now a session everywhere — `core::session`, the `Session` type, the
+  `/session` command (was `/tab`), `--session` (was the hidden `--lane`), and
+  the `session.prev` / `session.next` / `session.close` key ids. A settings
+  file that overrides the old `lane.*` ids has to rename them; the names it
+  binds stay the same.
+
 ### Fixed
 
+- An MCP server's tool arguments reach the model with the schema's own
+  `#/…` references written out. A server that shares one part of its schema
+  between two places made every request fail on a wire that refuses a
+  reference, which Gemini's OpenAI layer answered with a 400.
 - One session may notify another only so many times a minute: past eight in a
   minute the line is refused with `busy`, so two sessions answering each other
   cannot spend the turn budget in a loop.

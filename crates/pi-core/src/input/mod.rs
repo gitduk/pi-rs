@@ -57,9 +57,9 @@ pub enum Builtin {
     Mask,
     // The name to work in, or empty to list what there is.
     Worktree(String),
-    // Open a tab in the current workspace (optionally named), or close the current one.
-    Tab(String),
-    CloseTab,
+    // Open a session in the current workspace (optionally named), or close the current one.
+    Session(String),
+    CloseSession,
     // The directory this conversation carries on in, or empty to say the one now.
     Mv(String),
     // An editable file by its listed name, or empty to list them.
@@ -97,7 +97,7 @@ impl Intent {
     /// writes through `Arc::make_mut`, not because a rule says so.
     pub fn fate(&self) -> Fate {
         match self {
-            // Answered from the config or the lane's own tally — none of which
+            // Answered from the config or the session's own tally — none of which
             // the run is holding.
             Intent::Builtin(
                 Builtin::Help
@@ -123,13 +123,13 @@ impl Intent {
             Intent::Builtin(Builtin::Rewind(_)) => Fate::Refused(
                 "/rewind needs the transcript this run is writing — stop the run first",
             ),
-            // A lane of its own to move to, and the one being left keeps
+            // A session of its own to move to, and the one being left keeps
             // working in the tree it was already in.
             Intent::Builtin(Builtin::Worktree(_)) => Fate::Now,
-            Intent::Builtin(Builtin::CloseTab) => Fate::Refused(
-                "/tab close cannot close a tab while a run is active — stop the run first",
+            Intent::Builtin(Builtin::CloseSession) => Fate::Refused(
+                "/session close cannot close a session while a run is active — stop the run first",
             ),
-            Intent::Builtin(Builtin::Tab(_)) => Fate::Now,
+            Intent::Builtin(Builtin::Session(_)) => Fate::Now,
             Intent::Builtin(Builtin::Mv(_)) => {
                 Fate::Refused("/mv would move the tree this run is working in — stop the run first")
             }
@@ -387,7 +387,7 @@ pub enum Rewound {
 }
 
 /// Worktrees to remove, for a surface to run off the loop: git and the disk
-/// go in the background, the lanes and records follow when it lands.
+/// go in the background, the sessions and records follow when it lands.
 #[derive(Debug, Clone)]
 pub struct Removal {
     /// The repository git answers from.
@@ -454,7 +454,7 @@ pub enum Step {
     // The session was replaced — a `/new` or a `/resume` — so the surface
     // has to rebuild its view from the new one; with a notice.
     Swap(String),
-    // The lane in front now works in another directory, the transcript kept:
+    // The session in front now works in another directory, the transcript kept:
     // whatever the surface keys on its root follows; with a notice.
     Moved(String),
     // Checkouts to remove off the loop: a big one takes seconds on the disk,

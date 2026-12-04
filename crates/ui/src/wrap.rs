@@ -60,7 +60,7 @@ struct Cell {
 
 // The line's cells in order, and where each `\n` ends a run of them. An
 // escape the outside world left in the content (tool output) is noise: no
-// cells. A tab is expanded after grapheme measurement; after a `\r` the run
+// cells. A session is expanded after grapheme measurement; after a `\r` the run
 // starts over, as `text::screen_line` reads a progress line.
 fn cells(line: &Line<'_>) -> (Vec<Cell>, Vec<usize>) {
     let mut chars = Vec::new();

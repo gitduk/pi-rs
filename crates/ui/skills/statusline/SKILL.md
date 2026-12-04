@@ -9,7 +9,7 @@ The statusline is the rows above and under the input line.
 Its layout is a single JSON document kept at `<pi_home>/statusline.json`.
 Use the directory in the `<pi_home>` block.
 This directory is `$PI_HOME` when set, otherwise `~/.pi`.
-Without that file, the default layout stands: `tabs`, `model` and `spent` on the
+Without that file, the default layout stands: `sessions`, `model` and `spent` on the
 left, `update` and `flash` on the right.
 
 Set it with the `statusline` tool.
@@ -55,13 +55,13 @@ A missing `style` is muted.
 | `{"field": "cache", "style": "ok"}` | one field in a colour |
 | `{"text": " \| ", "style": "muted"}` | fixed text |
 | `{"group": [item, …]}` | items joined without `sep`; the whole group disappears when each field in it has nothing to say |
-| `{"unless": "tabs", "items": [item, …]}` | items drawn only while that field has nothing to say |
+| `{"unless": "sessions", "items": [item, …]}` | items drawn only while that field has nothing to say |
 | `{"when": "diff", "items": [item, …]}` | items drawn only while that field has something to say |
 | `{"script": {"command": "…", "every": 30}}` | a value an outside command prints |
 | `{"script": "weather"}` | a value `<pi_home>/statusline.d/weather` prints |
 
-`tabs` cannot sit inside a group: it folds when the row runs out of width, and
-it draws nothing while only one tab is open.
+`sessions` cannot sit inside a group: it folds when the row runs out of width, and
+it draws nothing while only one session is open.
 
 ## Fields
 
@@ -69,7 +69,7 @@ A field draws its own text. Treat that text as output for the user, not as a
 format to copy. To show the same facts in another shape, ask a script for the
 parts you want.
 
-`tabs` `flash` `model` `effort` `tier` `update` `spent` `state` `session`
+`sessions` `flash` `model` `effort` `tier` `update` `spent` `state` `session`
 `workspace` `branch` `diff` `elapsed` `in_out` `speed` `cache` `cost` `ctx`
 `compacted` `queued`
 
@@ -138,18 +138,18 @@ A script item carries exactly one of `command` or `name`.
     `cost`, `ctx` as `[used, window]`, `context_window`, `speed`, `compacted`,
     `queued`, `retry` (`attempt`, `wait` in seconds), and `outcome`
     (`ok`, `stopped` or `failed`) once a run ends;
-  - `tabs` — every open tab on the bar: `name` — its branch, else its
-    directory name, disambiguated by `·<name>` or `#2` when tabs share one —
+  - `sessions` — every open session on the bar: `name` — its branch, else its
+    directory name, disambiguated by `·<name>` or `#2` when sessions share one —
     and `mark` (`front`, `done`, `failed`, `plain`);
   - `jobs` — background executions: `running`, `back` (ended with results
     waiting), `stopped`, `exited`;
   - `workspace` is the workspace directory's name, omitted when the path has no name.
   - `git` has `branch`, `added` and `removed`, and is omitted outside a repository.
 - Optional values are `null` unless documented as omitted. `session` is omitted
-  outside a lane.
+  outside a session.
 
-A condition reads these values. Use `tabs` to keep a cell for the case where
-only one tab is on the bar. Use `git` to keep a cell empty outside a
+A condition reads these values. Use `sessions` to keep a cell for the case where
+only one session is on the bar. Use `git` to keep a cell empty outside a
 repository. Use `run.outcome` to say how a run ended.
 
 ## When one part stands or falls with another
@@ -163,7 +163,7 @@ comes back.
 ```json
 {"group": [
   {"field": "workspace", "style": {"tone": "code", "sgr": ["bold"]}},
-  {"unless": "tabs", "items": [{"text": " "}, {"field": "branch"}]},
+  {"unless": "sessions", "items": [{"text": " "}, {"field": "branch"}]},
   {"when": "diff", "items": [{"text": " "}]},
   {"field": "diff"}
 ]}
@@ -173,7 +173,7 @@ comes back.
 has nothing to say, and `{"when": "<field>", "items": […]}` only while it has
 something to say. The row decides both from the facts it already holds, so no
 run stands between the two and nothing waits to be told. Here the branch gives
-way once `tabs` names the tabs, which it does while there is more than
+way once `sessions` names the sessions, which it does while there is more than
 one. The space before the diff stands with the diff alone, so a clean worktree
 leaves no gap.
 

@@ -11,7 +11,7 @@ pub enum Settlement {
 }
 
 pub struct Returned {
-    pub lane: usize,
+    pub session: usize,
     pub request: Request,
     pub kind: Kind,
     pub result: RunResult,
@@ -36,34 +36,36 @@ impl Returned {
 impl Core {
     /// Restore ownership and persist state without consulting the selected session.
     pub fn settle_execution(&mut self, done: Done) -> Settlement {
-        let Some(at) = self.position_of(done.request.lane) else {
+        let Some(at) = self.position_of(done.request.session) else {
             return Settlement::Removed(done.completion());
         };
-        if !self.lanes[at].accepts_completion(done.request) {
-            tracing::warn!(target:"pi::session",request=done.request.id,lane=done.request.lane,"ignored stale execution completion");
+        if !self.sessions[at].accepts_completion(done.request) {
+            tracing::warn!(target:"pi::session",request=done.request.id,session=done.request.session,"ignored stale execution completion");
             return Settlement::Ignored;
         }
-        let unsend = self.lanes.at_mut(at).finish();
+        let unsend = self.sessions.at_mut(at).finish();
         let ended = if unsend { Ended::Unsent } else { done.ended() };
         let Done { request, kind, ran } = done;
         let returned = ran.is_some();
         let (result, recovery) = match ran {
             Some((session, result)) => {
-                self.lanes.at_mut(at).return_session(session);
+                self.sessions.at_mut(at).return_session(session);
                 (result, Recovery::Unneeded)
             }
             None => {
-                let lane = &self.lanes[at];
-                let path = self.store.path_of(lane.root(), lane.id());
+                let session = &self.sessions[at];
+                let path = self.store.path_of(session.root(), session.id());
                 let recovery = match pi_store::session::Store::read(&path) {
                     Ok(stored) => {
-                        self.lanes.at_mut(at).return_session(stored.into_session());
-                        tracing::info!(target:"pi::session",request=request.id,lane=request.lane,"execution recovered from archive");
+                        self.sessions
+                            .at_mut(at)
+                            .return_session(stored.into_session());
+                        tracing::info!(target:"pi::session",request=request.id,session=request.session,"execution recovered from archive");
                         Recovery::Restored
                     }
                     Err(error) => {
                         let why = format!("{error:#}");
-                        tracing::warn!(target:"pi::session",request=request.id,lane=request.lane,%why,"execution archive unavailable");
+                        tracing::warn!(target:"pi::session",request=request.id,session=request.session,%why,"execution archive unavailable");
                         Recovery::Failed(why)
                     }
                 };
@@ -74,31 +76,31 @@ impl Core {
         // of the turn that ran last: counted past, so the row keeps saying
         // what that turn cost.
         if matches!(kind, Kind::Compact(_)) {
-            self.lanes.at_mut(at).pass_by_spend();
+            self.sessions.at_mut(at).pass_by_spend();
         }
         let persist = match kind {
             Kind::Turn | Kind::Bash { .. } | Kind::BashBackground { .. } => true,
             Kind::Compact(report) => report.is_some(),
         };
         if persist && !matches!(recovery, Recovery::Failed(_)) {
-            self.save_lane_behind(at);
+            self.save_session_behind(at);
         }
         match &ended {
             Ended::Done => {
-                tracing::info!(target:"pi::session",request=request.id,lane=request.lane,"execution ended")
+                tracing::info!(target:"pi::session",request=request.id,session=request.session,"execution ended")
             }
             Ended::Stopped => {
-                tracing::info!(target:"pi::session",request=request.id,lane=request.lane,"execution stopped")
+                tracing::info!(target:"pi::session",request=request.id,session=request.session,"execution stopped")
             }
             Ended::Unsent => {
-                tracing::info!(target:"pi::session",request=request.id,lane=request.lane,"execution unsent")
+                tracing::info!(target:"pi::session",request=request.id,session=request.session,"execution unsent")
             }
             Ended::Failed(why) => {
-                tracing::warn!(target:"pi::session",request=request.id,lane=request.lane,%why,"execution failed")
+                tracing::warn!(target:"pi::session",request=request.id,session=request.session,%why,"execution failed")
             }
         }
         Settlement::Returned(Returned {
-            lane: at,
+            session: at,
             request,
             kind,
             result,

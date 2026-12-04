@@ -18,7 +18,7 @@ impl Tui {
         line: Option<String>,
         replies: &Replies,
     ) -> bool {
-        let request = Request::new(origin, self.core.lane().token());
+        let request = Request::new(origin, self.core.session().token());
         self.execute_for(intent, request, line, replies).await
     }
 
@@ -31,8 +31,8 @@ impl Tui {
     ) -> bool {
         let origin = request.origin;
         tracing::info!(target: "pi::session", request = request.id, ?origin,
-            lane = request.lane, session = self.core.lane().id(), "dispatch");
-        let was = self.core.lane().token();
+            session = request.session, session = self.core.session().id(), "dispatch");
+        let was = self.core.session().token();
         let models = matches!(
             &intent,
             Intent::Builtin(Builtin::ListModels | Builtin::RefreshModels)
@@ -40,7 +40,7 @@ impl Tui {
         let action = execution::dispatch(&mut self.core, intent);
         self.reconcile(was);
 
-        if !matches!(action, Action::Prompt { .. }) || !self.core.lane().is_running() {
+        if !matches!(action, Action::Prompt { .. }) || !self.core.session().is_running() {
             self.drivers.started(request, false);
         }
         match action {
@@ -48,7 +48,7 @@ impl Tui {
                 self.adopt_change(change);
                 self.complete(
                     Request {
-                        lane: self.core.lane().token(),
+                        session: self.core.session().token(),
                         ..request
                     },
                     output,
@@ -145,7 +145,7 @@ impl Tui {
                     &[]
                 };
                 let prompt = clipboard::prompt(text.into(), None, images);
-                match self.core.lane().messages().admit(request.origin, prompt) {
+                match self.core.session().messages().admit(request.origin, prompt) {
                     Ok(input) => Pending::Prompt(input),
                     Err(error) => {
                         self.complete(
@@ -162,14 +162,14 @@ impl Tui {
         match &queued.input {
             Pending::Intent(_) => {
                 tracing::info!(target: "pi::session", request = request.id,
-                    lane = request.lane, origin = ?request.origin, session = self.core.lane().id(), "dispatch queued");
+                    session = request.session, origin = ?request.origin, session = self.core.session().id(), "dispatch queued");
             }
             Pending::Prompt(_) => {
                 tracing::info!(target: "pi::session", request = request.id,
-                    lane = request.lane, origin = ?request.origin, "prompt queued");
+                    session = request.session, origin = ?request.origin, "prompt queued");
             }
         }
-        front_view(&mut self.views, self.core.lane())
+        front_view(&mut self.views, self.core.session())
             .queued
             .push(queued);
         self.drivers.respond(request, Response::Queued);
@@ -194,7 +194,7 @@ impl Tui {
 
     pub(super) fn cancel_queued(&self, request: Request, reason: &str) {
         tracing::info!(target: "pi::session", request = request.id,
-            lane = request.lane, reason, "queued request cancelled");
+            session = request.session, reason, "queued request cancelled");
         self.drivers.respond(
             request,
             Response::Finished {
@@ -209,7 +209,7 @@ impl Tui {
             Change::None => {}
             Change::Session => {
                 self.rebuild_front();
-                self.ui.lists.at(self.core.lane().root());
+                self.ui.lists.at(self.core.session().root());
             }
             Change::Directory => self.follow_root(),
             Change::Worktrees => self.ui.lists.forget(),
@@ -243,7 +243,7 @@ impl Tui {
             outcome,
         } = completion;
         tracing::info!(target: "pi::session", request = request.id,
-            lane = request.lane, ?outcome, "completed");
+            session = request.session, ?outcome, "completed");
         let text = match &output {
             Output::Notice(text) | Output::Text(text) => text.clone(),
             Output::Ran { shown, .. } => shown.clone(),
@@ -264,7 +264,7 @@ impl Tui {
         };
         self.drivers
             .respond(request, Response::Finished { text, outcome });
-        let Some(at) = self.core.position_of(request.lane) else {
+        let Some(at) = self.core.position_of(request.session) else {
             return;
         };
         match output {
@@ -275,14 +275,14 @@ impl Tui {
                     }
                     text.push_str(&status);
                 }
-                if at == self.core.lanes.front() {
+                if at == self.core.sessions.front() {
                     self.land_notice(text);
                 } else if !text.is_empty() {
                     self.say_notice_of(at, &text);
                 }
             }
             Output::Listing(rows) => {
-                if at == self.core.lanes.front() {
+                if at == self.core.sessions.front() {
                     self.land_lines(rows);
                 } else {
                     for line in crate::listing::lines(&rows) {
@@ -297,7 +297,7 @@ impl Tui {
                     }
                     text.push_str(&status);
                 }
-                super::view_at(&mut self.views, request.lane)
+                super::view_at(&mut self.views, request.session)
                     .surface
                     .scrollback
                     .extend(
@@ -306,12 +306,12 @@ impl Tui {
                     );
             }
             Output::Ran { shown, note } => {
-                let lane = self.core.lanes.at_mut(at);
-                let view = super::view::opened(&mut self.views, lane, &self.ui.paint);
-                self.ui.say_ran(lane, view, &shown, &note);
+                let session = self.core.sessions.at_mut(at);
+                let view = super::view::opened(&mut self.views, session, &self.ui.paint);
+                self.ui.say_ran(session, view, &shown, &note);
             }
             Output::Compacted(report) => {
-                self.draw_agent(request.lane, agent::Event::Compacted(report));
+                self.draw_agent(request.session, agent::Event::Compacted(report));
             }
         }
     }

@@ -8,7 +8,7 @@ use super::{Asked, Deed, Ui};
 use crossterm::event::{
     Event as TermEvent, KeyCode, KeyEvent, KeyEventKind, KeyModifiers, MouseEventKind,
 };
-use pi_core::core::lane::Lane;
+use pi_core::core::session::Session;
 use pi_core::input::Builtin;
 use pi_core::input::commands::Acceptance;
 use pi_core::input::{self, Intent};
@@ -76,7 +76,7 @@ impl Ui {
 
     pub(super) fn key(
         &mut self,
-        lane: &Lane,
+        session: &Session,
         view: &mut View,
         event: TermEvent,
         running: bool,
@@ -181,7 +181,7 @@ impl Ui {
             return Asked::Own(Deed::Nothing);
         }
         let was = self.search_typing().then(|| self.editor.text().to_string());
-        let asked = self.editor_key(lane, view, key, action);
+        let asked = self.editor_key(session, view, key, action);
         if let Some(was) = was {
             self.search_typed(&was);
         }
@@ -266,7 +266,7 @@ impl Ui {
     // The line has the keys, a completion list perhaps over it.
     fn editor_key(
         &mut self,
-        lane: &Lane,
+        session: &Session,
         view: &mut View,
         key: crossterm::event::KeyEvent,
         action: Option<Action>,
@@ -284,12 +284,14 @@ impl Ui {
                 let text = self.editor.current_line().to_string();
                 self.copy_text(&text);
             }
-            Some(Action::RunInterrupt) => return self.interrupt(lane, view),
+            Some(Action::RunInterrupt) => return self.interrupt(session, view),
             Some(Action::Rewind) => return Asked::Own(Deed::Rewind),
-            Some(action @ (Action::LaneNext | Action::LanePrev)) => {
-                return Asked::Own(Deed::StepLane(action == Action::LaneNext));
+            Some(action @ (Action::SessionNext | Action::SessionPrev)) => {
+                return Asked::Own(Deed::StepSession(action == Action::SessionNext));
             }
-            Some(Action::LaneClose) => return Asked::Core(Intent::Builtin(Builtin::CloseTab)),
+            Some(Action::SessionClose) => {
+                return Asked::Core(Intent::Builtin(Builtin::CloseSession));
+            }
             // The session is what a press would replace, so it takes two.
             Some(Action::SessionNew) => return Asked::Core(Intent::Builtin(Builtin::New)),
             // No `running` check: leaving is one intent whatever is in
@@ -415,13 +417,13 @@ impl Ui {
 
     // Esc before the model has moved means "I didn't mean to send that"; an
     // empty editor, or unsending overwrites a line.
-    fn interrupt(&self, lane: &Lane, view: &View) -> Asked {
+    fn interrupt(&self, session: &Session, view: &View) -> Asked {
         let unsendable = view
             .state
             .work
             .as_ref()
             .is_some_and(|w| matches!(w.doing, Doing::Turn { committed: false }));
-        if self.editor.is_empty() && lane.is_running() && unsendable {
+        if self.editor.is_empty() && session.is_running() && unsendable {
             return Asked::Own(Deed::Unsend);
         }
         Asked::Own(Deed::Interrupt)
@@ -560,8 +562,8 @@ impl Ui {
             MouseEventKind::ScrollUp | MouseEventKind::ScrollDown => {
                 let up = matches!(mouse.kind, MouseEventKind::ScrollUp);
                 self.selection = None;
-                if self.tab_strip_at(mouse.column, mouse.row) {
-                    return Asked::Own(Deed::StepLane(!up));
+                if self.session_strip_at(mouse.column, mouse.row) {
+                    return Asked::Own(Deed::StepSession(!up));
                 }
                 if !self.wheel_window(view, mouse.column, mouse.row, up) {
                     self.scroll_view(view, up, 1);
@@ -599,8 +601,8 @@ impl Ui {
 
     fn left_click(&mut self, col: u16, row: u16) -> Option<Deed> {
         if self.flash_at(col, row) != Some(true) {
-            if let Some(at) = self.tab_at(col, row) {
-                return Some(Deed::SelectLane(at));
+            if let Some(at) = self.session_at(col, row) {
+                return Some(Deed::SelectSession(at));
             }
             if !self.reading() && self.jobs_at(col, row) {
                 self.toggle_jobs();

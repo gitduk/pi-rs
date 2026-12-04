@@ -165,7 +165,7 @@ impl Ui {
             .collect()
     }
 
-    // The questions up where the front lane stands. A new first one starts
+    // The questions up where the front session stands. A new first one starts
     // its list over: nothing marked, the highlight on its first option.
     pub(super) fn sync_questions(&mut self, questions: Vec<Question>) {
         if questions.first().map(|q| q.id) != self.questions.first().map(|q| q.id) {

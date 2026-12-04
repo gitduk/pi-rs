@@ -15,10 +15,10 @@ fn a_deed_says_whether_a_run_in_flight_allows_it() {
     }
 }
 
-// `fate` only judges a run in flight; an idle lane admits the rewind
+// `fate` only judges a run in flight; an idle session admits the rewind
 // whatever the deed says — the case fate alone cannot cover.
 #[tokio::test]
-async fn an_idle_lane_opens_the_rewind_selector() {
+async fn an_idle_session_opens_the_rewind_selector() {
     use agent::session::Session;
 
     let dir = tempfile::tempdir().expect("a checkout");
@@ -37,11 +37,11 @@ async fn an_idle_lane_opens_the_rewind_selector() {
     );
     assert!(tui.ui.flash.is_some(), "and says why");
 
-    // `esc` stopped the run and its execution came home: the same lane, idle.
+    // `esc` stopped the run and its execution came home: the same session, idle.
     let mut session = Session::new();
     session.prompt("the first question");
     tui.ui.flash = None;
-    let token = tui.core.lanes[0].token();
+    let token = tui.core.sessions[0].token();
     tui.settle(crate::tui::run::Done {
         request: pi_core::execution::Request::new(pi_core::driver::Origin::Typed, token),
         kind: crate::tui::run::Kind::Turn,
@@ -54,7 +54,7 @@ async fn an_idle_lane_opens_the_rewind_selector() {
     use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
     let esc = || crate::tui::TermEvent::Key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
     let armed = tui.ui.key(
-        tui.core.lane(),
+        tui.core.session(),
         view_at(&mut tui.views, token),
         esc(),
         false,
@@ -64,7 +64,7 @@ async fn an_idle_lane_opens_the_rewind_selector() {
         "the first press only arms it: {armed:?}"
     );
     let asked = tui.ui.key(
-        tui.core.lane(),
+        tui.core.session(),
         view_at(&mut tui.views, token),
         esc(),
         false,
@@ -77,7 +77,7 @@ async fn an_idle_lane_opens_the_rewind_selector() {
     let crate::tui::Wake::Do(Asked::Own(deed), _) =
         tui.admit(asked, crate::tui::Origin::Typed, None, "")
     else {
-        panic!("an idle lane refused the rewind: {:?}", tui.ui.flash);
+        panic!("an idle session refused the rewind: {:?}", tui.ui.flash);
     };
     tui.carry(deed).await;
     assert_eq!(tui.ui.editor.text(), "/rewind ");
@@ -94,7 +94,7 @@ async fn an_idle_lane_opens_the_rewind_selector() {
 async fn an_echoed_prompt_gets_its_rewind_position_when_sent() {
     let dir = tempfile::tempdir().expect("a checkout");
     let mut tui = surface(dir.path());
-    let token = tui.core.lane().token();
+    let token = tui.core.session().token();
     tui.settle(crate::tui::run::Done {
         request: pi_core::execution::Request::new(pi_core::driver::Origin::Typed, token),
         kind: crate::tui::run::Kind::Turn,
@@ -104,7 +104,7 @@ async fn an_echoed_prompt_gets_its_rewind_position_when_sent() {
         )),
     })
     .await;
-    crate::tui::view::opened(&mut tui.views, tui.core.lane(), &tui.ui.paint);
+    crate::tui::view::opened(&mut tui.views, tui.core.session(), &tui.ui.paint);
     tui.echo("a prompt\nwith two lines");
     tui.start_turn(crate::tui::clipboard::prompt(
         "a prompt\nwith two lines".into(),
@@ -112,7 +112,7 @@ async fn an_echoed_prompt_gets_its_rewind_position_when_sent() {
         &[],
     ));
     let done = completed_run(&mut tui).await;
-    let id = tui.core.lane().last_ask().unwrap();
+    let id = tui.core.session().last_ask().unwrap();
     assert_eq!(
         view_at(&mut tui.views, token)
             .surface
@@ -125,7 +125,7 @@ async fn an_echoed_prompt_gets_its_rewind_position_when_sent() {
     tui.present_settlement(pi_core::execution::host::Settlement::Returned(done));
     tui.open_rewind();
     tui.ui
-        .flush(tui.core.lane(), view_at(&mut tui.views, token));
+        .flush(tui.core.session(), view_at(&mut tui.views, token));
     assert!(tui.ui.drawn.iter().any(|line| line.contains("a prompt")));
 }
 
@@ -140,7 +140,7 @@ async fn an_unsent_prompt_survives_a_failed_write() {
         let mut tui = surface(dir.path());
         let mut session = Session::new();
         session.prompt("the first question");
-        let token = tui.core.lanes[0].token();
+        let token = tui.core.sessions[0].token();
         tui.settle(crate::tui::run::Done {
             request: pi_core::execution::Request::new(pi_core::driver::Origin::Typed, token),
             kind: crate::tui::run::Kind::Turn,
@@ -157,7 +157,7 @@ async fn an_unsent_prompt_survives_a_failed_write() {
         tui.ui.flash = None;
         tui.ui.editor.set_line(draft);
 
-        let id = tui.core.lane().last_ask().expect("the prompt");
+        let id = tui.core.session().last_ask().expect("the prompt");
         tui.rewind_turn(id);
 
         let expected = if draft.is_empty() {
@@ -183,10 +183,10 @@ async fn an_unsent_prompt_survives_a_failed_write() {
     }
 }
 
-// A panicked execution leaves the lane idle with nothing in it (`NO_TRANSCRIPT`).
+// A panicked execution leaves the session idle with nothing in it (`NO_TRANSCRIPT`).
 // `esc esc` still arrives since `fate` only guards a run, not this state.
 #[tokio::test]
-async fn the_rewind_of_a_lane_with_no_transcript_says_so() {
+async fn the_rewind_of_a_session_with_no_transcript_says_so() {
     let dir = tempfile::tempdir().expect("a checkout");
     let mut tui = surface(dir.path());
 
@@ -195,7 +195,7 @@ async fn the_rewind_of_a_lane_with_no_transcript_says_so() {
     tui.settle(crate::tui::run::Done {
         request: pi_core::execution::Request::new(
             pi_core::driver::Origin::Typed,
-            tui.core.lanes[0].token(),
+            tui.core.sessions[0].token(),
         ),
         kind: crate::tui::run::Kind::Turn,
         ran: None,
@@ -203,7 +203,7 @@ async fn the_rewind_of_a_lane_with_no_transcript_says_so() {
     .await;
     tui.ui.flash = None;
     assert!(
-        tui.core.lane().session().is_none(),
+        tui.core.session().session().is_none(),
         "the transcript is gone"
     );
 
@@ -213,7 +213,7 @@ async fn the_rewind_of_a_lane_with_no_transcript_says_so() {
         None,
         "",
     ) else {
-        panic!("an idle lane refused the rewind: {:?}", tui.ui.flash);
+        panic!("an idle session refused the rewind: {:?}", tui.ui.flash);
     };
     tui.carry(deed).await;
 
@@ -239,11 +239,14 @@ async fn esc_closes_the_command_page_rather_than_reaching_the_run() {
     let mut tui = surface(dir.path());
     tui.ui.open_answer(Listing::say(["/help answered this"]));
 
-    let token = tui.core.lane().token();
+    let token = tui.core.session().token();
     let esc = crate::tui::TermEvent::Key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
-    let asked = tui
-        .ui
-        .key(tui.core.lane(), view_at(&mut tui.views, token), esc, false);
+    let asked = tui.ui.key(
+        tui.core.session(),
+        view_at(&mut tui.views, token),
+        esc,
+        false,
+    );
     assert!(matches!(asked, Asked::Own(Deed::Nothing)), "{asked:?}");
     assert!(tui.ui.read.is_none(), "the esc closed it");
 }
@@ -256,21 +259,21 @@ async fn only_an_answer_under_the_line_echoes_it() {
     use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
     let dir = tempfile::tempdir().expect("a checkout");
     let mut tui = surface(dir.path());
-    tui.core.lane_mut().finish();
+    tui.core.session_mut().finish();
     let (replies, _inb) = crate::tui::run::Replies::channels();
     // Use the workspace's actual command table for both dispatch and completion.
     tui.ui.commands = tui.core.commands().clone();
-    let token = tui.core.lane().token();
+    let token = tui.core.session().token();
     let rows = |tui: &mut crate::tui::Tui| view_at(&mut tui.views, token).surface.scrollback.len();
     let enter = || crate::tui::TermEvent::Key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
 
     for (typed, echoed) in [("/keys", 0), ("/nosuch'", 0), ("what changed?", 1)] {
         let before = rows(&mut tui);
         tui.ui.editor.set_line(typed);
-        let lane = tui.core.lane_mut();
-        let Asked::Core(intent) = tui
-            .ui
-            .key(lane, view_at(&mut tui.views, token), enter(), false)
+        let session = tui.core.session_mut();
+        let Asked::Core(intent) =
+            tui.ui
+                .key(session, view_at(&mut tui.views, token), enter(), false)
         else {
             panic!("{typed} is read");
         };
@@ -290,12 +293,12 @@ async fn the_line_keeps_the_keys_under_a_command_page() {
     let dir = tempfile::tempdir().expect("a checkout");
     let mut tui = surface(dir.path());
     tui.ui.open_answer(Listing::say(["/status answered this"]));
-    let token = tui.core.lane().token();
+    let token = tui.core.session().token();
     let press = |code| crate::tui::TermEvent::Key(KeyEvent::new(code, KeyModifiers::NONE));
 
-    let lane = tui.core.lane_mut();
+    let session = tui.core.session_mut();
     tui.ui.key(
-        lane,
+        session,
         view_at(&mut tui.views, token),
         press(KeyCode::Char('x')),
         false,
@@ -303,9 +306,9 @@ async fn the_line_keeps_the_keys_under_a_command_page() {
     assert_eq!(tui.ui.editor.text(), "x");
     assert!(tui.ui.read.is_some(), "the page stays up");
 
-    let lane = tui.core.lane_mut();
+    let session = tui.core.session_mut();
     tui.ui.key(
-        lane,
+        session,
         view_at(&mut tui.views, token),
         press(KeyCode::Esc),
         false,
@@ -324,49 +327,50 @@ async fn enter_and_the_stop_close_a_command_page() {
     tui.ui.editor.set_line("what changed?");
     tui.ui.open_answer(Listing::say(["/status answered this"]));
 
-    let token = tui.core.lane().token();
+    let token = tui.core.session().token();
     let enter = crate::tui::TermEvent::Key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
-    let lane = tui.core.lane_mut();
+    let session = tui.core.session_mut();
     tui.ui
-        .key(lane, view_at(&mut tui.views, token), enter, false);
+        .key(session, view_at(&mut tui.views, token), enter, false);
     assert!(tui.ui.read.is_none(), "Enter closed it");
     assert_eq!(tui.ui.took_submit().as_deref(), Some("what changed?"));
 
     tui.ui.open_answer(Listing::say(["/status answered this"]));
     let ctrl_c =
         crate::tui::TermEvent::Key(KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL));
-    let lane = tui.core.lane_mut();
+    let session = tui.core.session_mut();
     let asked = tui
         .ui
-        .key(lane, view_at(&mut tui.views, token), ctrl_c, true);
+        .key(session, view_at(&mut tui.views, token), ctrl_c, true);
     assert!(tui.ui.read.is_none(), "`ctrl+c` took it down too");
     assert!(!matches!(asked, Asked::Own(Deed::Nothing)), "{asked:?}");
 }
 
 // The draw cursor must move past a filed row, else the next adopt redraws
-// it above the prompt; mid-run, with no entry yet, it waits with the lane.
+// it above the prompt; mid-run, with no entry yet, it waits with the session.
 #[tokio::test]
 async fn a_filed_row_moves_the_cursor_an_adopt_goes_by() {
     let dir = tempfile::tempdir().expect("a checkout");
     let mut tui = surface(dir.path());
-    let token = tui.core.lane().token();
-    let lane = tui.core.lane_mut();
+    let token = tui.core.session().token();
+    let session = tui.core.session_mut();
     let view = view_at(&mut tui.views, token);
     let drawn = view.surface.scrollback.len();
 
-    // The surface lane is running: the transcript is out with the run.
+    // The surface session is running: the transcript is out with the run.
     tui.ui
-        .say_notice_kept(lane, view, "the reply came back short");
+        .say_notice_kept(session, view, "the reply came back short");
     assert_eq!(view.surface.scrollback.len(), drawn + 1, "drawn now");
     assert_eq!(view.surface.tail, None, "with nothing filed to move past");
-    assert_eq!(lane.held(), 1, "it is waiting with the lane");
+    assert_eq!(session.held(), 1, "it is waiting with the session");
 
     // The run comes home, and the next row can be filed as it is drawn.
-    lane.return_session(agent::session::Session::default());
-    tui.ui.say_notice_kept(lane, view, "settled");
+    session.return_session(agent::session::Session::default());
+    tui.ui.say_notice_kept(session, view, "settled");
     assert_eq!(
         view.surface.tail,
-        lane.session()
+        session
+            .session()
             .and_then(|s| s.entries().last())
             .map(|e| e.id()),
         "the cursor is past the row just drawn"
@@ -387,7 +391,7 @@ fn esc_takes_the_list_first_and_the_run_next() {
         intent: |_, _| Intent::Builtin(Builtin::New),
         source: Source::Builtin,
     }]);
-    let (_dir, lane) = a_running_lane();
+    let (_dir, session) = a_running_session();
     let mut view = View::default();
     let esc = || crate::tui::TermEvent::Key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
 
@@ -395,7 +399,7 @@ fn esc_takes_the_list_first_and_the_run_next() {
     // uncommitted, where the same key means `Unsend` instead (a different test).
     view.state.work = a_turn(true);
     assert!(ui.menu().is_empty(), "an empty line completes to nothing");
-    let intent = ui.key(&lane, &mut view, esc(), true);
+    let intent = ui.key(&session, &mut view, esc(), true);
     assert!(matches!(intent, Asked::Own(Deed::Interrupt)), "{intent:?}");
 
     ui.editor.set_line("/ne");
@@ -405,18 +409,18 @@ fn esc_takes_the_list_first_and_the_run_next() {
     );
 
     // First press: the list, and nothing asked of the loop.
-    let intent = ui.key(&lane, &mut view, esc(), true);
+    let intent = ui.key(&session, &mut view, esc(), true);
     assert!(matches!(intent, Asked::Own(Deed::Nothing)), "{intent:?}");
     assert!(ui.menu().is_empty(), "the list went");
     // Second: through where the list was, to the run.
-    let intent = ui.key(&lane, &mut view, esc(), true);
+    let intent = ui.key(&session, &mut view, esc(), true);
     assert!(matches!(intent, Asked::Own(Deed::Interrupt)), "{intent:?}");
 
-    // Typing past the dismissal brings the list back, and Tab still
+    // Typing past the dismissal brings the list back, and Session still
     // completes mid-run — the half of the menu the run never claimed.
     ui.editor.set_line("/n");
-    let tab = crate::tui::TermEvent::Key(KeyEvent::new(KeyCode::Tab, KeyModifiers::NONE));
-    ui.key(&lane, &mut view, tab, true);
+    let press = crate::tui::TermEvent::Key(KeyEvent::new(KeyCode::Tab, KeyModifiers::NONE));
+    ui.key(&session, &mut view, press, true);
     assert_eq!(
         ui.editor.text(),
         "/new",
@@ -429,7 +433,7 @@ fn command_arguments_are_hints_after_completion_and_never_submitted() {
     use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 
     let mut ui = test_ui(80, 24);
-    let (_dir, lane) = a_running_lane();
+    let (_dir, session) = a_running_session();
     let mut view = View::default();
     let key = |code| crate::tui::TermEvent::Key(KeyEvent::new(code, KeyModifiers::NONE));
 
@@ -437,7 +441,7 @@ fn command_arguments_are_hints_after_completion_and_never_submitted() {
     let menu = ui.menu();
     assert_eq!(menu.len(), 1);
     assert_eq!(menu[0].show(), "/compact");
-    ui.key(&lane, &mut view, key(KeyCode::Tab), false);
+    ui.key(&session, &mut view, key(KeyCode::Tab), false);
     assert_eq!(ui.editor.text(), "/compact ");
     let (rows, caret) = input(&mut ui, 80);
     assert!(
@@ -446,21 +450,21 @@ fn command_arguments_are_hints_after_completion_and_never_submitted() {
             .ends_with("/compact [focus]")
     );
     assert_eq!(caret, ui.editor.view(&ui.paint, 80).1);
-    ui.flush(&lane, &mut view);
+    ui.flush(&session, &mut view);
     let cell = &ui.screen.test_buffer()[(caret.1, ui.regions.editor.y + caret.0)];
     assert_eq!(cell.symbol(), "[");
     assert_eq!(Some(cell.fg), ui.rat_style(&ui.paint.theme.muted).fg);
 
-    ui.key(&lane, &mut view, typed('x'), false);
+    ui.key(&session, &mut view, typed('x'), false);
     assert!(input(&mut ui, 80).0[0].to_string().ends_with("/compact x"));
-    ui.key(&lane, &mut view, key(KeyCode::Backspace), false);
+    ui.key(&session, &mut view, key(KeyCode::Backspace), false);
     assert!(
         input(&mut ui, 80).0[0]
             .to_string()
             .ends_with("/compact [focus]")
     );
 
-    let asked = ui.key(&lane, &mut view, key(KeyCode::Enter), false);
+    let asked = ui.key(&session, &mut view, key(KeyCode::Enter), false);
     assert!(matches!(
         asked,
         Asked::Core(Intent::Builtin(Builtin::Compact(focus))) if focus.is_empty()
@@ -518,7 +522,7 @@ fn argument_completion_hides_the_hint_until_the_menu_is_dismissed() {
     use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 
     let mut ui = test_ui(80, 24);
-    let (dir, lane) = a_running_lane();
+    let (dir, session) = a_running_session();
     std::fs::create_dir(dir.path().join("src")).unwrap();
     ui.at_root = dir.path().to_path_buf();
     let mut view = View::default();
@@ -527,14 +531,14 @@ fn argument_completion_hides_the_hint_until_the_menu_is_dismissed() {
         ui.editor.set_line(command);
         assert!(!ui.menu().is_empty(), "{command}");
         let (_, caret) = ui.editor.view(&ui.paint, 80);
-        ui.flush(&lane, &mut view);
+        ui.flush(&session, &mut view);
         assert!(ui.regions.menu.height > 0);
         let cell = &ui.screen.test_buffer()[(caret.1, ui.regions.editor.y + caret.0)];
         assert_eq!(cell.symbol(), " ", "{command}: no hint beside the menu");
 
         let esc = crate::tui::TermEvent::Key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
-        ui.key(&lane, &mut view, esc, false);
-        ui.flush(&lane, &mut view);
+        ui.key(&session, &mut view, esc, false);
+        ui.flush(&session, &mut view);
         assert!(ui.menu().is_empty());
         let cell = &ui.screen.test_buffer()[(caret.1, ui.regions.editor.y + caret.0)];
         assert_eq!(cell.symbol(), "[", "{command}: a hint without the menu");
@@ -565,7 +569,7 @@ fn edit_completes_home_relative_files_as_command_arguments() {
             },
         ])
         .unwrap();
-    let (_dir, lane) = a_running_lane();
+    let (_dir, session) = a_running_session();
     let mut view = View::default();
     ui.editor.set_line("/edit settings");
     let menu = ui.menu();
@@ -577,7 +581,7 @@ fn edit_completes_home_relative_files_as_command_arguments() {
     ui.editor.set_line("/edit ~/");
 
     let enter = crate::tui::TermEvent::Key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
-    let asked = ui.key(&lane, &mut view, enter, false);
+    let asked = ui.key(&session, &mut view, enter, false);
     assert!(matches!(asked, Asked::Core(Intent::Builtin(Builtin::Edit(file))) if file == name));
 }
 
@@ -587,9 +591,9 @@ fn accepting_a_subcommand_or_tool_key_continues_into_its_arguments() {
     use pi_store::keys::Action;
 
     let mut ui = test_ui(80, 24);
-    ui.tools = Some(pi_core::core::lane::a_resolved("").brief.clone());
+    ui.tools = Some(pi_core::core::session::a_resolved("").brief.clone());
     ui.lists.checkouts.set(Vec::new()).unwrap();
-    let (_dir, lane) = a_running_lane();
+    let (_dir, session) = a_running_session();
     let mut view = View::default();
     for (prefix, completed) in [
         ("/mcp r", "/mcp restart "),
@@ -600,7 +604,7 @@ fn accepting_a_subcommand_or_tool_key_continues_into_its_arguments() {
         assert_eq!(ui.menu().len(), 1);
         ui.step_menu(Action::MenuPrevious);
         let enter = crate::tui::TermEvent::Key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
-        let asked = ui.key(&lane, &mut view, enter, false);
+        let asked = ui.key(&session, &mut view, enter, false);
         assert!(
             matches!(asked, Asked::Own(Deed::Nothing)),
             "{prefix}: {asked:?}"
@@ -615,8 +619,8 @@ fn direct_tools_complete_before_their_arguments_without_running_a_prefix() {
     use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 
     let mut ui = test_ui(100, 24);
-    ui.tools = Some(pi_core::core::lane::a_resolved("").brief.clone());
-    let (_dir, lane) = a_running_lane();
+    ui.tools = Some(pi_core::core::session::a_resolved("").brief.clone());
+    let (_dir, session) = a_running_session();
     let mut view = View::default();
     let key = |code| crate::tui::TermEvent::Key(KeyEvent::new(code, KeyModifiers::NONE));
 
@@ -625,19 +629,19 @@ fn direct_tools_complete_before_their_arguments_without_running_a_prefix() {
     assert_eq!(menu.len(), 1);
     assert_eq!(menu[0].show(), "/read");
     assert!(menu[0].help().starts_with("[tool] "));
-    let asked = ui.key(&lane, &mut view, key(KeyCode::Enter), true);
+    let asked = ui.key(&session, &mut view, key(KeyCode::Enter), true);
     assert!(matches!(asked, Asked::Core(Intent::Other { word, .. }) if word == "/rea"));
 
     ui.editor.set_line("/rea");
-    ui.key(&lane, &mut view, key(KeyCode::Tab), true);
+    ui.key(&session, &mut view, key(KeyCode::Tab), true);
     assert_eq!(ui.editor.text(), "/read ");
     let menu = ui.menu();
     assert!(menu.iter().any(|entry| entry.show() == "path="));
-    ui.key(&lane, &mut view, key(KeyCode::Tab), true);
+    ui.key(&session, &mut view, key(KeyCode::Tab), true);
     assert_eq!(ui.editor.text(), "/read path=");
 
     ui.editor.set_line("/read path=README.md");
-    let asked = ui.key(&lane, &mut view, key(KeyCode::Enter), true);
+    let asked = ui.key(&session, &mut view, key(KeyCode::Enter), true);
     assert!(matches!(asked, Asked::Core(Intent::Tool { name, args })
         if name == "read" && args == "path=README.md"));
 }
@@ -650,18 +654,18 @@ async fn the_stop_that_closed_a_command_page_is_not_half_a_quit() {
     let dir = tempfile::tempdir().expect("a checkout");
     let mut tui = surface(dir.path());
     tui.ui.open_answer(Listing::say(["/status answered this"]));
-    let token = tui.core.lane().token();
+    let token = tui.core.session().token();
     let ctrl_c =
         || crate::tui::TermEvent::Key(KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL));
 
-    let lane = tui.core.lane_mut();
+    let session = tui.core.session_mut();
     tui.ui
-        .key(lane, view_at(&mut tui.views, token), ctrl_c(), false);
+        .key(session, view_at(&mut tui.views, token), ctrl_c(), false);
     assert!(tui.ui.read.is_none(), "the first closed it");
-    let lane = tui.core.lane_mut();
+    let session = tui.core.session_mut();
     let asked = tui
         .ui
-        .key(lane, view_at(&mut tui.views, token), ctrl_c(), false);
+        .key(session, view_at(&mut tui.views, token), ctrl_c(), false);
     assert!(matches!(asked, Asked::Own(Deed::Nothing)), "{asked:?}");
     assert!(tui.ui.flash.is_some(), "the second only warns");
 }
@@ -678,12 +682,12 @@ async fn esc_takes_back_the_rewind_line_it_was_given() {
         name: "1".into(),
         note: "the first question".into(),
     }];
-    let token = tui.core.lane().token();
+    let token = tui.core.session().token();
     let press = |code| crate::tui::TermEvent::Key(KeyEvent::new(code, KeyModifiers::NONE));
     let key = |tui: &mut crate::tui::Tui, code| {
-        let lane = tui.core.lane_mut();
+        let session = tui.core.session_mut();
         tui.ui
-            .key(lane, view_at(&mut tui.views, token), press(code), false)
+            .key(session, view_at(&mut tui.views, token), press(code), false)
     };
 
     tui.ui.seed("/rewind ");
@@ -710,14 +714,14 @@ async fn the_esc_that_closed_a_command_page_is_not_half_a_rewind() {
     let dir = tempfile::tempdir().expect("a checkout");
     let mut tui = surface(dir.path());
     tui.ui.open_answer(Listing::say(["/status answered this"]));
-    let token = tui.core.lane().token();
+    let token = tui.core.session().token();
     let esc = || crate::tui::TermEvent::Key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
 
     for n in 1..=2 {
-        let lane = tui.core.lane_mut();
+        let session = tui.core.session_mut();
         let asked = tui
             .ui
-            .key(lane, view_at(&mut tui.views, token), esc(), false);
+            .key(session, view_at(&mut tui.views, token), esc(), false);
         assert!(
             matches!(asked, Asked::Own(Deed::Nothing)),
             "esc {n}: {asked:?}"
@@ -727,7 +731,7 @@ async fn the_esc_that_closed_a_command_page_is_not_half_a_rewind() {
 
 // A question's options are the list over the line: enter sends the
 // highlighted one as if typed, typing narrows them by words or number, words
-// matching none are the answer, esc closes it, tab takes one onto the line.
+// matching none are the answer, esc closes it, session takes one onto the line.
 #[tokio::test]
 async fn a_question_is_answered_from_the_list_over_the_line() {
     use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
@@ -735,7 +739,7 @@ async fn a_question_is_answered_from_the_list_over_the_line() {
     use pi_store::keys::Mode;
     let dir = tempfile::tempdir().expect("a checkout");
     let mut tui = surface(dir.path());
-    let token = tui.core.lanes[0].token();
+    let token = tui.core.sessions[0].token();
     let call = |tui: &mut crate::tui::Tui, id: u64| {
         let from = Asker::Tool {
             name: "choose".into(),
@@ -746,9 +750,9 @@ async fn a_question_is_answered_from_the_list_over_the_line() {
         tui.ui.sync_questions(vec![q]);
     };
     let press = |tui: &mut crate::tui::Tui, event| {
-        let lane = tui.core.lane();
+        let session = tui.core.session();
         tui.ui
-            .key(lane, view_at(&mut tui.views, token), event, false)
+            .key(session, view_at(&mut tui.views, token), event, false)
     };
     let key = |code| crate::tui::TermEvent::Key(KeyEvent::new(code, KeyModifiers::NONE));
     let ctrl =
@@ -764,8 +768,8 @@ async fn a_question_is_answered_from_the_list_over_the_line() {
         ["1 /compact", "2 fix parse.rs"],
         "in the order asked"
     );
-    let lane = tui.core.lane();
-    tui.ui.flush(lane, view_at(&mut tui.views, token));
+    let session = tui.core.session();
+    tui.ui.flush(session, view_at(&mut tui.views, token));
     let regions = tui.ui.regions;
     assert!(
         regions.asked.height == 1 && regions.asked.bottom() == regions.rule.y,
@@ -853,7 +857,7 @@ async fn a_question_is_answered_from_the_list_over_the_line() {
     assert!(tui.ui.took_submit().is_none());
     assert_eq!(answered(&mut tui), [5]);
 
-    // Tab takes one onto the line, to send as it is or changed.
+    // Session takes one onto the line, to send as it is or changed.
     call(&mut tui, 6);
     press(&mut tui, ctrl('j'));
     press(&mut tui, key(KeyCode::Tab));
@@ -882,7 +886,7 @@ async fn several_picks_go_together_as_one_prompt() {
     use pi_core::core::question::{Asker, Question};
     let dir = tempfile::tempdir().expect("a checkout");
     let mut tui = surface(dir.path());
-    let token = tui.core.lanes[0].token();
+    let token = tui.core.sessions[0].token();
     let call = |tui: &mut crate::tui::Tui, id: u64| {
         let from = Asker::Tool {
             name: "choose".into(),
@@ -893,9 +897,9 @@ async fn several_picks_go_together_as_one_prompt() {
         tui.ui.sync_questions(vec![q]);
     };
     let press = |tui: &mut crate::tui::Tui, event| {
-        let lane = tui.core.lane();
+        let session = tui.core.session();
         tui.ui
-            .key(lane, view_at(&mut tui.views, token), event, false)
+            .key(session, view_at(&mut tui.views, token), event, false)
     };
     let key = |code| crate::tui::TermEvent::Key(KeyEvent::new(code, KeyModifiers::NONE));
 
@@ -954,7 +958,7 @@ async fn an_answer_goes_back_to_an_asker_that_waits() {
     use pi_core::core::question::{Asker, Question};
     let dir = tempfile::tempdir().expect("a checkout");
     let mut tui = surface(dir.path());
-    let token = tui.core.lanes[0].token();
+    let token = tui.core.sessions[0].token();
     let waits = |id: u64| {
         let from = Asker::Tool {
             name: "guard".into(),
@@ -965,9 +969,9 @@ async fn an_answer_goes_back_to_an_asker_that_waits() {
         q
     };
     let press = |tui: &mut crate::tui::Tui, event| {
-        let lane = tui.core.lane();
+        let session = tui.core.session();
         tui.ui
-            .key(lane, view_at(&mut tui.views, token), event, false)
+            .key(session, view_at(&mut tui.views, token), event, false)
     };
     let key = |code| crate::tui::TermEvent::Key(KeyEvent::new(code, KeyModifiers::NONE));
 

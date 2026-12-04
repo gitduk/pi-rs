@@ -391,7 +391,7 @@ pub struct Gone {
 }
 
 /// Removes the checkouts `removal` names, off the loop: git and the disk take
-/// the time, not the screen. Lanes are left to the surface that lands this.
+/// the time, not the screen. Sessions are left to the surface that lands this.
 pub(crate) fn remove_targets(
     removal: &Removal,
     store: &pi_store::session::Store,
@@ -498,7 +498,7 @@ impl Core {
     // What a `/worktree rm` with no name takes: every linked checkout, off the
     // loop. What cannot go now is refused here, before the disk moves.
     pub(super) fn remove_all_worktrees(&mut self) -> Result<Step, String> {
-        let from = self.lane().root().to_path_buf();
+        let from = self.session().root().to_path_buf();
         let trees = list(&from).map_err(|e| refused("worktree", e))?;
         let main = trees
             .first()
@@ -533,7 +533,7 @@ impl Core {
         if self.removals.iter().any(|target| target.name == trimmed) {
             return Ok(Step::Notice(format!("`{trimmed}` is being removed")));
         }
-        let from = self.lane_mut().root().to_path_buf();
+        let from = self.session_mut().root().to_path_buf();
         // A name the last read already holds — every `H`/`L` and `/worktree`
         // onto a checkout that exists — needs no fork to become a path.
         let tree = match self.known_tree(&from, trimmed) {
@@ -554,21 +554,21 @@ impl Core {
         // Saved before the move, against the root it belongs to; an empty
         // session has nothing to keep, and a run in flight saves its own.
         self.leave("worktree")?;
-        // Already open: the lane that holds it comes back whole, and only a
+        // Already open: the session that holds it comes back whole, and only a
         // reload note is worth saying.
-        if let Some(i) = self.lane_at(ws.root()) {
-            self.lanes.show(i);
+        if let Some(i) = self.session_at(ws.root()) {
+            self.sessions.show(i);
             // A reload note is a notice: a listing would open the page.
             return Ok(Step::Notice(self.refresh_front()));
         }
-        self.open_lane(ws, self.lanes.front())?;
+        self.open_session(ws, self.sessions.front())?;
         let said = self.take_up_latest();
         Ok(Step::Swap(crate::input::notice(said)))
     }
     // The checkout is checked here, then removed off the loop with whatever
     // else `/worktree rm` names.
     pub(super) fn remove_worktree(&mut self, name: &str) -> Result<Step, String> {
-        let from = self.lane().root().to_path_buf();
+        let from = self.session().root().to_path_buf();
         // Resolved as `remove` resolves it, so the guard and the removal agree
         // on which tree the name means.
         let (trees, at) = named(&from, name).map_err(|e| refused("worktree", e))?;
@@ -609,19 +609,18 @@ impl Core {
                 tree.name
             ));
         }
-        let front = self.lanes.front();
-        let running = self
-            .lanes
-            .iter()
-            .enumerate()
-            .any(|(i, lane)| i != front && tree.holds(lane.root()) && lane.is_running());
+        let front = self.sessions.front();
+        let running =
+            self.sessions.iter().enumerate().any(|(i, session)| {
+                i != front && tree.holds(session.root()) && session.is_running()
+            });
         if running {
             return Err(format!(
-                "`{}` is running in another lane of this run — stop it first",
+                "`{}` is running in another session of this run — stop it first",
                 tree.name
             ));
         }
-        if tree.holds(self.lane().root()) {
+        if tree.holds(self.session().root()) {
             return Err(format!(
                 "`{}` is where this session is — /worktree out of it first",
                 tree.name
@@ -630,7 +629,7 @@ impl Core {
         Ok(())
     }
 
-    // Names on their way out: no lane may open one while the disk is moving.
+    // Names on their way out: no session may open one while the disk is moving.
     fn hold_removals(&mut self, targets: &[Target]) {
         self.removals.extend(targets.iter().cloned());
     }
@@ -640,7 +639,7 @@ impl Core {
         self.removals.retain(|target| target.name != name);
     }
 
-    /// The checkout is gone: close the lanes that worked in it and say what
+    /// The checkout is gone: close the sessions that worked in it and say what
     /// went besides the directory. That it went is the surface's to show.
     pub fn settle_removal(&mut self, gone: Gone) -> String {
         // The list it was read from no longer holds what went.
@@ -652,19 +651,19 @@ impl Core {
             ..
         } = gone;
         // By token, not by position: what goes first does not move the
-        // others under their names. The front lane stays: `Lanes::take`
+        // others under their names. The front session stays: `Sessions::take`
         // refuses it, and `check_removable` refused a removal under it.
         let gone: Vec<u64> = self
-            .lanes
+            .sessions
             .iter()
             // A run still holds its transcript; the vanished checkout is
             // taken up when it ends.
-            .filter(|lane| !lane.is_running())
-            .filter(|lane| beneath(&removed.path, lane.root()))
-            .map(|lane| lane.token())
+            .filter(|session| !session.is_running())
+            .filter(|session| beneath(&removed.path, session.root()))
+            .map(|session| session.token())
             .collect();
         for token in gone {
-            self.remove_lane(token);
+            self.remove_session(token);
         }
         let mut said = Vec::new();
         if let Some(branch) = removed.branch {
@@ -684,7 +683,7 @@ impl Core {
     // The checkouts `/worktree` can move to, the repository's own first, the
     // one the session is in marked.
     pub(super) fn worktree_listing(&self) -> Listing {
-        let here = self.lane().root();
+        let here = self.session().root();
         let trees = match list(here) {
             Ok(t) => t,
             Err(e) => return Listing::say([refused("worktree", e)]),
@@ -1112,7 +1111,7 @@ mod tests {
         assert!(trees[0].main, "the main checkout survives");
     }
 
-    // What the surface does with a removal: the disk off the loop, the lanes
+    // What the surface does with a removal: the disk off the loop, the sessions
     // when the result lands.
     fn run_removal(core: &mut Core, step: Step) {
         let Step::Removal(removal) = step else {
@@ -1139,7 +1138,7 @@ mod tests {
         let dir = crate::core::worktree::test_repo();
         let mut core = a_repl(dir.path(), std::sync::Arc::new(Recording::default()), "m");
         core.enter_worktree("fix-tools").unwrap();
-        core.lanes.show(0);
+        core.sessions.show(0);
         core.in_force();
 
         let step = core.remove_worktree("fix-tools").unwrap();
@@ -1159,7 +1158,7 @@ mod tests {
         let dir = crate::core::worktree::test_repo();
         let mut core = a_repl(dir.path(), std::sync::Arc::new(Recording::default()), "m");
         core.enter_worktree("fix-tools").unwrap();
-        core.lanes.show(0);
+        core.sessions.show(0);
         core.in_force();
 
         core.remove_worktree("fix-tools").unwrap();
@@ -1167,65 +1166,65 @@ mod tests {
         assert!(err.contains("already being removed"), "{err}");
     }
 
-    // A run that starts after the plan keeps its transcript and its lane:
+    // A run that starts after the plan keeps its transcript and its session:
     // the vanished checkout is taken up when the run ends.
     #[test]
-    fn a_lane_that_starts_while_the_checkout_goes_is_left_alone() {
+    fn a_session_that_starts_while_the_checkout_goes_is_left_alone() {
         let dir = crate::core::worktree::test_repo();
         let mut core = a_repl(dir.path(), std::sync::Arc::new(Recording::default()), "m");
         core.enter_worktree("fix-tools").unwrap();
-        core.lanes.show(0);
+        core.sessions.show(0);
         core.in_force();
 
         let step = core.remove_worktree("fix-tools").unwrap();
-        core.lanes
+        core.sessions
             .at_mut(1)
             .begin(tokio_util::sync::CancellationToken::new());
         run_removal(&mut core, step);
-        assert_eq!(core.lanes.len(), 2);
-        assert!(core.lanes[1].is_running());
+        assert_eq!(core.sessions.len(), 2);
+        assert!(core.sessions[1].is_running());
     }
 
     #[test]
-    fn remove_worktree_closes_idle_lane_in_same_run() {
+    fn remove_worktree_closes_idle_session_in_same_run() {
         let dir = crate::core::worktree::test_repo();
         let transport = std::sync::Arc::new(Recording::default());
         let mut core = a_repl(dir.path(), transport, "model-a");
 
         core.enter_worktree("fix-tools").unwrap();
-        assert_eq!(core.lanes.len(), 2);
-        assert_eq!(core.lanes.front(), 1);
+        assert_eq!(core.sessions.len(), 2);
+        assert_eq!(core.sessions.front(), 1);
 
-        core.lanes.show(0);
+        core.sessions.show(0);
         core.in_force();
 
         let res = core.remove_worktree("fix-tools");
         let step = res.expect("remove_worktree refused");
         run_removal(&mut core, step);
-        assert_eq!(core.lanes.len(), 1);
-        assert_eq!(core.lanes.front(), 0);
+        assert_eq!(core.sessions.len(), 1);
+        assert_eq!(core.sessions.front(), 0);
         assert!(!home(dir.path()).unwrap().join("fix-tools").exists());
     }
 
     #[test]
-    fn remove_worktree_updates_current_index_when_earlier_lane_is_closed() {
+    fn remove_worktree_updates_current_index_when_earlier_session_is_closed() {
         let dir = crate::core::worktree::test_repo();
         let transport = std::sync::Arc::new(Recording::default());
         let mut core = a_repl(dir.path(), transport, "model-a");
 
         core.enter_worktree("feat-one").unwrap();
         core.enter_worktree("feat-two").unwrap();
-        assert_eq!(core.lanes.len(), 3);
-        assert_eq!(core.lanes.front(), 2);
+        assert_eq!(core.sessions.len(), 3);
+        assert_eq!(core.sessions.front(), 2);
 
         let step = core
             .remove_worktree("feat-one")
             .expect("remove_worktree refused");
         run_removal(&mut core, step);
-        assert_eq!(core.lanes.len(), 2);
-        assert_eq!(core.lanes.front(), 1);
+        assert_eq!(core.sessions.len(), 2);
+        assert_eq!(core.sessions.front(), 1);
         assert_eq!(
-            core.lane().root(),
+            core.session().root(),
             home(dir.path())
                 .unwrap()
                 .join("feat-two")
@@ -1235,27 +1234,27 @@ mod tests {
     }
 
     #[test]
-    fn remove_worktree_refuses_when_another_lane_is_running() {
+    fn remove_worktree_refuses_when_another_session_is_running() {
         let dir = crate::core::worktree::test_repo();
         let transport = std::sync::Arc::new(Recording::default());
         let mut core = a_repl(dir.path(), transport, "model-a");
 
         core.enter_worktree("fix-tools").unwrap();
-        assert_eq!(core.lanes.len(), 2);
+        assert_eq!(core.sessions.len(), 2);
 
-        core.lanes
+        core.sessions
             .at_mut(1)
             .begin(tokio_util::sync::CancellationToken::new());
 
-        core.lanes.show(0);
+        core.sessions.show(0);
         core.in_force();
 
-        // Spelled as removal accepts it, the name still finds the running lane.
+        // Spelled as removal accepts it, the name still finds the running session.
         for name in ["fix-tools", "fix-tools/"] {
             let err = core.remove_worktree(name).unwrap_err();
-            assert!(err.contains("running in another lane"), "{err}");
+            assert!(err.contains("running in another session"), "{err}");
         }
-        assert_eq!(core.lanes.len(), 2);
+        assert_eq!(core.sessions.len(), 2);
         assert!(home(dir.path()).unwrap().join("fix-tools").exists());
     }
 
@@ -1273,17 +1272,17 @@ mod tests {
 
         core.enter_worktree("rm").unwrap();
         assert_eq!(
-            core.lane().root(),
+            core.session().root(),
             home(dir.path()).unwrap().join("rm").canonicalize().unwrap()
         );
         assert!(home(dir.path()).unwrap().join("rm").exists());
 
-        core.lanes.show(0);
+        core.sessions.show(0);
         core.in_force();
         let step = worktree(&mut core, "rm  rm ");
         assert!(matches!(step, Step::Removal(_)), "{step:?}");
         run_removal(&mut core, step);
-        assert_eq!(core.lanes.len(), 1);
+        assert_eq!(core.sessions.len(), 1);
         assert!(!home(dir.path()).unwrap().join("rm").exists());
     }
 }

@@ -26,22 +26,22 @@ impl Core {
     /// Before a run: read the prompt's files again if the session is new or
     /// compacted since. `Some` names the files that read differently.
     pub fn refresh_prompt_files(&mut self) -> Option<Vec<String>> {
-        self.refresh_prompt_files_at(self.lanes.front())
+        self.refresh_prompt_files_at(self.sessions.front())
     }
 
     pub(crate) fn refresh_prompt_files_at(&mut self, index: usize) -> Option<Vec<String>> {
-        let at = self.lanes.at_mut(index).prompt_files_due()?;
-        let lane = self.lanes.at(index);
-        let root = lane.root().to_path_buf();
-        let was = lane.resolved().prompt_files.clone();
+        let at = self.sessions.at_mut(index).prompt_files_due()?;
+        let session = self.sessions.at(index);
+        let root = session.root().to_path_buf();
+        let was = session.resolved().prompt_files.clone();
         let mut resolved = match resolve::resolve(
             &self.pinned,
-            lane.workspace(),
-            &self.lanes[index].environment().config,
-            &self.lanes[index].environment().settings,
+            session.workspace(),
+            &self.sessions[index].environment().config,
+            &self.sessions[index].environment().settings,
             None,
             self.surface,
-            &self.lanes[index].environment().mcp,
+            &self.sessions[index].environment().mcp,
         ) {
             Ok(r) => r,
             Err(e) => {
@@ -53,9 +53,9 @@ impl Core {
         let unchanged = *resolved.prompt_files == *was;
         // Resolved from the config in force, not the files on disk: their
         // stamps stay as last read, so an edit since is still a reload's to apply.
-        resolved.watched = lane.resolved().watched.clone();
-        resolved.catalog_generation = lane.resolved().catalog_generation;
-        self.lanes.at_mut(index).prompt_files_read(at);
+        resolved.watched = session.resolved().watched.clone();
+        resolved.catalog_generation = session.resolved().catalog_generation;
+        self.sessions.at_mut(index).prompt_files_read(at);
         if unchanged {
             return None;
         }
@@ -65,9 +65,9 @@ impl Core {
         let left_out = resolved.prompt_files.left_out(&root);
         let left_out = left_out.filter(|now| was.left_out(&root).as_ref() != Some(now));
         let archive = self.archive(root);
-        let retry = crate::core::retry(&self.lanes[index].environment().config);
+        let retry = crate::core::retry(&self.sessions[index].environment().config);
         let executions = self.executions.clone();
-        self.lanes.at_mut(index).rearm(
+        self.sessions.at_mut(index).rearm(
             std::sync::Arc::new(resolved),
             archive,
             retry,
@@ -88,19 +88,19 @@ impl Core {
 
     /// The same, with a refusal as `Err`: why nothing was reloaded.
     pub fn try_reload(&mut self) -> Result<Vec<String>, String> {
-        self.try_reload_at(self.lanes.front())
+        self.try_reload_at(self.sessions.front())
     }
 
     pub(super) fn try_reload_at(&mut self, at: usize) -> Result<Vec<String>, String> {
-        let root = self.lanes.at(at).root().to_path_buf();
+        let root = self.sessions.at(at).root().to_path_buf();
         // Held apart until adopted: a reload refused leaves the files in force.
         let settings = Settings::load(self.pinned.config.as_deref(), &root)
             .map_err(|e| format!("nothing reloaded — {}", refused("reload", e)))?;
-        let before = self.lanes.at(at).resolved().endpoint.clone();
+        let before = self.sessions.at(at).resolved().endpoint.clone();
         let mut said = self.rebuilt_at(at, Some(settings))?;
         // What the run stands on is shown once, so a moved endpoint is said here.
         // An edit needs no such line: it names the value it wrote.
-        let after = &self.lanes.at(at).resolved().endpoint;
+        let after = &self.sessions.at(at).resolved().endpoint;
         if *after != before {
             said.extend(after.clone());
         }
@@ -117,7 +117,7 @@ impl Core {
         prompt_files: Option<std::sync::Arc<resolve::PromptFiles>>,
     ) -> Result<Vec<String>, String> {
         self.adopt_at(
-            self.lanes.front(),
+            self.sessions.front(),
             config,
             workspace,
             settings,
@@ -138,7 +138,7 @@ impl Core {
             .enrich(
                 settings
                     .as_ref()
-                    .unwrap_or(&self.lanes[at].environment().settings),
+                    .unwrap_or(&self.sessions[at].environment().settings),
                 &self.pinned,
                 config,
             )
@@ -151,10 +151,10 @@ impl Core {
             &config,
             settings
                 .as_ref()
-                .unwrap_or(&self.lanes[at].environment().settings),
+                .unwrap_or(&self.sessions[at].environment().settings),
             prompt_files,
             self.surface,
-            &self.lanes[at].environment().mcp,
+            &self.sessions[at].environment().mcp,
         ) {
             Ok(r) => r,
             Err(e) => return failed(e),
@@ -162,12 +162,12 @@ impl Core {
         // Without settings read afresh, the files were not read again: their
         // stamps stay as last read, so an edit since is still a reload's to apply.
         if settings.is_none() {
-            resolved.watched = self.lanes.at(at).resolved().watched.clone();
+            resolved.watched = self.sessions.at(at).resolved().watched.clone();
         }
         resolved.catalog_generation = self.catalog.generation();
         // The model stays; its entry is re-read via the same `dial` path.
         // A failed dial keeps the old transport rather than refusing the file.
-        let running = self.lanes.at(at).agent().spec().clone();
+        let running = self.sessions.at(at).agent().spec().clone();
         let (replacement, notes) = super::dial::replacement(&self.pinned, &config, &running.model);
         let retarget = replacement.map(|dialled| (dialled.transport, dialled.spec));
         // The compactor holds the summarizer's connection, so it's rebuilt
@@ -181,8 +181,8 @@ impl Core {
         let archive = self.archive(root.clone());
         let idle = retry.idle;
         let executions = self.executions.clone();
-        self.lanes.at_mut(at).ctx_mut().workspace = workspace;
-        self.lanes.at_mut(at).rearm(
+        self.sessions.at_mut(at).ctx_mut().workspace = workspace;
+        self.sessions.at_mut(at).rearm(
             std::sync::Arc::new(resolved),
             archive,
             retry,
@@ -195,19 +195,19 @@ impl Core {
                 }
             },
         );
-        self.lanes
+        self.sessions
             .at_mut(at)
             .environment_mut()
             .install(config, settings, &root);
         self.in_force_at(at);
         tracing::info!(
             target: "pi::session",
-            models = self.lanes[at].environment().config.names().len(),
-            discovered_models = self.lanes[at].environment().config.discovered.len(),
-            rebound_keys = self.lanes[at].environment().config.keys.len(),
-            commands = self.lanes[at].environment().commands.len(),
-            effort = ?self.lanes.at(at).agent().brief.effort,
-            system_bytes = self.lanes.at(at).agent().brief.system.len(),
+            models = self.sessions[at].environment().config.names().len(),
+            discovered_models = self.sessions[at].environment().config.discovered.len(),
+            rebound_keys = self.sessions[at].environment().config.keys.len(),
+            commands = self.sessions[at].environment().commands.len(),
+            effort = ?self.sessions.at(at).agent().brief.effort,
+            system_bytes = self.sessions.at(at).agent().brief.system.len(),
             "reloaded"
         );
         Ok(notes)
@@ -215,25 +215,25 @@ impl Core {
     // Recompute the config from the file trees — `settings`', else those in
     // force — and adopt it, saying why when nothing could be adopted.
     pub(super) fn rebuilt(&mut self, settings: Option<Settings>) -> Result<Vec<String>, String> {
-        self.rebuilt_at(self.lanes.front(), settings)
+        self.rebuilt_at(self.sessions.front(), settings)
     }
 
     fn rebuilt_at(&mut self, at: usize, settings: Option<Settings>) -> Result<Vec<String>, String> {
         let config = (settings
             .as_ref()
-            .unwrap_or(&self.lanes[at].environment().settings))
+            .unwrap_or(&self.sessions[at].environment().settings))
         .config()
         .map_err(|e| format!("nothing reloaded — {}", refused("settings", e)))?;
         // The tier fences the workspace, so it is built again from the config.
-        let workspace = tool::Workspace::new(self.lanes.at(at).root())
+        let workspace = tool::Workspace::new(self.sessions.at(at).root())
             .and_then(|ws| resolve::fence(ws, &config, &self.pinned))
             .map_err(|e| format!("nothing reloaded — {}", refused("reload", e.into())))?;
-        let prompt_files = self.lanes.at(at).resolved().prompt_files.clone();
+        let prompt_files = self.sessions.at(at).resolved().prompt_files.clone();
         self.adopt_at(at, config, workspace, settings, Some(prompt_files))
     }
     /// `/edit`: bare, the files it offers; with a name, that file to open.
     pub(super) fn edit(&self, name: &str) -> Step {
-        let files = resolve::editable(&self.pinned, self.lane().root());
+        let files = resolve::editable(&self.pinned, self.session().root());
         if name.is_empty() {
             let mut rows: Vec<Row> = files
                 .into_iter()
@@ -317,34 +317,34 @@ impl Core {
         choices.sort_by(|(a, _), (b, _)| a.0.total_cmp(&b.0).then(a.1.total_cmp(&b.1)));
         choices.into_iter().map(|(_, choice)| choice).collect()
     }
-    // The model `name` for the lane in front, unless it is on it already;
+    // The model `name` for the session in front, unless it is on it already;
     // the refusal is worded for the user.
     pub(super) fn dial_for(
         &self,
         name: &str,
         origin: config::ModelOrigin,
     ) -> Result<Option<crate::core::dial::Dialled>, String> {
-        let held = self.lane().model();
+        let held = self.session().model();
         let dialled = crate::core::dial::dial(&self.pinned, self.config(), name, origin)
             .map_err(|e| format!("still on {held} — {}", refused("switch", e)))?;
         // Bare IDs can resolve to the sole named provider's identity.
         Ok((dialled.spec.model != held).then_some(dialled))
     }
     // Rebuilds the subagent too: it snapshots the agent it was built from,
-    // so stopping at the lane would leave it on the old provider/key.
+    // so stopping at the session would leave it on the old provider/key.
     pub(super) fn retarget(
         &mut self,
         transport: std::sync::Arc<dyn llm::Transport>,
         spec: llm::ModelSpec,
     ) {
-        let archive = self.archive(self.lane().root().to_path_buf());
-        let resolved = self.lane().resolved().clone();
+        let archive = self.archive(self.session().root().to_path_buf());
+        let resolved = self.session().resolved().clone();
         let retry = crate::core::retry(self.config());
         // The child is built from this agent, so the tool is hung again for it
         // to run on the model this session just moved to.
         let executions = self.executions.clone();
         let services = self.services.clone();
-        self.lane_mut()
+        self.session_mut()
             .rearm(resolved, archive, retry, executions, services, |ag| {
                 ag.retarget(transport, spec)
             });
@@ -362,7 +362,7 @@ impl Core {
     pub fn switch(&mut self, name: &str) -> Vec<String> {
         let dialled = match self.dial_for(name, config::ModelOrigin::Command) {
             Ok(Some(d)) => d,
-            Ok(None) => return vec![format!("already on {}", self.lane().model())],
+            Ok(None) => return vec![format!("already on {}", self.session().model())],
             Err(why) => return vec![why],
         };
         let mut said: Vec<String> = dialled.warning.into_iter().chain(dialled.assumed).collect();
@@ -376,12 +376,12 @@ impl Core {
         ));
         // An absent transcript is one a run has, and it is writing this
         // model's reasoning into it as we speak — so say it either way.
-        if self.lane().session().is_none_or(carries_reasoning) {
+        if self.session().session().is_none_or(carries_reasoning) {
             said.push("reasoning from the earlier turns is dropped rather than replayed".into());
         }
         tracing::info!(
             target: "pi::session",
-            from = %self.lane_mut().agent().spec().model,
+            from = %self.session_mut().agent().spec().model,
             to = %spec.model,
             format = spec.format.name(),
             context_window = spec.context_window,
@@ -394,7 +394,7 @@ impl Core {
     /// the next request on, as `--effort` would have set it.
     pub(super) fn effort(&mut self, arg: &str) -> Vec<String> {
         use clap::ValueEnum;
-        let now = |core: &Self| core.lane().agent().brief.effort.name();
+        let now = |core: &Self| core.session().agent().brief.effort.name();
         let levels = EffortArg::names().join("|");
         let arg = arg.trim();
         if arg.is_empty() {
@@ -411,7 +411,7 @@ impl Core {
                 return vec![why];
             }
         };
-        let spec = self.lane().agent().spec();
+        let spec = self.session().agent().spec();
         if !spec.accepts_effort {
             said.push(format!(
                 "{} is marked effort = \"unsupported\", so this changes nothing on it",
@@ -422,7 +422,7 @@ impl Core {
     }
     /// Current model choices with the selected model marked.
     pub fn model_listing(&self) -> Listing {
-        let here = &self.lane().agent().spec().model;
+        let here = &self.session().agent().spec().model;
         let choices = self.choices();
         if choices.is_empty() {
             return Listing::say([

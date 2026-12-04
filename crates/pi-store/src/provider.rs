@@ -256,7 +256,7 @@ impl Provider {
         for (header, value) in self.headers() {
             if !header_value_ok(&value) {
                 bail!(
-                    "provider.{name}.headers.{header:?}: a header value is printable ASCII, tabs allowed"
+                    "provider.{name}.headers.{header:?}: a header value is printable ASCII, sessions allowed"
                 );
             }
         }

@@ -8,7 +8,8 @@ use clap::Parser;
 use pi_core::args::Args;
 use pi_core::core::dial::{dial, summary_writer};
 use pi_core::core::resolve::{fence, resolve};
-use pi_core::core::{self, Core, archive, lane, saves};
+use pi_core::core::session as open;
+use pi_core::core::{self, Core, archive, saves};
 use pi_core::input::expand;
 use pi_store::icons;
 use pi_store::settings::Settings;
@@ -61,17 +62,17 @@ fn cancel_on_interrupt() -> tokio_util::sync::CancellationToken {
 // left, each keeping its own model and name.
 fn restart(
     core::Restart {
-        lanes,
+        sessions,
         front,
         flags,
     }: core::Restart,
 ) -> Result<ExitCode> {
     let launcher = core::update::launcher().context("cannot tell which pi to start again")?;
     let mut cmd = std::process::Command::new(launcher);
-    cmd.args(pi_core::args::restart(&lanes, front, &flags))
+    cmd.args(pi_core::args::restart(&sessions, front, &flags))
         .env(UPDATED_FROM, env!("CARGO_PKG_VERSION"));
-    let id = lanes[front].1.as_deref();
-    tracing::info!(target: "pi::session", path = %launcher.display(), session = ?id, lanes = lanes.len(), "restarting");
+    let id = sessions[front].1.as_deref();
+    tracing::info!(target: "pi::session", path = %launcher.display(), session = ?id, sessions = sessions.len(), "restarting");
     #[cfg(unix)]
     let e = std::os::unix::process::CommandExt::exec(&mut cmd);
     #[cfg(not(unix))]
@@ -299,9 +300,9 @@ async fn start(args: Arc<Args>, interactive: bool) -> Result<Start> {
     } else {
         archive::nowhere()
     };
-    // Armed here rather than field by field: the brief the lane keeps and the
+    // Armed here rather than field by field: the brief the session keeps and the
     // one the agent runs on are the same value, subagent tool and all.
-    let resolved = lane::arm(&mut ag, Arc::new(resolved), archive, retry, None);
+    let resolved = open::arm(&mut ag, Arc::new(resolved), archive, retry, None);
     if !interactive && !args.quiet {
         for note in dialled.assumed.iter().chain(&resolved.notes) {
             let note: String = note
@@ -440,7 +441,7 @@ async fn interactive(start: Start, updated_from: Option<String>) -> Result<Ended
     // What the session's row last showed, filed beside its transcript.
     let kept = store.shown(workspace.root(), &id);
     let ctx = tool::Ctx::new(workspace).with_session(&id, pi_store::spill_root());
-    let mut first = lane::Lane::opened(lane::Opening {
+    let mut first = open::Session::opened(open::Opening {
         id,
         created,
         name,
@@ -448,7 +449,7 @@ async fn interactive(start: Start, updated_from: Option<String>) -> Result<Ended
         role: pinned.role.clone(),
         claim,
         kept,
-        ..lane::Opening::new(Arc::new(ag), resolved, ctx, environment)
+        ..open::Opening::new(Arc::new(ag), resolved, ctx, environment)
     });
     first.return_session(carried);
     let mut core = Core {
@@ -456,7 +457,7 @@ async fn interactive(start: Start, updated_from: Option<String>) -> Result<Ended
         store,
         catalog,
         pinned,
-        lanes: pi_core::core::lanes::Lanes::of(first),
+        sessions: pi_core::core::sessions::Sessions::of(first),
         executions: None,
         services: None,
         naming: keeps,
@@ -470,7 +471,7 @@ async fn interactive(start: Start, updated_from: Option<String>) -> Result<Ended
     services.arm();
     core.enable_background(drivers.background());
     core.enable_services(services);
-    core.reopen(&args.lanes());
+    core.reopen(&args.sessions());
     core.revive_commands();
     core::update::watch();
     core::update::check(env!("CARGO_PKG_REPOSITORY"));
@@ -550,13 +551,13 @@ async fn once(start: Start, prompt: String) -> Result<Ended> {
     let host_store = temporary
         .as_ref()
         .map_or(store, |dir| session::Store::new(dir.path().to_path_buf()));
-    let mut first = lane::Lane::opened(lane::Opening {
+    let mut first = open::Session::opened(open::Opening {
         id: id.clone(),
         created,
         name: name.clone(),
         title,
         claim,
-        ..lane::Opening::new(
+        ..open::Opening::new(
             Arc::new(ag),
             resolved.clone(),
             ctx,
@@ -574,7 +575,7 @@ async fn once(start: Start, prompt: String) -> Result<Ended> {
         store: host_store,
         catalog,
         pinned,
-        lanes: pi_core::core::lanes::Lanes::of(first),
+        sessions: pi_core::core::sessions::Sessions::of(first),
         executions: None,
         services: None,
         naming: keeps,
@@ -584,11 +585,11 @@ async fn once(start: Start, prompt: String) -> Result<Ended> {
     };
     core.restore_messages()?;
     let input = core
-        .lane()
+        .session()
         .messages()
         .admit(pi_core::driver::Origin::Typed, prompt)?;
     let request =
-        pi_core::execution::Request::new(pi_core::driver::Origin::Typed, core.lane().token());
+        pi_core::execution::Request::new(pi_core::driver::Origin::Typed, core.session().token());
     let started = core
         .start_model(input, request)
         .map_err(anyhow::Error::msg)?;
@@ -609,7 +610,7 @@ async fn once(start: Start, prompt: String) -> Result<Ended> {
                 break Err(pi_core::execution::RunError::Failed(message));
             }
             Event::Deferred(deferred) => {
-                tracing::warn!(target:"pi::session",lane=deferred.lane,message=%deferred.message,"background input deferred")
+                tracing::warn!(target:"pi::session",session=deferred.session,message=%deferred.message,"background input deferred")
             }
             Event::Activity
             | Event::Started(_)
@@ -632,16 +633,16 @@ async fn once(start: Start, prompt: String) -> Result<Ended> {
     let _ = painter.await;
     if keeps {
         saves::flush().await;
-        let saved: Result<()> = if core.lane().session().is_none() {
+        let saved: Result<()> = if core.session().session().is_none() {
             Err(anyhow::anyhow!("session transcript could not be recovered"))
         } else {
-            core.lane()
+            core.session()
                 .unsaved()
                 .map_or(Ok(()), |why| Err(anyhow::anyhow!(why)))
         };
         // The row's name, as the session stands now: a `/name` or a title
         // that arrived while the run was going is what the file holds.
-        let called = core.lane().called();
+        let called = core.session().called();
         say_saved(saved, &id, called.as_deref(), resumed, args.quiet);
     }
     // A stopped run is the one whose subagents were cut short with a save

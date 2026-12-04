@@ -13,7 +13,7 @@ fn facts(model: &str) -> crate::tui::statusline::Facts {
 }
 
 // A flash stands at the bar's right end, and the bar keeps its row: the
-// model the lane runs is not the thing a keypress's answer should hide.
+// model the session runs is not the thing a keypress's answer should hide.
 #[test]
 fn a_flash_stands_beside_the_bar_rather_than_over_it() {
     let mut ui = test_ui(60, 24);
@@ -46,18 +46,20 @@ fn a_flash_stands_beside_the_bar_rather_than_over_it() {
 #[test]
 fn an_ended_run_keeps_its_time() {
     let dir = tempfile::tempdir().expect("a checkout");
-    let lane = running_lane(dir.path());
+    let session = running_session(dir.path());
     let mut view = View::default();
     view.state.work = a_turn(false);
     view.state.work.as_mut().expect("a running turn").since =
         Instant::now() - Duration::from_secs(2);
 
-    let facts = crate::tui::statusline::Facts::of(&lane, &view, None, Vec::new(), &[], Vec::new());
+    let facts =
+        crate::tui::statusline::Facts::of(&session, &view, None, Vec::new(), &[], Vec::new());
     assert_eq!(facts.value(Field::State).as_deref(), Some("working"));
     assert!(facts.value(Field::Elapsed).is_some(), "timed while working");
 
     view.state.settle(crate::tui::view::Ending::Ok);
-    let facts = crate::tui::statusline::Facts::of(&lane, &view, None, Vec::new(), &[], Vec::new());
+    let facts =
+        crate::tui::statusline::Facts::of(&session, &view, None, Vec::new(), &[], Vec::new());
     assert_eq!(facts.value(Field::State).as_deref(), Some("idle"));
     assert!(
         facts.value(Field::Elapsed).is_some(),

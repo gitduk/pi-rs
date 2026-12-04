@@ -17,7 +17,7 @@ pub struct Runtime {
     completed: Option<Done>,
     fallback: Arc<Table>,
     closing: bool,
-    next_lane: usize,
+    next_session: usize,
     // A title written off the run, waiting for the loop to file it: the
     // session's row has one writer, and this is where it writes.
     titles: tokio::sync::mpsc::UnboundedSender<crate::core::title::Titled>,
@@ -34,7 +34,7 @@ impl Default for Runtime {
             completed: None,
             fallback: Arc::default(),
             closing: false,
-            next_lane: 0,
+            next_session: 0,
             titles,
             titled,
         }
@@ -65,11 +65,11 @@ pub struct Started {
 pub enum Event {
     Activity,
     Started(Started),
-    Agent { lane: u64, event: agent::Event },
+    Agent { session: u64, event: agent::Event },
     Settled(Settlement),
     Deferred(Deferred),
     Rejected { request: Request, message: String },
-    Stopping { lane: u64 },
+    Stopping { session: u64 },
 }
 
 impl Runtime {
@@ -95,7 +95,7 @@ impl Runtime {
         self.completed = Some(match result {
             Ok((_, done)) => done,
             Err(error) => {
-                tracing::error!(target:"pi::session",request=owner.request.id,lane=owner.request.lane,%error,"execution task exited unexpectedly");
+                tracing::error!(target:"pi::session",request=owner.request.id,session=owner.request.session,%error,"execution task exited unexpectedly");
                 let kind = match owner.kind {
                     TaskKind::Model => Kind::Turn,
                     TaskKind::Bash => Kind::Bash { lines: Vec::new() },
@@ -127,16 +127,16 @@ impl Core {
             return Err("host is stopping".into());
         }
         let at = self
-            .position_of(request.lane)
+            .position_of(request.session)
             .ok_or("session is no longer open")?;
-        if !self.lanes[at].ready_for_input() || !input.is_next() {
+        if !self.sessions[at].ready_for_input() || !input.is_next() {
             return Err("input is not ready to run".into());
         }
-        if input.message().session().as_str() != self.lanes[at].id() {
+        if input.message().session().as_str() != self.sessions[at].id() {
             return Err("input belongs to a different session".into());
         }
-        let previous = self.lanes[at].session().map_or(0, |s| s.entries().len());
-        let (notices, reconfigured) = self.prepare_model_lane(at);
+        let previous = self.sessions[at].session().map_or(0, |s| s.entries().len());
+        let (notices, reconfigured) = self.prepare_model_session(at);
         // The question this session opened with is what a row names it by
         // until someone names it: the model gets one go at a better line, on
         // the connection this turn ended up with. Only a person's own words
@@ -149,14 +149,14 @@ impl Core {
         if asked_by_person && previous == 0 {
             self.start_title(at, input.prompt().shown_text().to_owned());
         }
-        let mut entries = self.lanes[at]
+        let mut entries = self.sessions[at]
             .session()
             .map(|session| session.entries()[previous..].to_vec())
             .unwrap_or_default();
         let table = self.execution_table();
-        let retry = self.lanes[at].resolved().retry;
+        let retry = self.sessions[at].resolved().retry;
         let opened = super::prepare(
-            self.lanes.at_mut(at),
+            self.sessions.at_mut(at),
             input,
             request,
             &self.store,
@@ -183,13 +183,13 @@ impl Core {
         })
     }
 
-    fn prepare_model_lane(&mut self, at: usize) -> (Vec<String>, bool) {
+    fn prepare_model_session(&mut self, at: usize) -> (Vec<String>, bool) {
         let refreshed = self.refresh_config_at(at);
         let reconfigured = refreshed.is_some();
         let mut notices = refreshed.unwrap_or_default();
         notices.extend(self.refresh_prompt_files_at(at).unwrap_or_default());
-        if let Some(note) = self.lanes[at].drift() {
-            self.lanes.at_mut(at).push_note(&note);
+        if let Some(note) = self.sessions[at].drift() {
+            self.sessions.at_mut(at).push_note(&note);
         }
         (notices, reconfigured)
     }
@@ -199,26 +199,26 @@ impl Core {
             return Err("host is stopping".into());
         }
         let at = self
-            .position_of(request.lane)
+            .position_of(request.session)
             .ok_or("session is no longer open")?;
         let table = self.execution_table();
-        let lane = self.lanes.at_mut(at);
-        if !lane.ready_for_input() {
+        let session = self.sessions.at_mut(at);
+        if !session.ready_for_input() {
             return Err("session is not ready to run".into());
         }
-        let session = lane
+        let chat = session
             .take_session()
             .ok_or("session transcript is unavailable")?;
-        let cancel = lane.ctx().cancel.child_token();
-        let ctx = lane.ctx_for(cancel.clone());
-        lane.begin_for(request, cancel);
+        let cancel = session.ctx().cancel.child_token();
+        let ctx = session.ctx_for(cancel.clone());
+        session.begin_for(request, cancel);
         let shell = pi_tools::bash::Bash::new(Arc::new(Commands::new(table)));
         self.runtime.spawn(
             Owner {
                 request,
                 kind: TaskKind::Bash,
             },
-            crate::execution::bash(request, session, ctx, command, shell),
+            crate::execution::bash(request, chat, ctx, command, shell),
         );
         Ok(())
     }
@@ -228,25 +228,25 @@ impl Core {
             return Err("host is stopping".into());
         }
         let at = self
-            .position_of(request.lane)
+            .position_of(request.session)
             .ok_or("session is no longer open")?;
-        let lane = self.lanes.at_mut(at);
-        if !lane.ready_for_input() {
+        let session = self.sessions.at_mut(at);
+        if !session.ready_for_input() {
             return Err("session is not ready to run".into());
         }
-        let session = lane
+        let chat = session
             .take_session()
             .ok_or("session transcript is unavailable")?;
-        let cancel = lane.ctx().cancel.child_token();
-        let agent = lane.agent().clone();
-        let session_id = Some(lane.id().to_owned());
-        lane.begin_for(request, cancel.clone());
+        let cancel = session.ctx().cancel.child_token();
+        let agent = session.agent().clone();
+        let session_id = Some(session.id().to_owned());
+        session.begin_for(request, cancel.clone());
         self.runtime.spawn(
             Owner {
                 request,
                 kind: TaskKind::Compact,
             },
-            crate::execution::compact(request, session, agent, focus, session_id, cancel),
+            crate::execution::compact(request, chat, agent, focus, session_id, cancel),
         );
         Ok(())
     }
@@ -263,13 +263,13 @@ impl Core {
             let crate::execution::queue::Pending::Prompt(input) = queued.input else {
                 unreachable!("model input selection")
             };
-            let note = self.position_of(queued.request.lane).and_then(|at| {
-                let lane = self.lanes.at_mut(at);
+            let note = self.position_of(queued.request.session).and_then(|at| {
+                let session = self.sessions.at_mut(at);
                 if queued.note.is_empty() {
                     return None;
                 }
-                lane.push_note(&queued.note)?;
-                lane.session()?.entries().last().cloned()
+                session.push_note(&queued.note)?;
+                session.session()?.entries().last().cloned()
             });
             let event = match self.start_model(input, queued.request) {
                 Ok(mut started) => {
@@ -291,13 +291,13 @@ impl Core {
     pub fn interrupt_session(&mut self, scope: &::execution::background::Scope) -> Option<u64> {
         let at = match &scope.owner {
             Some(owner) => self
-                .lanes
+                .sessions
                 .iter()
-                .position(|lane| lane.id() == owner.session),
-            None => self.lane_at(&scope.root),
+                .position(|session| session.id() == owner.session),
+            None => self.session_at(&scope.root),
         }?;
-        let lane = self.lanes.at_mut(at);
-        lane.stop(false).then(|| lane.token())
+        let session = self.sessions.at_mut(at);
+        session.stop(false).then(|| session.token())
     }
 
     /// Stop admission before cancellation, so completion cannot launch another run.
@@ -308,23 +308,23 @@ impl Core {
         }
         let mut cancelled = Vec::new();
         let services = self.services.clone();
-        for lane in self.lanes.all_mut() {
-            lane.close_inputs();
+        for session in self.sessions.all_mut() {
+            session.close_inputs();
             if let Some(services) = &services {
-                services.unbind(lane.id());
+                services.unbind(session.id());
             }
-            cancelled.extend(lane.queue().lock().drain().map(|queued| queued.request));
-            lane.cancel();
+            cancelled.extend(session.queue().lock().drain().map(|queued| queued.request));
+            session.cancel();
         }
         cancelled
     }
 
     pub fn finish_runtime_shutdown(&mut self, why: &str) {
         let table = self.execution_table();
-        for lane in self.lanes.all_mut() {
-            let stopped = table.stop_running(lane.root(), why);
+        for session in self.sessions.all_mut() {
+            let stopped = table.stop_running(session.root(), why);
             if !stopped.is_empty() {
-                lane.push_note(&format!("{why} pi stopped running background commands {} during shutdown. They did not finish normally; their results will not be reported.",stopped.join(", ")));
+                session.push_note(&format!("{why} pi stopped running background commands {} during shutdown. They did not finish normally; their results will not be reported.",stopped.join(", ")));
             }
         }
         self.save_filed();
@@ -340,11 +340,11 @@ impl Core {
         !self.runtime.owners.is_empty() || self.runtime.completed.is_some()
     }
 
-    fn record_agent(&mut self, lane: u64, event: agent::Event) -> Event {
-        if let Some(at) = self.position_of(lane) {
-            self.lanes.at_mut(at).note(&event);
+    fn record_agent(&mut self, session: u64, event: agent::Event) -> Event {
+        if let Some(at) = self.position_of(session) {
+            self.sessions.at_mut(at).note(&event);
         }
-        Event::Agent { lane, event }
+        Event::Agent { session, event }
     }
 
     /// Drain live events without moving execution ownership to a consumer.
@@ -353,13 +353,13 @@ impl Core {
         if !self.runtime.events.is_empty() {
             return None;
         }
-        let count = self.lanes.len();
+        let count = self.sessions.len();
         for offset in 0..count {
-            let at = (self.runtime.next_lane + offset) % count;
-            let lane = self.lanes.at_mut(at);
-            if let Ok(event) = lane.inbox().try_recv() {
-                let token = lane.token();
-                self.runtime.next_lane = (at + 1) % count;
+            let at = (self.runtime.next_session + offset) % count;
+            let session = self.sessions.at_mut(at);
+            if let Ok(event) = session.inbox().try_recv() {
+                let token = session.token();
+                self.runtime.next_session = (at + 1) % count;
                 return Some(self.record_agent(token, event));
             }
         }
@@ -370,10 +370,10 @@ impl Core {
     pub async fn next_runtime_event(&mut self) -> Event {
         loop {
             if let Some(done) = &self.runtime.completed {
-                if let Some(at) = self.position_of(done.request.lane) {
-                    let lane = self.lanes.at_mut(at);
-                    if let Ok(event) = lane.inbox().try_recv() {
-                        let token = lane.token();
+                if let Some(at) = self.position_of(done.request.session) {
+                    let session = self.sessions.at_mut(at);
+                    if let Ok(event) = session.inbox().try_recv() {
+                        let token = session.token();
                         return self.record_agent(token, event);
                     }
                 }
@@ -385,8 +385,8 @@ impl Core {
             }
             let table = self.execution_table();
             for scope in table.take_interrupts() {
-                if let Some(lane) = self.interrupt_session(&scope) {
-                    self.runtime.events.push_back(Event::Stopping { lane });
+                if let Some(session) = self.interrupt_session(&scope) {
+                    self.runtime.events.push_back(Event::Stopping { session });
                 }
             }
             table.relay_progress();
@@ -402,15 +402,15 @@ impl Core {
                 return event;
             }
             let due = table.progress_due();
-            let lanes = &mut self.lanes;
+            let sessions = &mut self.sessions;
             tokio::select! {
                 Some(result) = self.runtime.tasks.join_next_with_id(), if !self.runtime.owners.is_empty() => self.runtime.complete(result),
-                (lane,event) = std::future::poll_fn(|cx| {
-                    for lane in lanes.all_mut() {
-                        if let Poll::Ready(Some(event)) = lane.inbox().poll_recv(cx) {return Poll::Ready((lane.token(),event));}
+                (session,event) = std::future::poll_fn(|cx| {
+                    for session in sessions.all_mut() {
+                        if let Poll::Ready(Some(event)) = session.inbox().poll_recv(cx) {return Poll::Ready((session.token(),event));}
                     }
                     Poll::Pending
-                }) => return self.record_agent(lane,event),
+                }) => return self.record_agent(session,event),
                 Some(titled) = self.runtime.titled.recv() => {
                     self.land_title(titled);
                     return Event::Activity;

@@ -197,7 +197,7 @@ It uses completion-list keys:
 - `↑` and `↓` move between options.
   Alternatives are `ctrl+j` and `ctrl+k`, or `j` and `k` in Vim Normal mode.
 - `enter` sends the highlighted option.
-- `tab` copies the option to the input for submission or editing.
+- `session` copies the option to the input for submission or editing.
 - `esc`, or `q` in Normal mode, closes the question unanswered.
 
 Typing narrows the options by their words or number.

@@ -1,7 +1,7 @@
 //! One frame: the history window over the transcript or the page that is
 //! up, the menu, the bar and the editor, laid bottom-up and drawn.
 
-use pi_core::core::lane::Lane;
+use pi_core::core::session::Session;
 use pi_store::statusline::Place;
 use ratatui::layout::{Constraint, Layout, Rect};
 use ratatui::text::Line;
@@ -125,12 +125,12 @@ fn firefly_pos(work: &super::view::Work, width: usize, height: usize) -> (f64, f
 const MENU_PADDING: usize = 2;
 
 impl Ui {
-    pub(super) fn flush(&mut self, lane: &Lane, view: &mut View) {
+    pub(super) fn flush(&mut self, session: &Session, view: &mut View) {
         if self.drawn_width != self.screen.width() {
             self.reflow_page(view);
         }
         self.pin_selection(view);
-        self.repaint(view, lane);
+        self.repaint(view, session);
         view.surface.set_show_thinking(self.show_thinking);
         // Asked once a frame: the list and the hint are one answer, and asking
         // for the menu again below ran the same follow twice.
@@ -199,17 +199,17 @@ impl Ui {
                 *line = screen::banded(std::mem::take(line), band);
             }
         }
-        remember_first_ask(view, lane);
+        remember_first_ask(view, session);
         let facts = Facts::of(
-            lane,
+            session,
             view,
             self.git.clone(),
-            self.tabs.clone(),
+            self.sessions.clone(),
             &self.every_command,
             self.services.clone(),
         );
-        let session = self.lists.store.session_dir(lane.root(), lane.id());
-        let (over_rows, bar_rows) = self.statusline_lines(&facts, width, &session);
+        let dir = self.lists.store.session_dir(session.root(), session.id());
+        let (over_rows, bar_rows) = self.statusline_lines(&facts, width, &dir);
         let over_lines: Vec<_> = over_rows.iter().map(|row| row.line.clone()).collect();
         let mut bar: Vec<_> = bar_rows.iter().map(|row| row.line.clone()).collect();
         let (input, caret) = self.input_view(width, hint.as_deref());
@@ -218,7 +218,7 @@ impl Ui {
         let picking = menu.iter().all(|e| matches!(e, MenuEntry::Pick { .. }));
         let mut asked: Vec<Line<'static>> = match self.questions.first() {
             Some(q) if picking && !self.reading() => {
-                let layers = self.layers_with(lane.is_running(), !menu.is_empty());
+                let layers = self.layers_with(session.is_running(), !menu.is_empty());
                 screen::fit(&self.question_head(q, width, layers), width)
             }
             _ => Vec::new(),
@@ -507,7 +507,7 @@ impl Ui {
         let table = self.menu_table(&menu, picked, regions.menu.width as usize);
         // The picked row on the input's band, the menu's width: a bar the eye
         // finds at once, where a mark in its text alone was not enough. Only
-        // a row enter takes wears it; one tab alone takes shows by its name.
+        // a row enter takes wears it; one session alone takes shows by its name.
         let moved = self.list.picked.is_some();
         let cursor = (menu.get(picked))
             .filter(|e| e.taken_by_enter(moved))
@@ -1141,7 +1141,7 @@ impl Ui {
         (out.rows, targets, out.ids)
     }
 
-    // `judge #3 · tests failed, now what? · space mark · tab take …`: who
+    // `judge #3 · tests failed, now what? · space mark · session take …`: who
     // asks only when it is an execution, apart from the turn; then the keys that do
     // each thing with `layers` up, as many as fit beside the question in
     // `width`, the ones nobody would guess first.

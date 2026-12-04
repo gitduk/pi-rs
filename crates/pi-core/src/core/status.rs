@@ -9,18 +9,18 @@ use pi_store::icons;
 use pi_store::listing::{Listing, Row};
 
 impl Core {
-    /// What `/status` shows: what the lane runs on, what it holds and has
+    /// What `/status` shows: what the session runs on, what it holds and has
     /// spent, how far it may reach, and where it keeps its records.
     pub(super) fn status(&self) -> Listing {
-        let lane = self.lane();
-        let resolved = lane.resolved();
-        let spec = lane.agent().spec();
-        let root = lane.root();
+        let session = self.session();
+        let resolved = session.resolved();
+        let spec = session.agent().spec();
+        let root = session.root();
         let sep = icons::PART_SEP;
         let mut rows = Vec::new();
 
         let effort = match spec.accepts_effort {
-            true => lane.agent().brief.effort.name(),
+            true => session.agent().brief.effort.name(),
             false => "unsupported",
         };
         rows.push(Row::new([
@@ -49,7 +49,7 @@ impl Core {
             }
         }
         // Filed under the reply it cut; gathered here for the whole run.
-        let tally = lane.tally();
+        let tally = session.tally();
         if !tally.gaps().is_empty() {
             rows.push(Row::new([
                 "incomplete reply".into(),
@@ -70,7 +70,7 @@ impl Core {
         }
         // Left out until something has been spent: a session nothing has been
         // asked of yet has no figure, and a row of dashes is not one.
-        let spent = lane.spent();
+        let spent = session.spent();
         if spent != Totals::default() {
             rows.push(Row::new(["spent".into(), pi_store::text::spent(&spent)]));
         }
@@ -78,9 +78,9 @@ impl Core {
         let tier = format!("{:?}", resolved.ceiling).to_lowercase();
         rows.push(Row::new(["tier", &tier]));
         rows.push(Row::new(["workspace".into(), home_relative(root)]));
-        let extra = lane.workspace().write_roots();
+        let extra = session.workspace().write_roots();
         if tool::Tier::Write.under(resolved.ceiling)
-            && lane.workspace().fenced()
+            && session.workspace().fenced()
             && !extra.is_empty()
         {
             let extra: Vec<_> = extra.iter().map(|p| short(p, root)).collect();
@@ -100,17 +100,17 @@ impl Core {
             rows.push(Row::new(["mcp".into(), servers.join(", ")]));
         }
 
-        let session = Row::new([
+        let row = Row::new([
             "session".into(),
             format!(
                 "{} · {}",
-                lane.id(),
-                short(&self.store.path_of(root, lane.id()).path, root)
+                session.id(),
+                short(&self.store.path_of(root, session.id()).path, root)
             ),
         ]);
-        rows.push(match lane.unsaved() {
-            Some(why) => session.noting(format!("not saved: {why}")),
-            None => session,
+        rows.push(match session.unsaved() {
+            Some(why) => row.noting(format!("not saved: {why}")),
+            None => row,
         });
         if let Some(path) = diagnostics::path() {
             let row = Row::new(["diagnostics".into(), short(&path, root)]);

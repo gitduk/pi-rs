@@ -168,9 +168,9 @@ mod tests {
             });
             let mut agent =
                 agent::Agent::new(transport.clone(), crate::core::tests::test_spec("m"));
-            super::super::lane::arm(
+            super::super::session::arm(
                 &mut agent,
-                super::super::lane::a_resolved(""),
+                super::super::session::a_resolved(""),
                 super::super::archive::nowhere(),
                 agent::Retry::default(),
                 None,

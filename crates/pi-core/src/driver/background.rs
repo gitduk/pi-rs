@@ -388,7 +388,7 @@ impl Inner {
 
 struct Item {
     id: u64,
-    // The checkout it comes back to: one lane holds one.
+    // The checkout it comes back to: one session holds one.
     root: PathBuf,
     owner: Option<Owner>,
     invocation: Arc<Invocation>,
@@ -523,7 +523,7 @@ impl Item {
             (self.output.as_ref()).map(|peek| pi_store::text::last_line(&peek.latest()));
     }
 
-    // Stopped, with nothing left for the lane, and no way to start over:
+    // Stopped, with nothing left for the session, and no way to start over:
     // nothing here is anyone's any more.
     fn spent(&self) -> bool {
         !self.running() && self.waiting.is_empty() && self.rerun.is_none()
@@ -713,7 +713,7 @@ impl State {
     }
 
     /// Whether stopping it stops anything: a finished one's results only
-    /// wait for the lane, and stopping it would throw them away.
+    /// wait for the session, and stopping it would throw them away.
     pub fn stoppable(self) -> bool {
         self == State::Running
     }
@@ -738,7 +738,7 @@ impl Back {
     }
 }
 
-/// What a lane is sent when something it left comes back: the line to
+/// What a session is sent when something it left comes back: the line to
 /// submit and the note before it.
 #[derive(Clone)]
 pub struct Due {
@@ -827,17 +827,17 @@ impl Table {
     pub(crate) fn bind_inputs(
         &self,
         root: PathBuf,
-        lane: u64,
+        token: u64,
         messages: crate::execution::messages::Messages,
         queue: crate::execution::queue::Queue,
     ) -> Arc<crate::execution::ingress::Ingress> {
-        let session = messages.session();
+        let id = messages.session();
         let ingress = Arc::new(crate::execution::ingress::Ingress::new(
-            root, lane, messages, queue,
+            root, token, messages, queue,
         ));
         let mut inner = self.lock();
         inner.inputs.retain(|_, input| input.strong_count() > 0);
-        inner.inputs.insert(session, Arc::downgrade(&ingress));
+        inner.inputs.insert(id, Arc::downgrade(&ingress));
         ingress
     }
 
@@ -871,7 +871,7 @@ impl Table {
         self.changed.notify_one();
     }
 
-    /// Whether a running execution of `root` claimed its turns: a lane that
+    /// Whether a running execution of `root` claimed its turns: a session that
     /// ends meanwhile is not done.
     pub fn driving(&self, root: &Path) -> bool {
         self.driving_selected(root, Delivery::Checkout)
@@ -1509,7 +1509,7 @@ impl Table {
     /// started over through `rerun`. Ids given out later come after it.
     pub fn revive(&self, mut execution: Carried, rerun: Rerun) {
         let mut inner = self.lock();
-        // Lanes reopened from different pis can bring the same id.
+        // Sessions reopened from different pis can bring the same id.
         if inner.items.iter().any(|i| i.id == execution.id) {
             inner.next_id += 1;
             execution.id = inner.next_id;
@@ -2984,7 +2984,7 @@ mod tests {
         );
         assert_eq!(queue.lock().len(), 1, "a retry has no second execution");
         let queued = queue.pop_front().unwrap();
-        assert_eq!(queued.request.lane, 17);
+        assert_eq!(queued.request.session, 17);
         assert_eq!(
             queued.request.origin,
             crate::driver::Origin::Message(execution.id())
@@ -3481,7 +3481,7 @@ with open("frames", "w") as frames:
         );
     }
 
-    // What the lane is handed once the checkout's command has ended. Polled,
+    // What the session is handed once the checkout's command has ended. Polled,
     // since nothing in a run waits on one command to finish.
     async fn said_by(table: &Table, root: &Path) -> String {
         let deadline = Instant::now() + std::time::Duration::from_secs(5);
@@ -3982,7 +3982,7 @@ with open("frames", "w") as frames:
         assert!(table.background(&root).is_empty());
     }
 
-    // A command that outruns its lane keeps what fits and says what it lost.
+    // A command that outruns its session keeps what fits and says what it lost.
     #[tokio::test]
     async fn results_past_the_cap_are_counted_not_kept() {
         let table = Arc::new(Table::default());
@@ -4223,7 +4223,7 @@ with open("frames", "w") as frames:
         assert_eq!(rx.recv().await, Some(execution.id()));
         assert!(start(&new, &root, "next").id() > execution.id());
 
-        // Another lane's pi gave out the same id: this one takes a free one.
+        // Another session's pi gave out the same id: this one takes a free one.
         new.revive(carried[0].clone(), Arc::new(|_, _| Ok(())));
         let ids: Vec<_> = new.background(&root).iter().map(|j| j.id).collect();
         let unique: std::collections::HashSet<_> = ids.iter().collect();

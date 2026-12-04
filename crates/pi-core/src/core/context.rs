@@ -15,7 +15,7 @@ const ESTIMATES: &str =
 impl Core {
     /// Names from the resolved prompt, including replacements and loaded files.
     pub fn prompt_blocks(&self) -> Vec<Choice> {
-        self.lane()
+        self.session()
             .resolved()
             .prompt_blocks
             .iter()
@@ -28,19 +28,18 @@ impl Core {
 
     pub(super) fn context(&self, args: &str) -> Listing {
         let name = args.trim();
-        let lane = self.lane();
+        let session = self.session();
         if !name.is_empty() && name.bytes().all(|byte| byte.is_ascii_digit()) {
-            return match lane.session() {
-                Some(session) => {
-                    messages::listing(&session.context_view(), lane.agent().spec(), name)
-                }
+            return match session.session() {
+                Some(chat) => messages::listing(&chat.context_view(), session.agent().spec(), name),
                 None => Listing::say([
                     "Message details are unavailable during a run. Try again after it finishes.",
                 ]),
             };
         }
         if !name.is_empty() {
-            let items = context::items(&self.prompt_blocks(), Some(&lane.agent().brief.registry));
+            let items =
+                context::items(&self.prompt_blocks(), Some(&session.agent().brief.registry));
             return match items.iter().find(|item| item.choice.name == name) {
                 Some(item) => details::listing(self, &item.target),
                 None => Listing::say([
@@ -49,7 +48,7 @@ impl Core {
                 ]),
             };
         }
-        let mut rows = overview::rows(lane);
+        let mut rows = overview::rows(session);
         rows.push(Row::new([""]));
         rows.push(
             Row::new(["Estimated tokens · % of full window · /context <name> for details"])

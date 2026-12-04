@@ -48,7 +48,7 @@ pub async fn flush() {
 }
 
 /// The hooks a config declares for a workspace, not yet told where their
-/// questions go: that is known only once a lane is armed.
+/// questions go: that is known only once a session is armed.
 #[derive(Clone, Default)]
 pub struct Declared(Option<(Vec<Hook>, tool::Workspace)>);
 

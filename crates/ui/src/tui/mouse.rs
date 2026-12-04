@@ -154,27 +154,31 @@ impl Ui {
         )
     }
 
-    fn tab_hit_at(&self, col: u16, row: u16) -> Option<(&super::statusline::TabHit, usize)> {
+    fn session_hit_at(
+        &self,
+        col: u16,
+        row: u16,
+    ) -> Option<(&super::statusline::SessionHit, usize)> {
         if self.over_menu(row) {
             return None;
         }
-        self.tab_hits.iter().find_map(|hit| {
+        self.session_hits.iter().find_map(|hit| {
             let (_, c) = self.statusline_col(hit.place, hit.row, &hit.strip, col, row)?;
             Some((hit, c))
         })
     }
 
-    /// Open lane index under screen cell (`col`, `row`), if inside the tab strip.
-    pub(super) fn tab_at(&self, col: u16, row: u16) -> Option<usize> {
-        let (hit, c) = self.tab_hit_at(col, row)?;
-        hit.tabs
+    /// Open session index under screen cell (`col`, `row`), if inside the session strip.
+    pub(super) fn session_at(&self, col: u16, row: u16) -> Option<usize> {
+        let (hit, c) = self.session_hit_at(col, row)?;
+        hit.sessions
             .iter()
-            .find_map(|(lane, cols)| cols.contains(&c).then_some(*lane))
+            .find_map(|(session, cols)| cols.contains(&c).then_some(*session))
     }
 
-    /// Whether (`col`, `row`) hovers over the statusline tab strip.
-    pub(super) fn tab_strip_at(&self, col: u16, row: u16) -> bool {
-        self.tab_hit_at(col, row).is_some()
+    /// Whether (`col`, `row`) hovers over the statusline session strip.
+    pub(super) fn session_strip_at(&self, col: u16, row: u16) -> bool {
+        self.session_hit_at(col, row).is_some()
     }
 
     /// Whether (`col`, `row`) is on the statusline `jobs` badge.
@@ -545,7 +549,7 @@ impl Ui {
             .as_ref()
             .filter(|border| border.width() < width)
             .map_or(0, |b| pi_store::text::width(&screen::plain(b)));
-        // Read off the rows as laid, tabs as spaces and escapes gone, so the
+        // Read off the rows as laid, sessions as spaces and escapes gone, so the
         // columns counted and the text taken are the same characters.
         let drawn: Vec<String> = (screen::wrap(border.as_ref(), &line, width).iter())
             .map(|r| select::cols(&screen::plain(r), lead, usize::MAX))

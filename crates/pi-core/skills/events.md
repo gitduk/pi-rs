@@ -255,8 +255,8 @@ execution's row. `reply`,
 ## Lifecycle
 
 - `send` opens a turn; over `fd 3` with an `id`, its reply is how that turn ended.
-- `more:true` holds the checkout open between turns: its tab reads working and
-  the lane waits for this script's next line. It dies with the process.
+- `more:true` holds the checkout open between turns: its session reads working and
+  the session waits for this script's next line. It dies with the process.
 - Nothing is retried across a host restart: resend with the same `id` (from a
   `service` with `client`) or `(source, key)` (on `event`), and resume `listen`
   from the saved cursor.

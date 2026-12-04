@@ -14,7 +14,7 @@ use crate::statusline::Field;
 #[serde(transparent)]
 pub struct Parts(pub Vec<Field>);
 
-// Only the names a status line can draw: a layout-only field — `tabs`, `flash`
+// Only the names a status line can draw: a layout-only field — `sessions`, `flash`
 // — would be accepted here and then silently dropped at draw time.
 impl<'de> Deserialize<'de> for Parts {
     fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {

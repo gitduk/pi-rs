@@ -10,7 +10,7 @@ use crate::tui::{Asked, Tui, Wake};
 
 fn bridge(tui: &Tui) -> (Arc<dyn RunHandle>, ::execution::channel::Receiver) {
     let execution = pi_core::driver::background::Commands::new(tui.drivers.background()).start(
-        tui.core.lane().root().to_path_buf().into(),
+        tui.core.session().root().to_path_buf().into(),
         ::execution::background::Invocation::shell("bridge"),
         Default::default(),
     );
@@ -46,7 +46,7 @@ fn response(rx: &mut ::execution::channel::Receiver) -> (u64, Response) {
 async fn remote_commands_return_the_same_content_that_the_local_surface_displays() {
     let dir = tempfile::tempdir().unwrap();
     let mut tui = surface(dir.path());
-    tui.core.lane_mut().finish();
+    tui.core.session_mut().finish();
     let pi_core::input::Step::Handled(rows) = tui.core.dispatch(pi_core::input::Intent::Builtin(
         pi_core::input::Builtin::Status,
     )) else {
@@ -68,7 +68,7 @@ async fn remote_commands_return_the_same_content_that_the_local_surface_displays
         )
     );
     assert!(rx.try_recv().is_err());
-    assert!(!tui.core.lane().is_running());
+    assert!(!tui.core.session().is_running());
 
     submit(&mut tui, execution.as_ref(), "/there-is-no-such-command").await;
     let (id, _) = response(&mut rx);
@@ -79,7 +79,7 @@ async fn remote_commands_return_the_same_content_that_the_local_surface_displays
     assert_eq!(outcome, Outcome::Done);
     assert!(text.contains("unknown command"));
     assert!(
-        !tui.core.lane().is_running(),
+        !tui.core.session().is_running(),
         "a typo never becomes a model prompt"
     );
 }
@@ -96,8 +96,8 @@ async fn context_inspection_is_read_only_and_available_during_a_run() {
         },
     )]);
     let expected = session.context();
-    tui.core.lane_mut().return_session(session);
-    tui.core.lane_mut().finish();
+    tui.core.session_mut().return_session(session);
+    tui.core.session_mut().finish();
     let (execution, mut rx) = bridge(&tui);
     for (command, contains) in [
         ("/status", "session"),
@@ -114,12 +114,12 @@ async fn context_inspection_is_read_only_and_available_during_a_run() {
         };
         assert_eq!(outcome, Outcome::Done);
         assert!(text.contains(contains), "{command}: {text}");
-        assert_eq!(tui.core.lane().session().unwrap().context(), expected);
-        assert!(!tui.core.lane().is_running());
+        assert_eq!(tui.core.session().session().unwrap().context(), expected);
+        assert!(!tui.core.session().is_running());
     }
-    let session = tui.core.lane_mut().take_session().unwrap();
+    let session = tui.core.session_mut().take_session().unwrap();
     tui.core
-        .lane_mut()
+        .session_mut()
         .begin(tokio_util::sync::CancellationToken::new());
     for (command, contains) in [
         ("/status", "session"),
@@ -132,10 +132,10 @@ async fn context_inspection_is_read_only_and_available_during_a_run() {
             panic!("inspection completes while running")
         };
         assert!(text.contains(contains), "{command}: {text}");
-        assert!(tui.core.lane().is_running());
+        assert!(tui.core.session().is_running());
     }
-    tui.core.lane_mut().return_session(session);
-    tui.core.lane_mut().finish();
+    tui.core.session_mut().return_session(session);
+    tui.core.session_mut().finish();
 }
 
 #[tokio::test]
@@ -144,10 +144,10 @@ async fn a_status_request_and_a_refused_compact_do_not_end_the_running_models_re
     let mut tui = surface(dir.path());
     let (execution, mut rx) = bridge(&tui);
     execution.channel().follow();
-    let request = Request::new(Origin::Typed, tui.core.lane().token());
+    let request = Request::new(Origin::Typed, tui.core.session().token());
     tui.drivers.started(request, true);
     tui.drivers.observe(
-        request.lane,
+        request.session,
         dir.path(),
         &agent::Event::TurnStart { turn: 1 },
     );
@@ -172,15 +172,15 @@ async fn a_status_request_and_a_refused_compact_do_not_end_the_running_models_re
             assert_eq!(outcome, Outcome::Done);
             assert!(!text.is_empty());
         }
-        assert!(tui.core.lane().is_running());
+        assert!(tui.core.session().is_running());
         assert!(rx.try_recv().is_err());
     }
     tui.drivers.observe(
-        request.lane,
+        request.session,
         dir.path(),
         &agent::Event::TextDelta("the model's answer".into()),
     );
-    tui.drivers.turn_ended(request.lane, &Ended::Done);
+    tui.drivers.turn_ended(request.session, &Ended::Done);
     assert_eq!(
         response(&mut rx),
         (
@@ -198,9 +198,9 @@ async fn a_compact_with_nothing_to_shrink_still_finishes_its_request() {
     let dir = tempfile::tempdir().unwrap();
     let mut tui = surface(dir.path());
     tui.core
-        .lane_mut()
+        .session_mut()
         .return_session(agent::session::Session::default());
-    tui.core.lane_mut().finish();
+    tui.core.session_mut().finish();
     let (execution, mut rx) = bridge(&tui);
     submit(&mut tui, execution.as_ref(), "/compact").await;
     let (id, event) = response(&mut rx);
@@ -219,21 +219,21 @@ async fn a_compact_with_nothing_to_shrink_still_finishes_its_request() {
     };
     assert_eq!(finished, id);
     assert!(text.contains("nothing to compact"));
-    assert!(!tui.core.lane().is_running());
+    assert!(!tui.core.session().is_running());
     assert!(rx.try_recv().is_err());
 }
 
 #[tokio::test]
-async fn compact_failure_cancellation_and_success_survive_a_lane_switch() {
+async fn compact_failure_cancellation_and_success_survive_a_session_switch() {
     for outcome in [0, 1, 2] {
         let dir = tempfile::tempdir().unwrap();
         let other = tempfile::tempdir().unwrap();
         let mut tui = surface(dir.path());
         let (execution, mut rx) = bridge(&tui);
-        let request = Request::new(Origin::Input(execution.id()), tui.core.lane().token());
+        let request = Request::new(Origin::Input(execution.id()), tui.core.session().token());
         tui.drivers.started(request, false);
         assert_eq!(response(&mut rx), (request.id, Response::Started));
-        switch_to(&mut tui, running_lane(other.path()));
+        switch_to(&mut tui, running_session(other.path()));
         let (report, ran) = match outcome {
             0 => (None, None),
             1 => (
@@ -278,7 +278,10 @@ async fn compact_failure_cancellation_and_success_survive_a_lane_switch() {
             (_, ended) => panic!("unexpected outcome: {ended:?}"),
         }
         assert!(rx.try_recv().is_err());
-        assert!(tui.core.lane().is_running(), "the other lane was untouched");
+        assert!(
+            tui.core.session().is_running(),
+            "the other session was untouched"
+        );
     }
 }
 
@@ -294,7 +297,7 @@ async fn command_reply_text_does_not_determine_whether_the_operation_stopped() {
             let dir = tempfile::tempdir().unwrap();
             let mut tui = surface(dir.path());
             let (execution, mut rx) = bridge(&tui);
-            let request = Request::new(Origin::Input(execution.id()), tui.core.lane().token());
+            let request = Request::new(Origin::Input(execution.id()), tui.core.session().token());
             tui.drivers.started(request, false);
             assert_eq!(response(&mut rx), (request.id, Response::Started));
             let expected = Response::Finished {
@@ -332,7 +335,7 @@ async fn diagnostic_notices_and_empty_completions_have_no_reply_content() {
         let dir = tempfile::tempdir().unwrap();
         let mut tui = surface(dir.path());
         let (execution, mut rx) = bridge(&tui);
-        let request = Request::new(Origin::Input(execution.id()), tui.core.lane().token());
+        let request = Request::new(Origin::Input(execution.id()), tui.core.session().token());
         tui.drivers.started(request, false);
         response(&mut rx);
         tui.complete(
@@ -357,12 +360,12 @@ async fn diagnostic_notices_and_empty_completions_have_no_reply_content() {
 async fn named_tool_failure_separates_diagnostics_before_any_rendering() {
     let dir = tempfile::tempdir().unwrap();
     let tui = surface(dir.path());
-    let request = Request::new(Origin::Typed, tui.core.lane().token());
+    let request = Request::new(Origin::Typed, tui.core.session().token());
     let completion = pi_core::execution::tool(
         request,
         pi_tools::builtin().get("read").unwrap(),
         serde_json::json!({"path": "missing.txt"}),
-        tui.core.lane().ctx().clone(),
+        tui.core.session().ctx().clone(),
     )
     .await;
     let Outcome::Failed(why) = completion.outcome else {
@@ -381,7 +384,7 @@ async fn bash_cancellation_and_refusal_do_not_become_reply_lines() {
         let dir = tempfile::tempdir().unwrap();
         let mut tui = surface(dir.path());
         let (execution, mut rx) = bridge(&tui);
-        let request = Request::new(Origin::Input(execution.id()), tui.core.lane().token());
+        let request = Request::new(Origin::Input(execution.id()), tui.core.session().token());
         tui.drivers.started(request, false);
         response(&mut rx);
         let (lines, ran, expected) = if refused {
@@ -419,7 +422,7 @@ async fn bash_cancellation_and_refusal_do_not_become_reply_lines() {
     let dir = tempfile::tempdir().unwrap();
     let mut tui = surface(dir.path());
     let (execution, mut rx) = bridge(&tui);
-    let request = Request::new(Origin::Input(execution.id()), tui.core.lane().token());
+    let request = Request::new(Origin::Input(execution.id()), tui.core.session().token());
     tui.drivers.started(request, false);
     response(&mut rx);
     let cancel = tokio_util::sync::CancellationToken::new();
@@ -427,7 +430,7 @@ async fn bash_cancellation_and_refusal_do_not_become_reply_lines() {
     let done = pi_core::execution::bash(
         request,
         agent::session::Session::default(),
-        tui.core.lane().ctx_for(cancel),
+        tui.core.session().ctx_for(cancel),
         "printf should-not-run".into(),
         pi_tools::bash::Bash::foreground(),
     )
@@ -460,7 +463,7 @@ async fn background_results_remain_model_input_while_remote_commands_are_admitte
         .take_ready_results(dir.path())
         .expect("the result was left for the model");
     assert!(due.line.ends_with("/compact"));
-    assert!(tui.core.lane().is_running());
+    assert!(tui.core.session().is_running());
 }
 
 #[tokio::test]
@@ -468,9 +471,9 @@ async fn a_script_line_cannot_run_shell_commands() {
     let dir = tempfile::tempdir().unwrap();
     let mut tui = surface(dir.path());
     tui.core
-        .lane_mut()
+        .session_mut()
         .return_session(agent::session::Session::default());
-    tui.core.lane_mut().finish();
+    tui.core.session_mut().finish();
     let (execution, mut rx) = bridge(&tui);
     submit(&mut tui, execution.as_ref(), "!printf 'exit 3'; exit 3").await;
     let (_, event) = response(&mut rx);
@@ -492,12 +495,12 @@ async fn moving_from_prompt_fetch_to_model_execution_begins_and_ends_only_once()
     let mut tui = surface(dir.path());
     let (execution, mut rx) = bridge(&tui);
     execution.channel().follow();
-    let request = Request::new(Origin::Input(execution.id()), tui.core.lane().token());
+    let request = Request::new(Origin::Input(execution.id()), tui.core.session().token());
     tui.drivers.started(request, false);
     assert_eq!(response(&mut rx), (request.id, Response::Started));
     tui.drivers.started(request, true);
     tui.drivers.observe(
-        request.lane,
+        request.session,
         dir.path(),
         &agent::Event::TurnStart { turn: 1 },
     );
@@ -506,11 +509,11 @@ async fn moving_from_prompt_fetch_to_model_execution_begins_and_ends_only_once()
         "fetching and executing belong to one operation"
     );
     tui.drivers.observe(
-        request.lane,
+        request.session,
         dir.path(),
         &agent::Event::TextDelta("done".into()),
     );
-    tui.drivers.turn_ended(request.lane, &Ended::Done);
+    tui.drivers.turn_ended(request.session, &Ended::Done);
     assert_eq!(
         response(&mut rx),
         (
@@ -537,7 +540,7 @@ async fn queued_prompts_and_shell_commands_keep_one_identity_until_completion() 
         let dir = tempfile::tempdir().unwrap();
         let mut tui = surface(dir.path());
         tui.core
-            .lane_mut()
+            .session_mut()
             .return_session(agent::session::Session::default());
         let (execution, mut rx) = bridge(&tui);
         execution.channel().follow();
@@ -549,12 +552,12 @@ async fn queued_prompts_and_shell_commands_keep_one_identity_until_completion() 
             "the queued operation has not started"
         );
         assert!(!tui.core.runtime_busy(), "no task was spawned");
-        let queued = crate::tui::front_view(&mut tui.views, tui.core.lane())
+        let queued = crate::tui::front_view(&mut tui.views, tui.core.session())
             .queued
             .pop_front()
             .unwrap();
         assert_eq!(queued.request.id, id);
-        tui.core.lane_mut().finish();
+        tui.core.session_mut().finish();
         let (replies, _inb) = crate::tui::run::Replies::channels();
         assert!(!tui.resume_queued(queued, &replies).await);
         if line.starts_with('!') {
@@ -593,11 +596,11 @@ async fn a_queued_input_that_cannot_start_still_finishes_with_its_original_ident
     submit(&mut tui, execution.as_ref(), "a prompt").await;
     let (id, event) = response(&mut rx);
     assert_eq!(event, Response::Queued);
-    let queued = crate::tui::front_view(&mut tui.views, tui.core.lane())
+    let queued = crate::tui::front_view(&mut tui.views, tui.core.session())
         .queued
         .pop_front()
         .unwrap();
-    tui.core.lane_mut().finish();
+    tui.core.session_mut().finish();
     let (replies, _inb) = crate::tui::run::Replies::channels();
     assert!(!tui.resume_queued(queued, &replies).await);
     assert_eq!(response(&mut rx), (id, Response::Started));
@@ -633,8 +636,8 @@ async fn recalling_queued_inputs_finishes_them_without_stopping_the_active_run()
     }
     tui.ui.editor.set_line("draft");
     let asked = tui.ui.key(
-        tui.core.lane(),
-        crate::tui::front_view(&mut tui.views, tui.core.lane()),
+        tui.core.session(),
+        crate::tui::front_view(&mut tui.views, tui.core.session()),
         crate::tui::TermEvent::Key(KeyEvent::new(KeyCode::Up, KeyModifiers::NONE)),
         true,
     );
@@ -644,11 +647,11 @@ async fn recalling_queued_inputs_finishes_them_without_stopping_the_active_run()
     tui.carry(deed).await;
     assert_eq!(tui.ui.editor.text(), "first\n!true\ndraft");
     assert!(
-        crate::tui::front_view(&mut tui.views, tui.core.lane())
+        crate::tui::front_view(&mut tui.views, tui.core.session())
             .queued
             .is_empty()
     );
-    assert!(tui.core.lane().is_running());
+    assert!(tui.core.session().is_running());
     for id in ids {
         assert_eq!(
             response(&mut rx),
@@ -675,7 +678,7 @@ async fn shutdown_terminates_waiting_requests_before_stopping_their_bridge() {
     submit(&mut tui, execution.as_ref(), "!true").await;
     let (id, event) = response(&mut rx);
     assert_eq!(event, Response::Queued);
-    tui.core.lane_mut().finish();
+    tui.core.session_mut().finish();
     tui.settle_all("shutdown").await;
     assert_eq!(
         response(&mut rx),
@@ -689,14 +692,14 @@ async fn shutdown_terminates_waiting_requests_before_stopping_their_bridge() {
     );
     assert!(rx.try_recv().is_err());
     assert!(
-        crate::tui::front_view(&mut tui.views, tui.core.lane())
+        crate::tui::front_view(&mut tui.views, tui.core.session())
             .queued
             .is_empty()
     );
 }
 
 #[tokio::test]
-async fn removing_a_lane_terminates_its_queued_requests() {
+async fn removing_a_session_terminates_its_queued_requests() {
     let dir = tempfile::tempdir().unwrap();
     let other = tempfile::tempdir().unwrap();
     let mut tui = surface(dir.path());
@@ -709,19 +712,19 @@ async fn removing_a_lane_terminates_its_queued_requests() {
         Origin::Typed,
         Some("new direction".into()),
     );
-    let queue = crate::tui::front_view(&mut tui.views, tui.core.lane())
+    let queue = crate::tui::front_view(&mut tui.views, tui.core.session())
         .queued
         .clone();
     let pending: Vec<_> = queue.lock().iter().map(|q| q.request).collect();
     assert_eq!(pending.len(), 2);
-    switch_to(&mut tui, running_lane(other.path()));
-    let first = tui.core.lanes.at(0).token();
-    tui.core.lanes.take(first);
-    tui.core.lanes.show(0);
+    switch_to(&mut tui, running_session(other.path()));
+    let first = tui.core.sessions.at(0).token();
+    tui.core.sessions.take(first);
+    tui.core.sessions.show(0);
     let removed = crate::tui::view::prune_views(&tui.core, &mut tui.views);
     assert_eq!(
         removed, pending,
-        "both queues are cancelled with their lane"
+        "both queues are cancelled with their session"
     );
     assert!(queue.is_empty());
     for request in removed {
@@ -751,9 +754,9 @@ async fn remote_prompts_and_shell_commands_keep_their_own_async_response() {
         let dir = tempfile::tempdir().unwrap();
         let mut tui = surface(dir.path());
         tui.core
-            .lane_mut()
+            .session_mut()
             .return_session(agent::session::Session::default());
-        tui.core.lane_mut().finish();
+        tui.core.session_mut().finish();
         let (execution, mut rx) = bridge(&tui);
         execution.channel().follow();
         submit(&mut tui, execution.as_ref(), line).await;
@@ -780,7 +783,7 @@ async fn remote_prompts_and_shell_commands_keep_their_own_async_response() {
         if line.starts_with(' ') {
             let session = tui
                 .core
-                .lane()
+                .session()
                 .session()
                 .expect("the model returned its session");
             assert_eq!(session.last_prompt().unwrap().text, line);
@@ -796,6 +799,6 @@ async fn remote_prompts_and_shell_commands_keep_their_own_async_response() {
             rx.try_recv().is_err(),
             "following does not duplicate the input's own reply"
         );
-        assert!(!tui.core.lane().is_running());
+        assert!(!tui.core.session().is_running());
     }
 }

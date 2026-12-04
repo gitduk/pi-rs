@@ -1,7 +1,7 @@
 //! The state a session owns, and the verbs that move it: `Core` is the root
 //! — the store, config, commands, settings, open checkouts.
 //!
-//! Each verb lives with its state — see `settings.rs`, `lane.rs`,
+//! Each verb lives with its state — see `settings.rs`, `session.rs`,
 //! `status.rs`, `meter.rs`, `bash.rs`, `driver/`.
 
 pub mod archive;
@@ -14,8 +14,6 @@ pub mod dial;
 pub mod environment;
 pub mod hooks;
 pub mod instructions;
-pub mod lane;
-pub mod lanes;
 pub mod mask;
 pub mod mcp;
 pub mod memory;
@@ -27,6 +25,8 @@ pub mod prompt;
 pub mod question;
 pub mod resolve;
 pub mod saves;
+pub mod session;
+pub mod sessions;
 pub mod settings;
 pub mod shells;
 mod skill_paths;
@@ -38,7 +38,7 @@ pub mod tools;
 pub mod update;
 pub mod worktree;
 
-use crate::core::lane::Lane;
+use crate::core::session::Session;
 use crate::input::commands::{Command, help, with_prompts};
 use crate::input::{Builtin, Intent, Step, notice, step_for};
 use pi_store::config;
@@ -46,10 +46,10 @@ use pi_store::listing::Listing;
 use pi_store::session::Store;
 use pi_store::settings::Settings;
 
-/// What the next pi is started with: every lane as `(root, filed session)`
+/// What the next pi is started with: every session as `(root, filed session)`
 /// in order, `front` in front, with the flags in force now (`/effort` moves one).
 pub struct Restart {
-    pub lanes: Vec<(std::path::PathBuf, Option<String>)>,
+    pub sessions: Vec<(std::path::PathBuf, Option<String>)>,
     pub front: usize,
     pub flags: Vec<String>,
 }
@@ -89,12 +89,12 @@ pub struct Core {
     pub pinned: crate::args::Pinned,
     /// Every checkout open in this run, in the order they were opened, and
     /// which of them is in front. One value: apart, the two can disagree.
-    pub lanes: lanes::Lanes,
+    pub sessions: sessions::Sessions,
     /// Where calls that outlive their turn are kept, when a surface serves
     /// them; a run with nothing to come back to keeps no executions.
     pub executions: Option<std::sync::Arc<crate::driver::background::Table>>,
-    /// Services the surface armed: each lane's session gets a socket its
-    /// services connect to. `None` keeps every lane unbound.
+    /// Services the surface armed: each session's session gets a socket its
+    /// services connect to. `None` keeps every session unbound.
     pub services: Option<std::sync::Arc<crate::driver::services::Services>>,
     /// Whether this run's session outlives it: a row nobody can come back to
     /// is not worth naming.
@@ -102,7 +102,7 @@ pub struct Core {
     /// Words the surface answers itself, listed beside the built-ins: each
     /// comes back as [`Step::Surface`]. Every resolve is handed them.
     pub surface: &'static [Command],
-    /// Checkouts a removal has claimed until the surface lands it: no lane
+    /// Checkouts a removal has claimed until the surface lands it: no session
     /// may open one while its directory is going.
     pub removals: Vec<crate::input::Target>,
     /// What `git worktree list` last said, and the repository it said it of: a
@@ -113,38 +113,38 @@ pub struct Core {
 
 impl Core {
     pub fn config(&self) -> &std::sync::Arc<config::Config> {
-        &self.lane().environment().config
+        &self.session().environment().config
     }
     #[cfg(any(test, feature = "testing"))]
     pub fn config_mut(&mut self) -> &mut std::sync::Arc<config::Config> {
-        &mut self.lane_mut().environment_mut().config
+        &mut self.session_mut().environment_mut().config
     }
     pub fn settings(&self) -> &Settings {
-        &self.lane().environment().settings
+        &self.session().environment().settings
     }
     pub fn commands(&self) -> &std::sync::Arc<Vec<Command>> {
-        &self.lane().environment().commands
+        &self.session().environment().commands
     }
     pub fn mcp(&self) -> &mcp::Live {
-        &self.lane().environment().mcp
+        &self.session().environment().mcp
     }
 
-    // Put the lane in front's command table in force: a skill belongs to one
+    // Put the session in front's command table in force: a skill belongs to one
     // tree, not another.
     fn in_force(&mut self) {
-        self.in_force_at(self.lanes.front());
+        self.in_force_at(self.sessions.front());
     }
 
     fn in_force_at(&mut self, at: usize) {
-        let lane = self.lanes.at_mut(at);
-        let table = lane.resolved().commands.clone();
-        let environment = lane.environment_mut();
+        let session = self.sessions.at_mut(at);
+        let table = session.resolved().commands.clone();
+        let environment = session.environment_mut();
         environment.prompts_seen = environment.mcp.generation();
         environment.commands = with_prompts(table, environment.mcp.prompts());
     }
 
     pub fn refresh_prompts(&mut self) -> bool {
-        if self.mcp().generation() == self.lane().environment().prompts_seen {
+        if self.mcp().generation() == self.session().environment().prompts_seen {
             return false;
         }
         self.in_force();
@@ -152,35 +152,36 @@ impl Core {
     }
 
     fn model_config_changed_at(&self, at: usize) -> bool {
-        let lane = &self.lanes[at];
-        lane.resolved().catalog_generation != self.catalog.generation()
-            || lane.environment().settings.project() != config::project_file(lane.root()).as_deref()
+        let session = &self.sessions[at];
+        session.resolved().catalog_generation != self.catalog.generation()
+            || session.environment().settings.project()
+                != config::project_file(session.root()).as_deref()
     }
 
     pub fn refresh_model_config(&mut self) -> Option<Vec<String>> {
-        let at = self.lanes.front();
+        let at = self.sessions.front();
         self.model_config_changed_at(at)
             .then(|| self.refresh_config_at(at))
             .flatten()
     }
 
     pub fn refresh_config(&mut self) -> Option<Vec<String>> {
-        self.refresh_config_at(self.lanes.front())
+        self.refresh_config_at(self.sessions.front())
     }
 
     pub(crate) fn refresh_config_at(&mut self, at: usize) -> Option<Vec<String>> {
-        let lane = &self.lanes[at];
-        let now = resolve::watched(&self.pinned, lane.root());
-        let was = &lane.resolved().watched;
-        let token = lane.token();
+        let session = &self.sessions[at];
+        let now = resolve::watched(&self.pinned, session.root());
+        let was = &session.resolved().watched;
+        let token = session.token();
         let files_changed = &now != was;
         let model_config_changed = self.model_config_changed_at(at);
         if (!files_changed && !model_config_changed)
-            || lane.environment().refused.as_ref() == Some(&now)
+            || session.environment().refused.as_ref() == Some(&now)
         {
             return None;
         }
-        let root = lane.root().to_path_buf();
+        let root = session.root().to_path_buf();
         let moved: Vec<String> = now
             .iter()
             .filter(|s| !was.contains(s))
@@ -188,30 +189,30 @@ impl Core {
             .map(|(path, ..)| crate::core::instructions::short(path, &root))
             .collect();
         let reloaded = self.try_reload_at(at);
-        tracing::info!(target: "pi::session", lane=token, moved=%moved.join(", "), model_config_changed, refused=reloaded.as_ref().err().map(String::as_str), "workspace config checked");
+        tracing::info!(target: "pi::session", session=token, moved=%moved.join(", "), model_config_changed, refused=reloaded.as_ref().err().map(String::as_str), "workspace config checked");
         match reloaded {
             Ok(mut said) => {
-                self.lanes.at_mut(at).environment_mut().refused = None;
+                self.sessions.at_mut(at).environment_mut().refused = None;
                 if files_changed {
                     said.insert(0, format!("reloaded — {}", moved.join(", ")));
                 }
                 Some(said)
             }
             Err(why) => {
-                self.lanes.at_mut(at).environment_mut().refused = Some(now);
+                self.sessions.at_mut(at).environment_mut().refused = Some(now);
                 Some(vec![why])
             }
         }
     }
 
-    /// Give each lane the skill commands its shelf now holds. `Some` when the
+    /// Give each session the skill commands its shelf now holds. `Some` when the
     /// table in force changed, with what is worth saying about the new skills;
     /// cheap when nothing did: one look at the directory, no parsing.
     pub fn refresh_skills(&mut self) -> Option<Vec<String>> {
         let mut moved = false;
         let mut said = Vec::new();
-        for lane in self.lanes.all_mut() {
-            let resolved = lane.resolved();
+        for session in self.sessions.all_mut() {
+            let resolved = session.resolved();
             let Some(shelf) = &resolved.shelf else {
                 continue;
             };
@@ -234,7 +235,7 @@ impl Core {
                     .map(|p| format!("skill skipped — {p}")),
             );
             said.extend(notes);
-            lane.keep(std::sync::Arc::new(fresh));
+            session.keep(std::sync::Arc::new(fresh));
             moved = true;
         }
         if !moved {
@@ -247,21 +248,23 @@ impl Core {
         Some(said)
     }
 
-    /// The lane that holds the checkout at `root`, if one is open.
-    pub fn lane_at(&self, root: &std::path::Path) -> Option<usize> {
-        self.lanes.iter().position(|lane| lane.root() == root)
+    /// The session that holds the checkout at `root`, if one is open.
+    pub fn session_at(&self, root: &std::path::Path) -> Option<usize> {
+        self.sessions
+            .iter()
+            .position(|session| session.root() == root)
     }
 
-    /// Offer background controls through each lane's shell, writing into
-    /// `table`, which the surface serves; re-arm lanes already open.
+    /// Offer background controls through each session's shell, writing into
+    /// `table`, which the surface serves; re-arm sessions already open.
     pub fn enable_background(&mut self, table: std::sync::Arc<crate::driver::background::Table>) {
         self.executions = Some(table);
-        for at in 0..self.lanes.len() {
-            let lane = &self.lanes[at];
-            let retry = lane.resolved().retry;
-            let archive = self.archive(lane.root().to_path_buf());
-            let resolved = lane.resolved().clone();
-            self.lanes.at_mut(at).rearm(
+        for at in 0..self.sessions.len() {
+            let session = &self.sessions[at];
+            let retry = session.resolved().retry;
+            let archive = self.archive(session.root().to_path_buf());
+            let resolved = session.resolved().clone();
+            self.sessions.at_mut(at).rearm(
                 resolved,
                 archive,
                 retry,
@@ -272,21 +275,21 @@ impl Core {
         }
     }
 
-    /// Serve each lane's services from `services`, which the surface armed;
-    /// lanes already open bind their sessions' sockets from their inputs.
+    /// Serve each session's services from `services`, which the surface armed;
+    /// sessions already open bind their sessions' sockets from their inputs.
     pub fn enable_services(&mut self, services: std::sync::Arc<crate::driver::services::Services>) {
-        for lane in self.lanes.iter() {
-            if let Some(ingress) = lane.ingress() {
-                services.bind(lane.id(), ingress, lane.role());
+        for session in self.sessions.iter() {
+            if let Some(ingress) = session.ingress() {
+                services.bind(session.id(), ingress, session.role());
             }
         }
         self.services = Some(services);
     }
 
-    /// The checkout in front. Always one: `Lanes` keeps a lane in front even
+    /// The checkout in front. Always one: `Sessions` keeps a session in front even
     /// while others come and go.
-    pub fn lane(&self) -> &Lane {
-        self.lanes.ahead()
+    pub fn session(&self) -> &Session {
+        self.sessions.ahead()
     }
 
     // Children file their work in the checkout they started in.
@@ -294,86 +297,89 @@ impl Core {
         archive::Filed::armed(self.store.clone(), root)
     }
 
-    pub fn lane_mut(&mut self) -> &mut Lane {
-        self.lanes.ahead_mut()
+    pub fn session_mut(&mut self) -> &mut Session {
+        self.sessions.ahead_mut()
     }
 
-    /// Where the lane `token` names sits now; `None` once it is gone.
+    /// Where the session `token` names sits now; `None` once it is gone.
     pub fn position_of(&self, token: u64) -> Option<usize> {
-        self.lanes.position_of(token)
+        self.sessions.position_of(token)
     }
 }
 
 impl Core {
     /// What to start the installed pi with, or `None` while it would lose
-    /// something: it takes up every lane's transcript, in order, and nothing
+    /// something: it takes up every session's transcript, in order, and nothing
     /// else this one holds.
     pub fn restart(&self) -> Option<Restart> {
         crate::core::update::launcher()?;
         if self
-            .lanes
+            .sessions
             .iter()
-            .any(|lane| lane.is_running() || lane.unsaved().is_some())
+            .any(|session| session.is_running() || session.unsaved().is_some())
         {
             return None;
         }
         if let Some(executions) = &self.executions
-            && self.lanes.iter().any(|lane| executions.busy(lane.root()))
+            && self
+                .sessions
+                .iter()
+                .any(|session| executions.busy(session.root()))
         {
             return None;
         }
-        let lanes = (self.lanes.iter())
-            .map(|lane| {
-                let filed = self.store.filed(lane.root(), lane.id());
+        let sessions = (self.sessions.iter())
+            .map(|session| {
+                let filed = self.store.filed(session.root(), session.id());
                 (
-                    lane.root().to_path_buf(),
-                    filed.then(|| lane.id().to_string()),
+                    session.root().to_path_buf(),
+                    filed.then(|| session.id().to_string()),
                 )
             })
             .collect();
         Some(Restart {
-            lanes,
-            front: self.lanes.front(),
+            sessions,
+            front: self.sessions.front(),
             flags: self.pinned.args(),
         })
     }
 
-    /// Leave each saved lane's executions beside its transcript, for the pi that
-    /// opens that session next; an unsaved lane has nowhere to keep them.
+    /// Leave each saved session's executions beside its transcript, for the pi that
+    /// opens that session next; an unsaved session has nowhere to keep them.
     pub fn hand_over_background(&self) {
         let Some(table) = &self.executions else {
             return;
         };
-        for lane in self.lanes.all() {
+        for session in self.sessions.all() {
             let executions: Vec<_> = table
-                .carried(lane.root())
+                .carried(session.root())
                 .into_iter()
                 .filter(|item| {
                     item.owner
                         .as_ref()
-                        .is_none_or(|owner| owner.session == lane.id())
+                        .is_none_or(|owner| owner.session == session.id())
                 })
                 .collect();
-            if !self.store.filed(lane.root(), lane.id()) {
+            if !self.store.filed(session.root(), session.id()) {
                 if !executions.is_empty() {
-                    tracing::warn!(target: "pi::background", executions = executions.len(), session = lane.id(), "not carried: session never saved");
+                    tracing::warn!(target: "pi::background", executions = executions.len(), session = session.id(), "not carried: session never saved");
                 }
                 continue;
             }
-            let path = self.store.background_path(lane.root(), lane.id());
+            let path = self.store.background_path(session.root(), session.id());
             if let Err(e) = crate::driver::background::hand_over(&path, &executions) {
                 tracing::warn!(target: "pi::background", error = %e, path = %path.display(), executions = executions.len(), "not carried");
             }
         }
     }
 
-    /// List again the executions an earlier pi left with each lane's session.
+    /// List again the executions an earlier pi left with each session's session.
     pub fn revive_commands(&self) {
         let Some(table) = &self.executions else {
             return;
         };
-        for lane in self.lanes.all() {
-            let path = self.store.background_path(lane.root(), lane.id());
+        for session in self.sessions.all() {
+            let path = self.store.background_path(session.root(), session.id());
             let carried = match crate::driver::background::take_over(&path) {
                 Ok(carried) => carried,
                 Err(e) => {
@@ -383,11 +389,11 @@ impl Core {
             };
             for execution in carried {
                 // A session moved here from another checkout: its executions ran there.
-                if execution.root != lane.root() {
-                    tracing::warn!(target: "pi::background", execution = execution.id, root = %execution.root.display(), "no lane to carry it to");
+                if execution.root != session.root() {
+                    tracing::warn!(target: "pi::background", execution = execution.id, root = %execution.root.display(), "no session to carry it to");
                     continue;
                 }
-                let rerun = pi_tools::bash::rerun(execution.again.clone(), lane.ctx());
+                let rerun = pi_tools::bash::rerun(execution.again.clone(), session.ctx());
                 table.revive(execution, rerun);
             }
         }
@@ -416,7 +422,7 @@ impl Core {
                 match crate::input::commands::call_of(
                     &name,
                     &args,
-                    &self.lane().agent().brief.registry,
+                    &self.session().agent().brief.registry,
                 ) {
                     Ok(args) => Step::Tool { name, args },
                     Err(why) => Step::Notice(why),
@@ -424,7 +430,7 @@ impl Core {
             }
             Intent::Builtin(builtin) => self.builtin(builtin),
             Intent::Other { word, args } => {
-                let delivered = self.lane().session().map(delivered::names);
+                let delivered = self.session().session().map(delivered::names);
                 step_for(self.commands(), &word, &args, delivered.as_ref())
             }
         }
@@ -434,9 +440,10 @@ impl Core {
     fn builtin(&mut self, builtin: Builtin) -> Step {
         match builtin {
             Builtin::Quit => Step::Quit,
-            Builtin::Help => {
-                Step::Handled(help(self.commands(), &self.lane().agent().brief.registry))
-            }
+            Builtin::Help => Step::Handled(help(
+                self.commands(),
+                &self.session().agent().brief.registry,
+            )),
             Builtin::Status => Step::Handled(self.status()),
             Builtin::Mask => Step::Handled(mask::listing()),
             Builtin::Context(arg) => Step::Handled(self.context(&arg)),
@@ -465,17 +472,17 @@ impl Core {
             Builtin::RefreshModels => {
                 let config = self.config().clone();
                 self.catalog.refresh(&self.pinned, &config);
-                self.catalog.publish_status(self.lane().resolved());
+                self.catalog.publish_status(self.session().resolved());
                 Step::Handled(self.model_listing())
             }
             Builtin::Model(name) => Step::Notice(notice(self.switch(&name))),
             Builtin::Mv(dir) => match dir.trim() {
-                "" => Step::Handled(Listing::say([self.lane().root().display().to_string()])),
+                "" => Step::Handled(Listing::say([self.session().root().display().to_string()])),
                 dir => self.move_to(dir).unwrap_or_else(Step::Notice),
             },
             Builtin::Worktree(name) => self.worktree_step(&name),
-            Builtin::Tab(names) => self.tab_step(&names),
-            Builtin::CloseTab => self.close_tab().unwrap_or_else(Step::Notice),
+            Builtin::Session(names) => self.session_step(&names),
+            Builtin::CloseSession => self.close_session().unwrap_or_else(Step::Notice),
             Builtin::Edit(name) => self.edit(&name),
         }
     }
@@ -492,11 +499,11 @@ impl Core {
 
     fn name_step(&mut self, name: String) -> Step {
         let said = if name.is_empty() {
-            self.lane_mut().set_name(None);
-            format!("{} is unnamed again", self.lane().id())
+            self.session_mut().set_name(None);
+            format!("{} is unnamed again", self.session().id())
         } else {
-            let said = format!("{} is now “{name}”", self.lane().id());
-            self.lane_mut().set_name(Some(name));
+            let said = format!("{} is now “{name}”", self.session().id());
+            self.session_mut().set_name(Some(name));
             said
         };
         // `/resume` reads its row off the file, so the name has to land
@@ -507,21 +514,21 @@ impl Core {
         }
     }
 
-    // One tab per name, each filed as it opens: the name is what the tab is
+    // One session per name, each filed as it opens: the name is what the session is
     // called and the role `tell` reaches it by, so a team is started in one
     // line. Part of one name failing stops the run and says where.
-    fn tab_step(&mut self, names: &str) -> Step {
+    fn session_step(&mut self, names: &str) -> Step {
         let names: Vec<&str> = names.split_whitespace().collect();
         if names.is_empty() {
-            if let Err(why) = self.open_tab(None) {
+            if let Err(why) = self.open_named_session(None) {
                 return Step::Notice(why);
             }
-            return Step::Notice(notice(["new tab".to_string()]));
+            return Step::Notice(notice(["new session".to_string()]));
         }
         for (opened, name) in names.iter().enumerate() {
-            if let Err(why) = self.open_tab(Some(name)) {
+            if let Err(why) = self.open_named_session(Some(name)) {
                 return Step::Notice(notice([format!(
-                    "{opened} tab(s) opened before “{name}” failed: {why}"
+                    "{opened} session(s) opened before “{name}” failed: {why}"
                 )]));
             }
         }
@@ -542,11 +549,11 @@ impl Core {
         }
     }
 
-    // One place decides what the session in front plays: `/role` and `/tab`
+    // One place decides what the session in front plays: `/role` and `/session`
     // both go through here, and so does the socket the model is told about.
     fn grant_role(&mut self, role: Option<String>) {
-        let id = self.lane().id().to_string();
-        self.lane_mut().set_role(role.clone());
+        let id = self.session().id().to_string();
+        self.session_mut().set_role(role.clone());
         self.pinned.role = role.clone();
         if let Some(services) = &self.services {
             services.set_role(&id, role.as_deref());
@@ -558,7 +565,7 @@ impl Core {
     fn role_step(&mut self, role: String) -> Step {
         let role = role.trim();
         let role = (!role.is_empty()).then(|| role.to_string());
-        let id = self.lane().id().to_string();
+        let id = self.session().id().to_string();
         self.grant_role(role.clone());
         let said = match role {
             Some(role) => format!("{id} is now “{role}”"),
@@ -688,40 +695,40 @@ mod tests {
         );
     }
 
-    // `/role` names the tab it is given to and opens nothing; `/tab` opens a
-    // tab per name and gives each that name as its role.
+    // `/role` names the session it is given to and opens nothing; `/session` opens a
+    // session per name and gives each that name as its role.
     #[test]
-    fn a_role_lands_on_the_tab_it_was_given_to() {
+    fn a_role_lands_on_the_session_it_was_given_to() {
         let dir = tempfile::tempdir().unwrap();
         let transport = std::sync::Arc::new(Recording::default());
         let mut core = a_repl(dir.path(), transport, "model-a");
 
         core.builtin(Builtin::Role("coder".into()));
-        assert_eq!(core.lanes.all().len(), 1, "a role opens no tab");
-        assert_eq!(core.lane().role().as_deref(), Some("coder"));
+        assert_eq!(core.sessions.all().len(), 1, "a role opens no session");
+        assert_eq!(core.session().role().as_deref(), Some("coder"));
 
-        let before = core.lane().id().to_string();
-        core.builtin(Builtin::Tab("reviewer".into()));
-        assert_eq!(core.lanes.all().len(), 2, "each name opens a tab");
+        let before = core.session().id().to_string();
+        core.builtin(Builtin::Session("reviewer".into()));
+        assert_eq!(core.sessions.all().len(), 2, "each name opens a session");
         assert_ne!(
-            core.lane().id(),
+            core.session().id(),
             before.as_str(),
-            "the role landed on a new tab, not the old one"
+            "the role landed on a new session, not the old one"
         );
-        assert_eq!(core.lane().role().as_deref(), Some("reviewer"));
+        assert_eq!(core.session().role().as_deref(), Some("reviewer"));
         assert_eq!(
-            core.lanes.all()[0].role().as_deref(),
+            core.sessions.all()[0].role().as_deref(),
             Some("coder"),
-            "the tab left behind keeps its role"
+            "the session left behind keeps its role"
         );
 
-        core.builtin(Builtin::Tab("writer reader".into()));
-        assert_eq!(core.lanes.all().len(), 4, "two names open two tabs");
-        assert_eq!(core.lane().role().as_deref(), Some("reader"));
-        assert_eq!(core.lanes.all()[2].role().as_deref(), Some("writer"));
+        core.builtin(Builtin::Session("writer reader".into()));
+        assert_eq!(core.sessions.all().len(), 4, "two names open two sessions");
+        assert_eq!(core.session().role().as_deref(), Some("reader"));
+        assert_eq!(core.sessions.all()[2].role().as_deref(), Some("writer"));
 
         core.builtin(Builtin::Role(String::new()));
-        assert_eq!(core.lane().role(), None, "a bare `/role` clears it");
+        assert_eq!(core.session().role(), None, "a bare `/role` clears it");
     }
 
     fn skill(name: &str, description: &str) -> Skill {
@@ -775,7 +782,7 @@ mod tests {
             }
         };
         assert!(back.is_ok(), "{back:?}");
-        assert_eq!(core.lane().id(), "s2");
+        assert_eq!(core.session().id(), "s2");
     }
 
     #[test]
@@ -784,9 +791,9 @@ mod tests {
         let transport = std::sync::Arc::new(Recording::default());
         let mut core = a_repl(dir.path(), transport, "model-a");
         let shelf = dir.path().join("skills");
-        let mut resolved = (**core.lane().resolved()).clone();
+        let mut resolved = (**core.session().resolved()).clone();
         resolved.shelf = Some(std::sync::Arc::new(skills::Shelf::new([&shelf])));
-        core.lane_mut().keep(std::sync::Arc::new(resolved));
+        core.session_mut().keep(std::sync::Arc::new(resolved));
         core.refresh_skills();
         assert!(
             core.refresh_skills().is_none(),
@@ -844,7 +851,7 @@ mod tests {
             "model-a",
         );
         for (line, valid) in [("/read path=README.md", true), ("/read", false)] {
-            let intent = read(line, BUILTIN, Some(&core.lane().agent().brief.registry));
+            let intent = read(line, BUILTIN, Some(&core.session().agent().brief.registry));
             assert!(matches!(intent.fate(), Fate::Now));
             match core.dispatch(intent) {
                 super::Step::Tool { name, args } if valid => {
@@ -941,20 +948,20 @@ mod tests {
         );
     }
 
-    // One lane that has spent nothing.
-    pub(super) fn a_lane(name: &str) -> crate::core::lane::Lane {
+    // One session that has spent nothing.
+    pub(super) fn a_session(name: &str) -> crate::core::session::Session {
         let dir = std::env::temp_dir();
         let ws = tool::Workspace::new(&dir).expect("a workspace");
         let agent = std::sync::Arc::new(agent::Agent::new(
             std::sync::Arc::new(Recording::default()),
             test_spec("m"),
         ));
-        let resolved = crate::core::lane::a_resolved("");
+        let resolved = crate::core::session::a_resolved("");
         let environment = super::environment::Environment::fixture(resolved.commands.clone());
-        crate::core::lane::Lane::opened(crate::core::lane::Opening {
+        crate::core::session::Session::opened(crate::core::session::Opening {
             id: name.into(),
             name: Some(name.to_string()),
-            ..crate::core::lane::Opening::new(agent, resolved, tool::Ctx::new(ws), environment)
+            ..crate::core::session::Opening::new(agent, resolved, tool::Ctx::new(ws), environment)
         })
     }
 
@@ -1006,7 +1013,7 @@ mod tests {
         }
     }
 
-    // One lane on the given transport, with a subagent hung off it.
+    // One session on the given transport, with a subagent hung off it.
     pub(super) fn a_repl(
         root: &std::path::Path,
         transport: std::sync::Arc<Recording>,
@@ -1021,9 +1028,9 @@ mod tests {
             config: Some(file.display().to_string()),
             ..Default::default()
         };
-        let mut resolved = crate::core::lane::a_resolved("standing");
+        let mut resolved = crate::core::session::a_resolved("standing");
         std::sync::Arc::make_mut(&mut resolved).watched = super::resolve::watched(&pinned, root);
-        let resolved = crate::core::lane::arm(
+        let resolved = crate::core::session::arm(
             &mut agent,
             resolved,
             super::archive::Filed::armed(
@@ -1036,22 +1043,22 @@ mod tests {
 
         let environment = super::environment::Environment::fixture(resolved.commands.clone());
         let ctx = tool::Ctx::new(ws).with_session("s1", root.join("spill"));
-        let mut lane = crate::core::lane::Lane::opened(crate::core::lane::Opening {
+        let mut session = crate::core::session::Session::opened(crate::core::session::Opening {
             id: "s1".into(),
-            ..crate::core::lane::Opening::new(
+            ..crate::core::session::Opening::new(
                 std::sync::Arc::new(agent),
                 resolved,
                 ctx,
                 environment,
             )
         });
-        lane.return_session(agent::session::Session::default());
+        session.return_session(agent::session::Session::default());
         crate::core::Core {
             runtime: Default::default(),
             store,
             catalog: Default::default(),
             pinned,
-            lanes: crate::core::lanes::Lanes::of(lane),
+            sessions: crate::core::sessions::Sessions::of(session),
             executions: None,
             services: None,
             naming: false,
@@ -1064,13 +1071,13 @@ mod tests {
     // What the child asked for, once.
     async fn run_the_child(core: &crate::core::Core) {
         let subagent = core
-            .lane()
+            .session()
             .agent()
             .brief
             .registry
             .get(subagent::Subagent::NAME)
             .unwrap();
-        let ctx = tool::Ctx::new(core.lane().workspace().clone());
+        let ctx = tool::Ctx::new(core.session().workspace().clone());
         subagent
             .execute(
                 serde_json::json!({ "description": "go", "prompt": "go" }),

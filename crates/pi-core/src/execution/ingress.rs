@@ -21,15 +21,15 @@ pub(crate) struct Ingress {
     pub root: PathBuf,
     pub messages: Messages,
     pub queue: Queue,
-    pub lane: u64,
+    pub session: u64,
     accepting: std::sync::Mutex<bool>,
 }
 
 impl Ingress {
-    pub fn new(root: PathBuf, lane: u64, messages: Messages, queue: Queue) -> Self {
+    pub fn new(root: PathBuf, session: u64, messages: Messages, queue: Queue) -> Self {
         Self {
             root,
-            lane,
+            session,
             messages,
             queue,
             accepting: std::sync::Mutex::new(true),
@@ -65,7 +65,7 @@ impl Ingress {
                 let request = input.message().request_id().expect("admitted input");
                 self.queue.push(Queued {
                     input: Pending::Prompt(input),
-                    request: Request::new(Origin::Message(execution), self.lane),
+                    request: Request::new(Origin::Message(execution), self.session),
                     line: None,
                     note: String::new(),
                 });

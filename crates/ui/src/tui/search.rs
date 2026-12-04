@@ -207,7 +207,7 @@ impl Ui {
     }
 
     // A search on what is up, typed on the input line: what it held is set
-    // aside, as a lane's is when another is in front, and typing follows.
+    // aside, as a session's is when another is in front, and typing follows.
     pub(super) fn search_open(&mut self, view: &mut View) {
         if self.search_typing() {
             return;
@@ -430,7 +430,7 @@ impl Ui {
             && search.typing()
         {
             let line = text.lines().next().unwrap_or_default();
-            // As the rows searched were drawn: escapes gone, tabs as spaces.
+            // As the rows searched were drawn: escapes gone, sessions as spaces.
             self.editor.insert_str(&pi_store::text::screen_line(line));
             search.want = Some(Want::Typed { entered: false });
         }

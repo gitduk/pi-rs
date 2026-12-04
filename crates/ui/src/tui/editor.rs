@@ -464,7 +464,7 @@ impl Editor {
             if i == cursor {
                 caret = Some((rows.len() as u16, (prompt_w + used) as u16));
             }
-            // A tab is drawn as the spaces it runs to; the text keeps the tab.
+            // A session is drawn as the spaces it runs to; the text keeps the session.
             if g == "\t" {
                 row.extend(std::iter::repeat_n(' ', w));
             } else {

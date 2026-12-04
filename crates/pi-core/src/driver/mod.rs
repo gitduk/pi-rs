@@ -1,4 +1,4 @@
-//! What drives a lane from outside the keyboard: an execution, a person through
+//! What drives a session from outside the keyboard: an execution, a person through
 //! one, a program claiming the checkout's turns.
 //!
 //! A driver hears the progress and end of turns its own lines began; `Drivers`
@@ -57,7 +57,7 @@ pub enum Said {
     Noted(String, String),
 }
 
-/// A line a driver sends a free lane, and the note that goes before it.
+/// A line a driver sends a free session, and the note that goes before it.
 pub struct Next {
     pub line: String,
     pub note: String,
@@ -79,7 +79,7 @@ pub struct Drivers {
 
 struct Owed {
     execution: u64,
-    lane: u64,
+    token: u64,
     said: String,
     // Where the current turn's text began: a retried request starts over.
     turn_from: usize,
@@ -147,12 +147,14 @@ impl Drivers {
         })
     }
 
-    /// Start an operation independently of the other requests on this lane.
+    /// Start an operation independently of the other requests on this session.
     pub fn started(&mut self, request: Request, model: bool) {
         if model {
-            self.running.insert(request.lane, request);
+            self.running.insert(request.session, request);
             match request.origin {
-                Origin::Input(execution) => self.owe_request(execution, request.lane, request.id),
+                Origin::Input(execution) => {
+                    self.owe_request(execution, request.session, request.id)
+                }
                 Origin::Typed | Origin::Background | Origin::Message(_) => {}
             }
         } else {
@@ -171,7 +173,7 @@ impl Drivers {
     }
 
     /// What the shell controls and calls that outlive their turn write into: the
-    /// lanes' tools and this driver share it.
+    /// sessions' tools and this driver share it.
     pub fn background(&self) -> Arc<background::Table> {
         self.executions.clone()
     }
@@ -182,8 +184,8 @@ impl Drivers {
         self.services.clone()
     }
 
-    /// The line a driver sends `lane`, the checkout at `root`, next. Asked
-    /// only when the lane is free and nothing typed is waiting: what the user
+    /// The line a driver sends `session`, the checkout at `root`, next. Asked
+    /// only when the session is free and nothing typed is waiting: what the user
     /// says comes first.
     ///
     /// Queued execution results first: they were due already, and an input of
@@ -205,20 +207,20 @@ impl Drivers {
         })
     }
 
-    /// One event from any lane's run, on the checkout at `root`; each driver
+    /// One event from any session's run, on the checkout at `root`; each driver
     /// keeps its own turns'.
-    pub fn observe(&mut self, lane: u64, root: &std::path::Path, event: &Event) {
-        self.observe_selected(lane, root, None, event);
+    pub fn observe(&mut self, session: u64, root: &std::path::Path, event: &Event) {
+        self.observe_selected(session, root, None, event);
     }
 
     /// Observe a run in its captured conversation, including scoped followers.
-    pub fn observe_for(&mut self, lane: u64, ctx: &Ctx, event: &Event) {
-        self.observe_selected(lane, ctx.workspace.root(), ctx.session(), event);
+    pub fn observe_for(&mut self, token: u64, ctx: &Ctx, event: &Event) {
+        self.observe_selected(token, ctx.workspace.root(), ctx.session(), event);
     }
 
     fn observe_selected(
         &mut self,
-        lane: u64,
+        token: u64,
         root: &std::path::Path,
         session: Option<&str>,
         event: &Event,
@@ -228,13 +230,13 @@ impl Drivers {
         if let Event::TurnStart { .. } = event {
             let request = *self
                 .running
-                .entry(lane)
-                .or_insert_with(|| Request::new(Origin::Background, lane));
+                .entry(token)
+                .or_insert_with(|| Request::new(Origin::Background, token));
             for execution in self.executions.followers(root, session) {
-                self.owe_request(execution, lane, request.id);
+                self.owe_request(execution, token, request.id);
             }
         }
-        for owed in self.owed.iter_mut().filter(|o| o.lane == lane) {
+        for owed in self.owed.iter_mut().filter(|o| o.token == token) {
             match event {
                 Event::TextDelta(text) => owed.said.push_str(text),
                 Event::TurnStart { .. } => owed.turn_from = owed.said.len(),
@@ -266,10 +268,10 @@ impl Drivers {
         }
     }
 
-    /// A run on `lane` ended.
-    pub fn turn_ended(&mut self, lane: u64, ended: &Ended) {
-        self.running.remove(&lane);
-        for owed in self.owed.extract_if(.., |o| o.lane == lane) {
+    /// A run on `session` ended.
+    pub fn turn_ended(&mut self, token: u64, ended: &Ended) {
+        self.running.remove(&token);
+        for owed in self.owed.extract_if(.., |o| o.token == token) {
             self.executions.tell(
                 owed.execution,
                 owed.response(Response::Finished {
@@ -280,7 +282,7 @@ impl Drivers {
         }
     }
 
-    /// Whether a driver will send the lane at `root` more: it has not finished.
+    /// Whether a driver will send the session at `root` more: it has not finished.
     pub fn holds(&self, root: &std::path::Path) -> bool {
         self.executions.driving(root)
     }
@@ -290,11 +292,11 @@ impl Drivers {
             .driving_for(ctx.workspace.root(), ctx.session())
     }
 
-    /// End the runs of lanes that are gone.
+    /// End the runs of sessions that are gone.
     pub fn retain(&mut self, live: impl Fn(u64) -> bool) {
-        self.running.retain(|lane, _| live(*lane));
+        self.running.retain(|session, _| live(*session));
         // A command left waiting on a reply would wait for good.
-        for owed in self.owed.extract_if(.., |o| !live(o.lane)) {
+        for owed in self.owed.extract_if(.., |o| !live(o.token)) {
             self.executions.tell(
                 owed.execution,
                 owed.response(Response::Finished {
@@ -308,17 +310,17 @@ impl Drivers {
 
 impl Drivers {
     // A command is owed a run's answer once, however many reasons it has.
-    fn owe_request(&mut self, execution: u64, lane: u64, request: u64) {
+    fn owe_request(&mut self, execution: u64, token: u64, request: u64) {
         if self
             .owed
             .iter()
-            .any(|o| o.execution == execution && o.lane == lane)
+            .any(|o| o.execution == execution && o.token == token)
         {
             return;
         }
         self.owed.push(Owed {
             execution,
-            lane,
+            token,
             said: String::new(),
             turn_from: 0,
             sent: 0,
@@ -595,7 +597,7 @@ mod tests {
         execution
             .channel()
             .input("/code-review".into(), "This is loop round 2.".into());
-        assert!(drivers.holds(root), "a driving execution holds its lane");
+        assert!(drivers.holds(root), "a driving execution holds its session");
         let next = drivers.next(root, &ctx).unwrap();
         assert_eq!(next.origin, Origin::Input(execution.id()));
         assert_eq!(next.line, "/code-review");
@@ -775,7 +777,7 @@ mod tests {
             })
         );
         drivers.observe(1, &root, &Event::TextDelta("parse.rs".into()));
-        drivers.observe(2, &root, &Event::TextDelta("another lane".into()));
+        drivers.observe(2, &root, &Event::TextDelta("another session".into()));
         drivers.turn_ended(1, &Ended::Stopped);
         assert_eq!(
             rx.try_recv(),

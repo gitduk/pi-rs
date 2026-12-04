@@ -56,9 +56,9 @@ impl Tui {
     // Hands the view to a run about to start: clock running, run figures
     // at zero.
     pub(super) fn arm_view(&mut self, doing: Doing, input_chars: usize) {
-        let view = front_view(&mut self.views, self.core.lane());
+        let view = front_view(&mut self.views, self.core.session());
         view.state.work = Some(Work::new(doing).with_input_len(input_chars));
-        self.core.lane_mut().seed_meter();
+        self.core.session_mut().seed_meter();
     }
 
     #[cfg(test)]
@@ -68,7 +68,7 @@ impl Tui {
         origin: Origin,
         line: Option<String>,
     ) -> bool {
-        let request = Request::new(origin, self.core.lane().token());
+        let request = Request::new(origin, self.core.session().token());
         self.deliver_prompt_for(ask, request, line)
     }
 
@@ -78,7 +78,7 @@ impl Tui {
         request: Request,
         line: Option<String>,
     ) -> bool {
-        let admitted = match self.core.lane().messages().admit(request.origin, ask) {
+        let admitted = match self.core.session().messages().admit(request.origin, ask) {
             Ok(admitted) => admitted,
             Err(error) => {
                 self.complete(
@@ -98,7 +98,7 @@ impl Tui {
         request: Request,
         line: Option<String>,
     ) -> bool {
-        if admitted.message().session().as_str() != self.core.lane().id() {
+        if admitted.message().session().as_str() != self.core.session().id() {
             self.cancel_queued(request, "the input belongs to a different session");
             if request.origin == Origin::Typed {
                 self.ui
@@ -106,7 +106,7 @@ impl Tui {
             }
             return false;
         }
-        if self.core.lane().is_running() || !admitted.is_next() {
+        if self.core.session().is_running() || !admitted.is_next() {
             self.enqueue(super::view::Queued {
                 input: super::view::Pending::Prompt(admitted),
                 request,
@@ -121,7 +121,7 @@ impl Tui {
             let prompt = admitted.prompt();
             match &prompt.shown {
                 Some(label) => {
-                    let view = front_view(&mut self.views, self.core.lane());
+                    let view = front_view(&mut self.views, self.core.session());
                     self.ui.submit_relayed(view, label, &prompt.text);
                 }
                 None => self.echo(&prompt.text),
@@ -132,7 +132,7 @@ impl Tui {
 
     #[cfg(test)]
     pub(super) fn start_turn(&mut self, ask: Prompt) {
-        let request = Request::new(Origin::Typed, self.core.lane().token());
+        let request = Request::new(Origin::Typed, self.core.session().token());
         self.deliver_prompt_for(ask, request, None);
     }
 
@@ -164,10 +164,10 @@ impl Tui {
 
     fn present_started(&mut self, started: execution::host::Started) {
         let request = started.request;
-        let Some(at) = self.core.position_of(request.lane) else {
+        let Some(at) = self.core.position_of(request.session) else {
             return;
         };
-        if at == self.core.lanes.front() {
+        if at == self.core.sessions.front() {
             if started.reconfigured {
                 self.adopt_reloaded_config();
             }
@@ -176,9 +176,9 @@ impl Tui {
             }
         }
         self.drivers.link(request, started.message.id().clone());
-        let lane = &self.core.lanes[at];
-        let view = super::view::opened(&mut self.views, lane, &self.ui.paint);
-        view.queued = lane.queue().clone();
+        let session = &self.core.sessions[at];
+        let view = super::view::opened(&mut self.views, session, &self.ui.paint);
+        view.queued = session.queue().clone();
         view.surface.scrollback.bind_prompt(started.input);
         let input_chars = started
             .entries
@@ -205,10 +205,10 @@ impl Tui {
         let Some(at) = self.core.position_of(token) else {
             return;
         };
-        let lane = self.core.lanes.at_mut(at);
-        self.drivers.observe_for(token, lane.ctx(), &event);
-        let view = super::view::opened(&mut self.views, lane, &self.ui.paint);
-        self.ui.render_event(lane, view, event);
+        let session = self.core.sessions.at_mut(at);
+        self.drivers.observe_for(token, session.ctx(), &event);
+        let view = super::view::opened(&mut self.views, session, &self.ui.paint);
+        self.ui.render_event(session, view, event);
     }
 
     pub(super) fn runtime_event(&mut self, event: execution::host::Event) {
@@ -216,9 +216,9 @@ impl Tui {
         match event {
             Event::Activity => {}
             Event::Started(started) => {
-                if let Some(at) = self.core.position_of(started.request.lane) {
-                    let lane = &self.core.lanes[at];
-                    let view = super::view::opened(&mut self.views, lane, &self.ui.paint);
+                if let Some(at) = self.core.position_of(started.request.session) {
+                    let session = &self.core.sessions[at];
+                    let view = super::view::opened(&mut self.views, session, &self.ui.paint);
                     if let Some(LogEntry::Ask { ask, .. }) = started
                         .entries
                         .iter()
@@ -233,10 +233,10 @@ impl Tui {
                 }
                 self.present_started(started);
             }
-            Event::Agent { lane, event } => self.draw_agent(lane, event),
+            Event::Agent { session, event } => self.draw_agent(session, event),
             Event::Settled(settled) => self.present_settlement(settled),
             Event::Deferred(deferred) => {
-                if let Some(at) = self.core.position_of(deferred.lane) {
+                if let Some(at) = self.core.position_of(deferred.session) {
                     self.say_notice_of(
                         at,
                         &format!("background result is waiting: {}", deferred.message),
@@ -248,8 +248,8 @@ impl Tui {
                 Output::Notice(String::new()),
                 Outcome::Failed(message),
             ),
-            Event::Stopping { lane } => {
-                if let Some(work) = &mut view_at(&mut self.views, lane).state.work {
+            Event::Stopping { session } => {
+                if let Some(work) = &mut view_at(&mut self.views, session).state.work {
                     work.stopping = true;
                 }
             }
@@ -274,7 +274,7 @@ impl Tui {
         request: Request,
         started: &UnboundedSender<Started>,
     ) {
-        let Some(tool) = self.core.lane().agent().brief.registry.get(&name) else {
+        let Some(tool) = self.core.session().agent().brief.registry.get(&name) else {
             self.complete(
                 request,
                 Output::Notice(String::new()),
@@ -283,7 +283,7 @@ impl Tui {
             return;
         };
         self.ui.flash(format!("starting {name}…"));
-        let ctx = self.core.lane().ctx_for(CancellationToken::new());
+        let ctx = self.core.session().ctx_for(CancellationToken::new());
         let started = started.clone();
         tokio::spawn(async move {
             let _ = started.send(execution::tool(request, tool, args, ctx).await);
@@ -319,7 +319,7 @@ impl Tui {
         });
     }
 
-    // A removal came home: close the lanes that worked in its checkouts, say
+    // A removal came home: close the sessions that worked in its checkouts, say
     // what went, and drop the cached list that still names them.
     pub(super) fn land_removal(&mut self, done: RemovedWorktrees) {
         let RemovedWorktrees {
@@ -349,11 +349,11 @@ impl Tui {
             self.adopt_change(Change::Session);
         }
         self.adopt_change(Change::Worktrees);
-        // Said on the lane in front: the lane the request came from may be
+        // Said on the session in front: the session the request came from may be
         // one of the checkouts that just went.
         self.complete(
             Request {
-                lane: self.core.lane().token(),
+                session: self.core.session().token(),
                 ..request
             },
             Output::Notice(pi_core::input::notice(said)),
@@ -378,7 +378,7 @@ impl Tui {
         });
     }
 
-    // A fetched prompt starts its turn only on the lane it was asked on,
+    // A fetched prompt starts its turn only on the session it was asked on,
     // still in front and idle; otherwise it is dropped, and said so.
     pub(super) fn land_fetched(&mut self, fetched: Fetched) {
         let Fetched {
@@ -386,13 +386,13 @@ impl Tui {
             typed,
             text,
         } = fetched;
-        let token = request.lane;
-        let front = self.core.lane().token() == token;
+        let token = request.session;
+        let front = self.core.session().token() == token;
         match text {
             Err(why) => {
                 self.complete(request, Output::Notice(String::new()), Outcome::Failed(why));
             }
-            Ok(send) if front && !self.core.lane().is_running() => {
+            Ok(send) if front && !self.core.session().is_running() => {
                 self.echo(&typed);
                 let images = if request.origin == Origin::Typed {
                     &self.ui.images[..]
@@ -410,7 +410,7 @@ impl Tui {
                     request,
                     Output::Notice(String::new()),
                     Outcome::Stopped(format!(
-                        "{typed} came back after its lane left the front; run it again"
+                        "{typed} came back after its session left the front; run it again"
                     )),
                 );
             }
@@ -427,7 +427,7 @@ impl Tui {
     }
 
     // Runs `/compact` off the loop — summarizing what it drops is a model
-    // call — while the lane keeps drawing and serving the others.
+    // call — while the session keeps drawing and serving the others.
     pub(super) fn start_compact(&mut self, focus: Option<String>, request: Request) {
         let chars = focus.as_deref().map_or(0, |s| s.chars().count());
         match self.core.start_compact(request, focus) {
@@ -506,7 +506,7 @@ impl Tui {
         let unchanged = file.unseed();
         if let Err(e) = resumed {
             self.say_notice_of(
-                self.core.lanes.front(),
+                self.core.sessions.front(),
                 &format!("the screen did not come back: {e}"),
             );
         }
@@ -613,20 +613,20 @@ impl Tui {
         // in the scrollback, where a flash's going cannot take it.
         if let Some(line) = said {
             if keep {
-                self.say_notice_of(self.core.lanes.front(), &line);
+                self.say_notice_of(self.core.sessions.front(), &line);
             } else {
                 self.notice(line);
             }
         }
     }
 
-    // A run came home. Every kind settles on the lane that lent it the
-    // transcript, whichever lane is on screen by the time it lands.
+    // A run came home. Every kind settles on the session that lent it the
+    // transcript, whichever session is on screen by the time it lands.
     #[cfg(test)]
     pub(super) async fn settle(&mut self, done: Done) {
         // Events arrive before the end that follows them, so both race;
         // take what's waiting first, or a tool row freezes mid-abandon.
-        self.serve_lanes();
+        self.serve_sessions();
         let settled = self.core.settle_execution(done);
         self.present_settlement(settled);
     }
@@ -659,7 +659,7 @@ impl Tui {
     // Draw the end after the core has restored and saved the owning session.
     fn settle_run(&mut self, settled: execution::host::Returned) {
         let execution::host::Returned {
-            lane,
+            session,
             kind,
             result: out,
             ended: how,
@@ -673,28 +673,29 @@ impl Tui {
         // The view drew every row the run left, in front or not, so its cursor
         // is the end of what came home — or the next adopt draws them again.
         if ran_back {
-            let session = self.core.lanes[lane].session();
-            let surface = &mut view_at(&mut self.views, self.core.lanes[lane].token()).surface;
+            let chat = self.core.sessions[session].session();
+            let surface =
+                &mut view_at(&mut self.views, self.core.sessions[session].token()).surface;
             if was_bash
-                && let Some(entry) = session.and_then(|s| s.entries().last())
+                && let Some(entry) = chat.and_then(|s| s.entries().last())
                 && matches!(entry, LogEntry::Bash { .. })
                 && surface.tail.is_none_or(|tail| entry.id() > tail)
             {
                 surface.scrollback.bind_prompt(entry.id());
             }
-            surface.tail = session.and_then(tail_of);
+            surface.tail = chat.and_then(tail_of);
         }
 
         // A `!` draws its own rows as it lands, so its cursor is wherever the
         // transcript that came home ends: the archive's end if it panicked.
-        if was_bash && let Some(session) = self.core.lanes[lane].session() {
-            view_at(&mut self.views, self.core.lanes[lane].token())
+        if was_bash && let Some(chat) = self.core.sessions[session].session() {
+            view_at(&mut self.views, self.core.sessions[session].token())
                 .surface
-                .tail = tail_of(session);
+                .tail = tail_of(chat);
         }
         // Before the split, so an off-screen round still comes due. A run
         // that never came back is named the failure it stood in for.
-        let token = self.core.lanes[lane].token();
+        let token = self.core.sessions[session].token();
         self.drivers.turn_ended(token, &how);
 
         let ok = out.is_ok();
@@ -702,7 +703,7 @@ impl Tui {
         // Non-model tasks have their ending in the operation output. The
         // streamed model run still closes its own live rows here.
         self.close_run(
-            lane,
+            session,
             if was_turn {
                 out
             } else {
@@ -710,14 +711,14 @@ impl Tui {
             },
             ending,
         );
-        if lane == self.core.lanes.front() {
-            if unsend && let Some(id) = self.core.lane().last_ask() {
+        if session == self.core.sessions.front() {
+            if unsend && let Some(id) = self.core.session().last_ask() {
                 self.rewind_turn(id);
             }
         } else {
-            // Out of sight: the lane says so in the statusline until someone looks,
+            // Out of sight: the session says so in the statusline until someone looks,
             // and a prompt asked back is taken back then.
-            self.core.lanes.at_mut(lane).end(ok, unsend);
+            self.core.sessions.at_mut(session).end(ok, unsend);
         }
         // Last, and outside the split: a rewind rebuilds the whole surface, and
         // a row landed before it would go with the old drawing.
@@ -725,7 +726,7 @@ impl Tui {
 
     fn settle_compact(&mut self, settled: execution::host::Returned) {
         let outcome = Self::outcome_of(&settled.result);
-        view_at(&mut self.views, self.core.lanes[settled.lane].token())
+        view_at(&mut self.views, self.core.sessions[settled.session].token())
             .state
             .settle(outcome);
     }
@@ -746,7 +747,7 @@ impl Tui {
                 "the {verb} did not finish and its transcript could not be read back ({why}) — /new or /resume to use this checkout again"
             ),
         };
-        self.say_notice_of(settled.lane, &text);
+        self.say_notice_of(settled.session, &text);
     }
 
     // How a run ended, for the row's `outcome` part: a stop is not a failure.
@@ -758,9 +759,9 @@ impl Tui {
         }
     }
 
-    // Draw the end of a run into its lane's view, on screen or not.
-    pub(super) fn close_run(&mut self, lane: usize, out: RunResult, ending: Ending) {
-        let token = self.core.lanes[lane].token();
+    // Draw the end of a run into its session's view, on screen or not.
+    pub(super) fn close_run(&mut self, session: usize, out: RunResult, ending: Ending) {
+        let token = self.core.sessions[session].token();
         let view = view_at(&mut self.views, token);
         self.ui.close(view);
         // A cancelled run's calls got no `ToolEnd`; their animated rows
@@ -790,8 +791,8 @@ impl Tui {
         if self.core.runtime_busy() {
             self.notice("stopping — saving what the runs have written".to_string());
             self.ui.flush(
-                self.core.lane(),
-                front_view(&mut self.views, self.core.lane()),
+                self.core.session(),
+                front_view(&mut self.views, self.core.session()),
             );
             let waited = tokio::time::timeout(EXIT_GRACE, async {
                 while self.core.runtime_busy() {

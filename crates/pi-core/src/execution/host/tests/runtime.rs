@@ -1,16 +1,16 @@
 use super::*;
-use crate::core::{Core, lanes::Lanes};
+use crate::core::{Core, sessions::Sessions};
 use crate::driver::background::Commands;
 use crate::execution::{Kind, RunError, queue::Pending};
 use ::execution::background::{Invocation, Owner, RunHandle, RunSink, Scope};
 
-fn core(lane: Lane, store: pi_store::session::Store, table: Arc<Table>) -> Core {
+fn core(session: Open, store: pi_store::session::Store, table: Arc<Table>) -> Core {
     Core {
         runtime: Default::default(),
         store,
         catalog: Default::default(),
         pinned: Default::default(),
-        lanes: Lanes::of(lane),
+        sessions: Sessions::of(session),
         executions: Some(table),
         services: None,
         naming: false,
@@ -20,8 +20,8 @@ fn core(lane: Lane, store: pi_store::session::Store, table: Arc<Table>) -> Core 
     }
 }
 
-fn source(table: &Arc<Table>, lane: &Lane) -> Arc<dyn RunHandle> {
-    source_after(table, lane, None)
+fn source(table: &Arc<Table>, session: &Open) -> Arc<dyn RunHandle> {
+    source_after(table, session, None)
 }
 
 #[tokio::test]
@@ -32,25 +32,25 @@ async fn a_hidden_queued_input_gets_drift_without_replacing_front_configuration(
     std::fs::write(&path, "after\n").unwrap();
     let wire = Arc::new(Wire::default());
     let table = Arc::new(Table::default());
-    let hidden = lane(a.path(), wire.clone());
+    let hidden = session(a.path(), wire.clone());
     hidden.ctx().note_view(&path, "before\n");
     let mut core = core(
         hidden,
         pi_store::session::Store::new(a.path().join("state")),
         table.clone(),
     );
-    let execution = source(&table, &core.lanes[0]);
+    let execution = source(&table, &core.sessions[0]);
     execution.channel().result("ready".into());
     execution.end();
-    core.lanes.push_ahead(lane(b.path(), Arc::default()));
+    core.sessions.push_ahead(session(b.path(), Arc::default()));
     let config = core.config().clone();
     let commands = core.commands().clone();
     let super::super::runtime::Event::Started(started) = core.next_runtime_event().await else {
         panic!()
     };
-    assert_eq!(started.request.lane, core.lanes[0].token());
+    assert_eq!(started.request.session, core.sessions[0].token());
     assert!(started.entries.iter().any(|e| matches!(e, Entry::Note { note, .. } if note.contains("changed.txt") && note.contains("after"))));
-    assert_eq!(core.lanes.front(), 1);
+    assert_eq!(core.sessions.front(), 1);
     assert!(Arc::ptr_eq(core.config(), &config));
     assert!(Arc::ptr_eq(core.commands(), &commands));
     wire.release.notify_one();
@@ -59,7 +59,7 @@ async fn a_hidden_queued_input_gets_drift_without_replacing_front_configuration(
         super::super::runtime::Event::Settled(_)
     ) {}
     assert!(
-        core.lanes[0]
+        core.sessions[0]
             .session()
             .unwrap()
             .entries()
@@ -70,14 +70,14 @@ async fn a_hidden_queued_input_gets_drift_without_replacing_front_configuration(
 
 fn source_after(
     table: &Arc<Table>,
-    lane: &Lane,
+    session: &Open,
     request: Option<message::MessageId>,
 ) -> Arc<dyn RunHandle> {
     Commands::new(table.clone()).start(
         Scope {
-            root: lane.root().into(),
+            root: session.root().into(),
             owner: Some(Owner {
-                session: lane.id().into(),
+                session: session.id().into(),
                 request,
             }),
         },
@@ -92,15 +92,15 @@ async fn a_hidden_sessions_result_runs_and_returns_to_core_without_a_frontend() 
     let b = tempfile::tempdir().unwrap();
     let wire = Arc::new(Wire::default());
     let table = Arc::new(Table::default());
-    let hidden = lane(a.path(), wire.clone());
+    let hidden = session(a.path(), wire.clone());
     let token = hidden.token();
     let mut core = core(
         hidden,
         pi_store::session::Store::new(a.path().join("state")),
         table.clone(),
     );
-    core.lanes.push_ahead(lane(b.path(), Arc::default()));
-    let (_, mut parent) = core.lanes[0]
+    core.sessions.push_ahead(session(b.path(), Arc::default()));
+    let (_, mut parent) = core.sessions[0]
         .messages()
         .admit(Origin::Typed, prompt())
         .unwrap()
@@ -108,13 +108,13 @@ async fn a_hidden_sessions_result_runs_and_returns_to_core_without_a_frontend() 
         .unwrap();
     let cause = parent.request().id().clone();
     parent.complete(message::Status::Done, vec![]).unwrap();
-    let execution = source_after(&table, &core.lanes[0], Some(cause.clone()));
+    let execution = source_after(&table, &core.sessions[0], Some(cause.clone()));
     execution.channel().result("compile finished".into());
     execution.end();
     assert!(core.admit_background_results().is_empty());
-    assert!(core.lane().queue().is_empty());
+    assert!(core.session().queue().is_empty());
     let queued = core.take_ready_inputs().pop().unwrap();
-    assert_eq!(queued.request.lane, token);
+    assert_eq!(queued.request.session, token);
     let Pending::Prompt(input) = queued.input else {
         panic!()
     };
@@ -126,7 +126,7 @@ async fn a_hidden_sessions_result_runs_and_returns_to_core_without_a_frontend() 
     assert_eq!(input.message().by(), Some(&cause));
     let id = input.message().request_id().unwrap();
     let opened = prepare(
-        core.lanes.at_mut(0),
+        core.sessions.at_mut(0),
         input,
         queued.request,
         &core.store,
@@ -134,7 +134,7 @@ async fn a_hidden_sessions_result_runs_and_returns_to_core_without_a_frontend() 
         Default::default(),
     )
     .unwrap();
-    core.lanes
+    core.sessions
         .at_mut(0)
         .push_plain("retained while the run owns the transcript");
     wire.release.notify_one();
@@ -142,19 +142,21 @@ async fn a_hidden_sessions_result_runs_and_returns_to_core_without_a_frontend() 
     let Settlement::Returned(settled) = core.settle_execution(done) else {
         panic!()
     };
-    assert_eq!(settled.lane, 0);
-    assert_eq!(settled.request.lane, token);
+    assert_eq!(settled.session, 0);
+    assert_eq!(settled.request.session, token);
     assert!(settled.result.is_ok());
     assert!(matches!(settled.recovery, Recovery::Unneeded));
-    assert!(!core.lanes[0].is_running());
-    assert!(core.lanes[0].session().is_some());
+    assert!(!core.sessions[0].is_running());
+    assert!(core.sessions[0].session().is_some());
     crate::core::saves::flush().await;
-    let path = core.store.path_of(core.lanes[0].root(), core.lanes[0].id());
+    let path = core
+        .store
+        .path_of(core.sessions[0].root(), core.sessions[0].id());
     let saved = pi_store::session::Store::read(&path)
         .unwrap()
         .into_session();
     assert!(saved.entries().iter().any(|e| matches!(e,Entry::Plain {text,..} if text == "retained while the run owns the transcript")));
-    let messages = Messages::load(core.lanes[0].messages().session(), &path).unwrap();
+    let messages = Messages::load(core.sessions[0].messages().session(), &path).unwrap();
     assert!(messages.response(&id).unwrap().is_some());
     assert!(core.admit_background_results().is_empty());
     assert!(
@@ -166,23 +168,23 @@ async fn a_hidden_sessions_result_runs_and_returns_to_core_without_a_frontend() 
 #[test]
 fn rejected_background_admission_keeps_the_result_for_a_later_retry() {
     let dir = tempfile::tempdir().unwrap();
-    let lane = lane(dir.path(), Arc::default());
+    let session = session(dir.path(), Arc::default());
     let table = Arc::new(Table::default());
-    let execution = source(&table, &lane);
+    let execution = source(&table, &session);
     execution.channel().result("keep this result".into());
     execution.end();
     let core = core(
-        lane,
+        session,
         pi_store::session::Store::new(dir.path().join("state")),
         table.clone(),
     );
-    let delivery = table.claim_result(dir.path(), core.lane().id()).unwrap();
-    let event = delivery.message(core.lane().messages().session()).id;
+    let delivery = table.claim_result(dir.path(), core.session().id()).unwrap();
+    let event = delivery.message(core.session().messages().session()).id;
     drop(delivery);
     let mut tickets = Vec::new();
     for _ in 0..256 {
         tickets.push(
-            core.lane()
+            core.session()
                 .messages()
                 .admit(Origin::Typed, prompt())
                 .unwrap(),
@@ -190,18 +192,20 @@ fn rejected_background_admission_keeps_the_result_for_a_later_retry() {
     }
     let refused = core.admit_background_results();
     assert_eq!(refused.len(), 1);
-    assert_eq!(refused[0].lane, core.lane().token());
+    assert_eq!(refused[0].session, core.session().token());
     assert!(
         core.admit_background_results().is_empty(),
         "unchanged refusal is reported once"
     );
-    assert!(core.lane().queue().is_empty());
+    assert!(core.session().queue().is_empty());
     assert!(
         table.take_back(dir.path()).is_none(),
         "another consumer cannot bypass deferred admission"
     );
     assert!(
-        table.next_due(dir.path(), Some(core.lane().id())).is_none(),
+        table
+            .next_due(dir.path(), Some(core.session().id()))
+            .is_none(),
         "a deferred result cannot cause an immediate wake loop"
     );
     drop(tickets);
@@ -222,32 +226,34 @@ fn rejected_background_admission_keeps_the_result_for_a_later_retry() {
 #[test]
 fn a_completion_queues_behind_the_input_already_waiting() {
     let dir = tempfile::tempdir().unwrap();
-    let lane = lane(dir.path(), Arc::default());
+    let session = session(dir.path(), Arc::default());
     let table = Arc::new(Table::default());
-    let execution = source(&table, &lane);
+    let execution = source(&table, &session);
     execution.channel().result("later result".into());
     execution.end();
     let mut core = core(
-        lane,
+        session,
         pi_store::session::Store::new(dir.path().join("state")),
         table.clone(),
     );
     let typed = core
-        .lane()
+        .session()
         .messages()
         .admit(Origin::Typed, prompt())
         .unwrap();
     let typed_id = typed.message().id().clone();
-    core.lane().queue().push(crate::execution::queue::Queued {
-        input: Pending::Prompt(typed),
-        request: Request::new(Origin::Typed, core.lane().token()),
-        line: None,
-        note: String::new(),
-    });
-    core.lane_mut().begin(Default::default());
+    core.session()
+        .queue()
+        .push(crate::execution::queue::Queued {
+            input: Pending::Prompt(typed),
+            request: Request::new(Origin::Typed, core.session().token()),
+            line: None,
+            note: String::new(),
+        });
+    core.session_mut().begin(Default::default());
     core.admit_background_results();
     let waiting: Vec<_> = core
-        .lane()
+        .session()
         .queue()
         .lock()
         .iter()
@@ -271,14 +277,14 @@ fn a_completion_queues_behind_the_input_already_waiting() {
 async fn recovery_and_failure_are_settled_by_core_before_the_next_input() {
     let dir = tempfile::tempdir().unwrap();
     let store = pi_store::session::Store::new(dir.path().join("state"));
-    let mut lane = lane(dir.path(), Arc::default());
-    let archive = lane.session().unwrap().clone();
+    let mut session = session(dir.path(), Arc::default());
+    let archive = session.session().unwrap().clone();
     let path = store
         .save(
-            lane.root(),
+            session.root(),
             pi_store::session::Header {
-                id: lane.id(),
-                model: lane.model(),
+                id: session.id(),
+                model: session.model(),
                 name: None,
                 title: None,
                 role: None,
@@ -288,10 +294,10 @@ async fn recovery_and_failure_are_settled_by_core_before_the_next_input() {
             &archive,
         )
         .unwrap();
-    lane.take_session();
-    lane.begin(Default::default());
-    let request = Request::new(Origin::Typed, lane.token());
-    let mut core = core(lane, store, Arc::default());
+    session.take_session();
+    session.begin(Default::default());
+    let request = Request::new(Origin::Typed, session.token());
+    let mut core = core(session, store, Arc::default());
     let Settlement::Returned(settled) = core.settle_execution(Done {
         request,
         kind: Kind::Turn,
@@ -301,8 +307,8 @@ async fn recovery_and_failure_are_settled_by_core_before_the_next_input() {
     };
     assert!(matches!(settled.recovery, Recovery::Restored));
     assert!(matches!(settled.result, Err(RunError::Crashed)));
-    assert!(!core.lane().is_running());
-    assert_eq!(core.lane().session().unwrap(), &archive);
+    assert!(!core.session().is_running());
+    assert_eq!(core.session().session().unwrap(), &archive);
     crate::core::saves::flush().await;
     assert!(pi_store::session::Store::read(&path).is_ok());
 }
@@ -310,14 +316,14 @@ async fn recovery_and_failure_are_settled_by_core_before_the_next_input() {
 #[tokio::test]
 async fn stale_completion_cannot_return_a_transcript_owned_by_another_operation() {
     let dir = tempfile::tempdir().unwrap();
-    let mut lane = lane(dir.path(), Arc::default());
-    let old = Request::new(Origin::Typed, lane.token());
-    let active = Request::new(Origin::Typed, lane.token());
-    lane.take_session();
+    let mut session = session(dir.path(), Arc::default());
+    let old = Request::new(Origin::Typed, session.token());
+    let active = Request::new(Origin::Typed, session.token());
+    session.take_session();
     let cancel = tokio_util::sync::CancellationToken::new();
-    lane.begin_for(active, cancel.clone());
+    session.begin_for(active, cancel.clone());
     let mut core = core(
-        lane,
+        session,
         pi_store::session::Store::new(dir.path().join("state")),
         Arc::default(),
     );
@@ -329,8 +335,8 @@ async fn stale_completion_cannot_return_a_transcript_owned_by_another_operation(
         }),
         Settlement::Ignored
     ));
-    assert!(core.lane().is_running());
-    assert!(core.lane().session().is_none());
+    assert!(core.session().is_running());
+    assert!(core.session().session().is_none());
     assert!(!cancel.is_cancelled());
     assert!(matches!(
         core.settle_execution(Done {
@@ -340,21 +346,21 @@ async fn stale_completion_cannot_return_a_transcript_owned_by_another_operation(
         }),
         Settlement::Returned(_)
     ));
-    assert!(!core.lane().is_running());
-    assert!(core.lane().session().is_some());
+    assert!(!core.session().is_running());
+    assert!(core.session().session().is_some());
     crate::core::saves::flush().await;
 }
 
 #[test]
 fn equal_completion_text_from_two_occurrences_opens_two_distinct_inputs() {
     let dir = tempfile::tempdir().unwrap();
-    let lane = lane(dir.path(), Arc::default());
+    let session = session(dir.path(), Arc::default());
     let table = Arc::new(Table::default());
-    let execution = source(&table, &lane);
+    let execution = source(&table, &session);
     execution.channel().result("same text".into());
     execution.channel().result("same text".into());
     let core = core(
-        lane,
+        session,
         pi_store::session::Store::new(dir.path().join("state")),
         table.clone(),
     );
@@ -382,20 +388,20 @@ fn equal_completion_text_from_two_occurrences_opens_two_distinct_inputs() {
 #[test]
 fn a_pending_recall_blocks_automatic_admission_until_it_is_applied() {
     let dir = tempfile::tempdir().unwrap();
-    let lane = lane(dir.path(), Arc::default());
+    let session = session(dir.path(), Arc::default());
     let table = Arc::new(Table::default());
-    let execution = source(&table, &lane);
+    let execution = source(&table, &session);
     execution.channel().result("after recall".into());
     execution.end();
     let mut core = core(
-        lane,
+        session,
         pi_store::session::Store::new(dir.path().join("state")),
         table,
     );
-    core.lane_mut().end(false, true);
+    core.session_mut().end(false, true);
     core.admit_background_results();
     assert!(core.take_ready_inputs().is_empty());
-    assert_eq!(core.lane_mut().take_ended(), Some(true));
+    assert_eq!(core.session_mut().take_ended(), Some(true));
     core.admit_background_results();
     assert_eq!(core.take_ready_inputs().len(), 1);
 }
@@ -407,11 +413,11 @@ async fn a_background_bash_exit_becomes_one_automatic_input_caused_by_the_tool_c
     let wire = Arc::new(Wire::default());
     let table = Arc::new(Table::default());
     let mut core = core(
-        lane(dir.path(), wire.clone()),
+        session(dir.path(), wire.clone()),
         pi_store::session::Store::new(dir.path().join("state")),
         table.clone(),
     );
-    let messages = core.lane().messages();
+    let messages = core.session().messages();
     let (_, mut parent) = messages
         .admit(Origin::Typed, prompt())
         .unwrap()
@@ -438,7 +444,11 @@ async fn a_background_bash_exit_becomes_one_automatic_input_caused_by_the_tool_c
         )
         .unwrap();
     let cause = tool.request().id().clone();
-    let context = core.lane().ctx().clone().with_request(Some(tool.request()));
+    let context = core
+        .session()
+        .ctx()
+        .clone()
+        .with_request(Some(tool.request()));
     let shell = pi_tools::bash::Bash::new(Arc::new(Commands::new(table.clone())));
     let launched = shell.execute(args, &context).await.unwrap();
     tool.complete(
@@ -465,7 +475,7 @@ async fn a_background_bash_exit_becomes_one_automatic_input_caused_by_the_tool_c
     assert!(input.prompt().text.contains("background fixture result"));
     let id = input.message().request_id().unwrap();
     let opened = prepare(
-        core.lane_mut(),
+        core.session_mut(),
         input,
         queued.request,
         &pi_store::session::Store::new(dir.path().join("state")),
@@ -491,17 +501,17 @@ async fn cancelling_an_event_wait_keeps_the_running_task_and_its_original_respon
     let dir = tempfile::tempdir().unwrap();
     let wire = Arc::new(Wire::default());
     let mut core = core(
-        lane(dir.path(), wire.clone()),
+        session(dir.path(), wire.clone()),
         pi_store::session::Store::new(dir.path().join("state")),
         Arc::default(),
     );
     let input = core
-        .lane()
+        .session()
         .messages()
         .admit(Origin::Typed, prompt())
         .unwrap();
     let id = input.message().request_id().unwrap();
-    let request = Request::new(Origin::Typed, core.lane().token());
+    let request = Request::new(Origin::Typed, core.session().token());
     core.start_model(input, request).unwrap();
     wire.entered.notified().await;
     let mut cancelled = false;
@@ -519,7 +529,7 @@ async fn cancelling_an_event_wait_keeps_the_running_task_and_its_original_respon
     }
     assert!(cancelled);
     assert!(core.runtime_busy());
-    assert!(core.lane().session().is_none());
+    assert!(core.session().session().is_none());
     wire.release.notify_one();
     tokio::time::timeout(std::time::Duration::from_secs(5), async {
         loop {
@@ -532,7 +542,7 @@ async fn cancelling_an_event_wait_keeps_the_running_task_and_its_original_respon
     .await
     .unwrap();
     assert!(!core.runtime_busy());
-    assert!(core.lane().messages().response(&id).unwrap().is_some());
+    assert!(core.session().messages().response(&id).unwrap().is_some());
     crate::core::saves::flush().await;
 }
 
@@ -542,26 +552,26 @@ async fn shutdown_stops_admission_before_returning_the_active_execution() {
     let dir = tempfile::tempdir().unwrap();
     let wire = Arc::new(Wire::default());
     let mut core = core(
-        lane(dir.path(), wire.clone()),
+        session(dir.path(), wire.clone()),
         pi_store::session::Store::new(dir.path().join("state")),
         Arc::default(),
     );
     let input = core
-        .lane()
+        .session()
         .messages()
         .admit(Origin::Typed, prompt())
         .unwrap();
-    let request = Request::new(Origin::Typed, core.lane().token());
+    let request = Request::new(Origin::Typed, core.session().token());
     core.start_model(input, request).unwrap();
     wire.entered.notified().await;
     let queued = core
-        .lane()
+        .session()
         .messages()
         .admit(Origin::Typed, prompt())
         .unwrap();
     let id = queued.message().request_id().unwrap();
-    let queued_request = Request::new(Origin::Typed, core.lane().token());
-    core.lane().queue().push(Queued {
+    let queued_request = Request::new(Origin::Typed, core.session().token());
+    core.session().queue().push(Queued {
         input: Pending::Prompt(queued),
         request: queued_request,
         line: None,
@@ -581,9 +591,9 @@ async fn shutdown_stops_admission_before_returning_the_active_execution() {
     })
     .await
     .unwrap();
-    assert!(core.lane().session().is_some());
+    assert!(core.session().session().is_some());
     assert!(matches!(
-        core.lane()
+        core.session()
             .messages()
             .response(&id)
             .unwrap()
@@ -594,7 +604,7 @@ async fn shutdown_stops_admission_before_returning_the_active_execution() {
             ..
         }
     ));
-    assert!(core.lane().queue().is_empty());
+    assert!(core.session().queue().is_empty());
     crate::core::saves::flush().await;
 }
 
@@ -603,17 +613,17 @@ async fn shutdown_closes_new_inputs_but_keeps_observation_available_until_ports_
     let dir = tempfile::tempdir().unwrap();
     let table = Arc::new(Table::default());
     let mut core = core(
-        lane(dir.path(), Arc::default()),
+        session(dir.path(), Arc::default()),
         pi_store::session::Store::new(dir.path().join("state")),
         table.clone(),
     );
     core.enable_background(table.clone());
-    let bridge = source(&table, core.lane());
-    let cursor = core.lane().messages().cursor();
+    let bridge = source(&table, core.session());
+    let cursor = core.session().messages().cursor();
     core.stop_runtime();
     let wire = message::WireMessage {
         id: crate::execution::messages::new_id(),
-        session: core.lane().messages().session(),
+        session: core.session().messages().session(),
         by: None,
         at: 1,
         kind: message::WireKind::Request(message::Request::ToModel(message::InputKind::User)),
@@ -626,16 +636,16 @@ async fn shutdown_closes_new_inputs_but_keeps_observation_available_until_ports_
             .unwrap_err()
             .contains("no longer accepting")
     );
-    assert_eq!(core.lane().messages().cursor(), cursor);
+    assert_eq!(core.session().messages().cursor(), cursor);
     assert!(
         bridge
             .channel()
-            .observe(core.lane().messages().session(), None)
+            .observe(core.session().messages().session(), None)
             .is_ok()
     );
     core.finish_runtime_shutdown("host test shutdown");
     assert!(!table.working(dir.path()));
-    let path = core.store.path_of(dir.path(), core.lane().id());
+    let path = core.store.path_of(dir.path(), core.session().id());
     let stored = pi_store::session::Store::read(&path)
         .unwrap()
         .into_session();
@@ -654,18 +664,18 @@ async fn startup_restores_the_original_message_ids_before_starting_another_round
     let store = pi_store::session::Store::new(dir.path().join("state"));
     let wire = Arc::new(Wire::default());
     let mut first = core(
-        lane(dir.path(), wire.clone()),
+        session(dir.path(), wire.clone()),
         store.clone(),
         Arc::default(),
     );
     first.restore_messages().unwrap();
     let input = first
-        .lane()
+        .session()
         .messages()
         .admit(Origin::Typed, prompt())
         .unwrap();
     let original = input.message().request_id().unwrap();
-    let request = Request::new(Origin::Typed, first.lane().token());
+    let request = Request::new(Origin::Typed, first.session().token());
     first.start_model(input, request).unwrap();
     wire.release.notify_one();
     while first.runtime_busy() {
@@ -673,19 +683,19 @@ async fn startup_restores_the_original_message_ids_before_starting_another_round
     }
     crate::core::saves::flush().await;
     let response = first
-        .lane()
+        .session()
         .messages()
         .response(&original)
         .unwrap()
         .unwrap();
-    let id = first.lane().id().to_string();
-    let agent = first.lane().agent().clone();
-    let resolved = first.lane().resolved().clone();
-    let ctx = first.lane().ctx().clone();
+    let id = first.session().id().to_string();
+    let agent = first.session().agent().clone();
+    let resolved = first.session().resolved().clone();
+    let ctx = first.session().ctx().clone();
     drop(first);
     let stored = pi_store::session::Store::read(&store.path_of(dir.path(), &id)).unwrap();
     let environment = crate::core::environment::Environment::fixture(resolved.commands.clone());
-    let mut resumed = Lane::opened(Opening {
+    let mut resumed = Open::opened(Opening {
         id,
         ..Opening::new(Arc::new(agent), resolved, ctx, environment)
     });
@@ -694,7 +704,7 @@ async fn startup_restores_the_original_message_ids_before_starting_another_round
     resumed.restore_messages().unwrap();
     assert_eq!(
         resumed
-            .lane()
+            .session()
             .messages()
             .response(&original)
             .unwrap()
@@ -702,12 +712,12 @@ async fn startup_restores_the_original_message_ids_before_starting_another_round
         response
     );
     let input = resumed
-        .lane()
+        .session()
         .messages()
         .admit(Origin::Typed, prompt())
         .unwrap();
     let second = input.message().request_id().unwrap();
-    let request = Request::new(Origin::Typed, resumed.lane().token());
+    let request = Request::new(Origin::Typed, resumed.session().token());
     resumed.start_model(input, request).unwrap();
     wire.release.notify_one();
     while resumed.runtime_busy() {
@@ -718,7 +728,7 @@ async fn startup_restores_the_original_message_ids_before_starting_another_round
     crate::core::saves::flush().await;
     assert_eq!(
         resumed
-            .lane()
+            .session()
             .messages()
             .response(&original)
             .unwrap()
@@ -727,13 +737,13 @@ async fn startup_restores_the_original_message_ids_before_starting_another_round
     );
     assert!(
         resumed
-            .lane()
+            .session()
             .messages()
             .response(&second)
             .unwrap()
             .is_some()
     );
-    assert!(resumed.lane().unsaved().is_none());
+    assert!(resumed.session().unsaved().is_none());
 }
 
 #[tokio::test]
@@ -743,18 +753,18 @@ async fn a_stream_drain_does_not_overtake_queued_execution_starts() {
     let b = tempfile::tempdir().unwrap();
     let table = Arc::new(Table::default());
     let mut core = core(
-        lane(a.path(), Arc::default()),
+        session(a.path(), Arc::default()),
         pi_store::session::Store::new(a.path().join("state")),
         table.clone(),
     );
-    core.lanes.push_ahead(lane(b.path(), Arc::default()));
-    for lane in core.lanes.all() {
-        let source = source(&table, lane);
+    core.sessions.push_ahead(session(b.path(), Arc::default()));
+    for session in core.sessions.all() {
+        let source = source(&table, session);
         source.channel().result("ready".into());
         source.end();
     }
     assert!(matches!(core.next_runtime_event().await, Event::Started(_)));
-    core.lanes[1]
+    core.sessions[1]
         .sender()
         .send(agent::Event::TextDelta("already generated".into()))
         .await
@@ -791,7 +801,7 @@ impl agent::ArchiveWriter for ChildWriter<'_> {
 }
 
 fn background_subagent(
-    parent: &Lane,
+    parent: &Open,
     table: &Arc<Table>,
 ) -> (subagent::Subagent, Arc<ChildArchive>) {
     let archive = Arc::new(ChildArchive::default());
@@ -816,7 +826,7 @@ async fn a_background_subagent_survives_its_turn_and_wakes_its_own_session() {
     });
     let parent_wire = Arc::new(Wire::default());
     let table = Arc::new(Table::default());
-    let parent = lane(dir.path(), parent_wire.clone());
+    let parent = session(dir.path(), parent_wire.clone());
     let (tool, archive) = background_subagent(&parent, &table);
     let tool = tool.with_models(Arc::new({
         let wire = wire.clone();
@@ -880,8 +890,8 @@ async fn a_background_subagent_survives_its_turn_and_wakes_its_own_session() {
     .await
     .unwrap();
     assert!(started.message.body().iter().any(|block| matches!(block, message::Block::Data(data) if data["completion"]["usage"]["input"] == 1000)));
-    assert_eq!(core.lanes[0].spent().usage.input, 1000);
-    assert_eq!(started.request.lane, core.lanes[0].token());
+    assert_eq!(core.sessions[0].spent().usage.input, 1000);
+    assert_eq!(started.request.session, core.sessions[0].token());
     assert_eq!(
         archive.0.lock().unwrap().len(),
         1,
@@ -901,7 +911,7 @@ async fn a_background_subagent_survives_its_turn_and_wakes_its_own_session() {
     .await
     .unwrap();
     assert_eq!(
-        core.lanes[0].spent().usage.input,
+        core.sessions[0].spent().usage.input,
         1000,
         "delivery must not charge again"
     );
@@ -911,7 +921,7 @@ async fn a_background_subagent_survives_its_turn_and_wakes_its_own_session() {
 async fn invalid_background_subagent_settings_do_not_register_a_task() {
     use tool::Tool as _;
     let dir = tempfile::tempdir().unwrap();
-    let parent = lane(dir.path(), Arc::default());
+    let parent = session(dir.path(), Arc::default());
     let table = Arc::new(Table::default());
     let (tool, _archive) = background_subagent(&parent, &table);
     for extra in [
@@ -934,7 +944,7 @@ async fn stopping_a_background_subagent_archives_without_delivering_a_late_resul
     use tool::Tool as _;
     let dir = tempfile::tempdir().unwrap();
     let wire = Arc::new(Wire::default());
-    let parent = lane(dir.path(), wire.clone());
+    let parent = session(dir.path(), wire.clone());
     let table = Arc::new(Table::default());
     let (tool, archive) = background_subagent(&parent, &table);
     tool.execute(
@@ -964,7 +974,7 @@ async fn stopping_a_background_subagent_archives_without_delivering_a_late_resul
 async fn background_subagent_timeout_delivers_an_incomplete_terminal_report() {
     use tool::Tool as _;
     let dir = tempfile::tempdir().unwrap();
-    let parent = lane(dir.path(), Arc::default());
+    let parent = session(dir.path(), Arc::default());
     let table = Arc::new(Table::default());
     let (tool, archive) = background_subagent(&parent, &table);
     tool.execute(serde_json::json!({"description":"bounded task", "prompt":"answer", "background":true, "timeout_ms":1}), parent.ctx()).await.unwrap();
@@ -994,7 +1004,7 @@ async fn shutdown_waits_for_detached_subagent_archival() {
     let dir = tempfile::tempdir().unwrap();
     let wire = Arc::new(Wire::default());
     let table = Arc::new(Table::default());
-    let parent = lane(dir.path(), wire.clone());
+    let parent = session(dir.path(), wire.clone());
     let (tool, archive) = background_subagent(&parent, &table);
     tool.execute(
         serde_json::json!({"description":"pending task", "prompt":"answer", "background":true}),
@@ -1035,7 +1045,7 @@ async fn background_spend_stays_with_its_session_after_new() {
         ..Default::default()
     });
     let table = Arc::new(Table::default());
-    let parent = lane(dir.path(), wire.clone());
+    let parent = session(dir.path(), wire.clone());
     let meter = parent.agent().meter.clone();
     let (tool, archive) = background_subagent(&parent, &table);
     tool.execute(
@@ -1050,10 +1060,10 @@ async fn background_spend_stays_with_its_session_after_new() {
         pi_store::session::Store::new(dir.path().join("state")),
         table.clone(),
     );
-    let old_id = core.lane().id().to_owned();
+    let old_id = core.session().id().to_owned();
     core.dispatch(crate::input::Intent::Builtin(crate::input::Builtin::New));
-    assert_ne!(core.lane().id(), old_id);
-    assert!(!Arc::ptr_eq(&meter, &core.lane().agent().meter));
+    assert_ne!(core.session().id(), old_id);
+    assert!(!Arc::ptr_eq(&meter, &core.session().agent().meter));
     wire.release.notify_one();
     tokio::time::timeout(std::time::Duration::from_secs(2), async {
         while archive.0.lock().unwrap().is_empty() {
@@ -1063,10 +1073,10 @@ async fn background_spend_stays_with_its_session_after_new() {
     .await
     .unwrap();
     assert_eq!(meter.read().usage.input, 1000);
-    assert_eq!(core.lane().spent().usage.input, 0);
+    assert_eq!(core.session().spent().usage.input, 0);
     // The tool rearmed for the new session must use that session's fresh meter too.
     let next = core
-        .lane()
+        .session()
         .agent()
         .brief
         .registry
@@ -1074,7 +1084,7 @@ async fn background_spend_stays_with_its_session_after_new() {
         .unwrap();
     next.execute(
         serde_json::json!({"description":"new task", "prompt":"answer", "background":true}),
-        core.lane().ctx(),
+        core.session().ctx(),
     )
     .await
     .unwrap();
@@ -1083,6 +1093,6 @@ async fn background_spend_stays_with_its_session_after_new() {
     tokio::time::timeout(std::time::Duration::from_secs(2), table.wait_tasks())
         .await
         .unwrap();
-    assert_eq!(core.lane().spent().usage.input, 1000);
+    assert_eq!(core.session().spent().usage.input, 1000);
     assert_eq!(meter.read().usage.input, 1000);
 }

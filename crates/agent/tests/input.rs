@@ -298,7 +298,7 @@ async fn input_after_a_tool_call_follows_its_result_before_the_next_request() {
     );
 }
 
-// Notes filed once the read has run, as a lane's are while its run works.
+// Notes filed once the read has run, as a session's are while its run works.
 struct Noting<'a> {
     ctx: &'a Ctx,
     read: std::path::PathBuf,

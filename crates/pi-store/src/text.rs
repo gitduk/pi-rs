@@ -113,7 +113,7 @@ pub fn size(bytes: u64) -> String {
     }
 }
 
-/// Columns between tab stops, as terminals set them.
+/// Columns between session stops, as terminals set them.
 pub const TAB_STOP: usize = 8;
 
 /// Columns of one scalar. Use `grapheme_width` for displayed text.
@@ -240,8 +240,8 @@ pub fn width(s: &str) -> usize {
     graphemes(&shown.text).fold(0, |col, (_, g)| col + grapheme_width(g, col))
 }
 
-/// `s` with each tab spelled as the spaces it runs to; a `\n` starts over.
-pub fn expand_tabs(s: &str) -> String {
+/// `s` with each session spelled as the spaces it runs to; a `\n` starts over.
+pub fn expand_sessions(s: &str) -> String {
     let shown = DisplayText::new(s);
     let (mut from, mut col) = (0, 0);
     let mut out = String::with_capacity(s.len());
@@ -395,12 +395,12 @@ pub fn last_line(s: &str) -> String {
 }
 
 /// A printed line as a terminal leaves it: what follows its last `\r` that
-/// has anything, tabs as spaces, escapes and other controls dropped.
+/// has anything, sessions as spaces, escapes and other controls dropped.
 pub fn screen_line(line: &str) -> String {
     let shown = (line.rsplit('\r'))
         .find(|part| !part.is_empty())
         .unwrap_or_default();
-    bare(&expand_tabs(shown))
+    bare(&expand_sessions(shown))
 }
 
 fn bare(s: &str) -> String {
@@ -522,13 +522,13 @@ mod tests {
         assert_eq!(clip_more("abcdefg", 6, true), "abcde…");
     }
 
-    // One tab rule for every surface: to the next stop, from where it starts.
+    // One session rule for every surface: to the next stop, from where it starts.
     #[test]
-    fn a_tab_runs_to_its_stop() {
+    fn a_session_runs_to_its_stop() {
         assert_eq!(width("\tx"), TAB_STOP + 1);
         assert_eq!(width("ab\tx"), TAB_STOP + 1);
         assert_eq!(
-            expand_tabs("ab\tx\n\ty"),
+            expand_sessions("ab\tx\n\ty"),
             format!("ab{}x\n{}y", " ".repeat(6), " ".repeat(8))
         );
         assert_eq!(width("\x1b[31m\tx"), TAB_STOP + 1);

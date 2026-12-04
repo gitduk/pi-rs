@@ -118,11 +118,11 @@ pub(crate) const BUILTIN: &[Command] = &[
         |_, rest| Intent::Builtin(Builtin::Worktree(rest)),
     ),
     Command::builtin(
-        "/tab",
+        "/session",
         Args::Subcommands {
             commands: &[Subcommand {
                 word: CLOSE_TAB,
-                help: "close the current tab, keeping its session on disk",
+                help: "close the current session, keeping its session on disk",
                 args: Args::None,
             }],
             fallback: Some(Parameter {
@@ -131,11 +131,11 @@ pub(crate) const BUILTIN: &[Command] = &[
                 values: Values::Text,
             }),
         },
-        "open a tab per name, each called and addressed by that name, or close the current one",
+        "open a session per name, each called and addressed by that name, or close the current one",
         |_, rest| {
             Intent::Builtin(match rest.as_str() {
-                CLOSE_TAB => Builtin::CloseTab,
-                _ => Builtin::Tab(rest),
+                CLOSE_TAB => Builtin::CloseSession,
+                _ => Builtin::Session(rest),
             })
         },
     ),

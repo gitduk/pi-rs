@@ -9,7 +9,7 @@ pub use settle::{Recovery, Returned, Settlement};
 
 use super::messages::AdmittedInput;
 use super::{Done, Request, Turn};
-use crate::core::lane::{Lane, Save};
+use crate::core::session::{Save, Session};
 use crate::driver::{Ended, background::Table};
 use agent::session::{Entry, EntryId};
 use std::sync::Arc;
@@ -30,20 +30,20 @@ pub struct Opened {
 
 /// Move one admitted request into execution on its original session.
 pub fn prepare(
-    lane: &mut Lane,
+    session: &mut Session,
     input: AdmittedInput,
     request: Request,
     store: &pi_store::session::Store,
     executions: Arc<Table>,
     retry: agent::Retry,
 ) -> Result<Opened, String> {
-    if request.lane != lane.token() || input.message().session().as_str() != lane.id() {
+    if request.session != session.token() || input.message().session().as_str() != session.id() {
         return Err("input belongs to a different session".into());
     }
-    if !lane.ready_for_input() || !input.is_next() {
+    if !session.ready_for_input() || !input.is_next() {
         return Err("input is not ready to run".into());
     }
-    let Some(mut session) = lane.take_session() else {
+    let Some(mut chat) = session.take_session() else {
         input.reject(super::messages::Failure {
             code: "SESSION_UNAVAILABLE".into(),
             message: "session transcript is unavailable".into(),
@@ -53,34 +53,34 @@ pub fn prepare(
     let (prompt, responder) = match input.start() {
         Ok(started) => started,
         Err(error) => {
-            lane.return_session(session);
+            session.return_session(chat);
             return Err(error.to_string());
         }
     };
-    let previous = session.entries().len();
-    let entry = session.send(prompt);
-    let entries = session.entries()[previous..].to_vec();
-    let cancel = lane.ctx().cancel.child_token();
-    let save = Save::of(lane, store);
+    let previous = chat.entries().len();
+    let entry = chat.send(prompt);
+    let entries = chat.entries()[previous..].to_vec();
+    let cancel = session.ctx().cancel.child_token();
+    let save = Save::of(session, store);
     let turn = Turn {
         responder,
         request,
-        session,
-        agent: lane.agent().clone(),
-        ctx: lane.ctx_for(cancel.clone()),
-        events: lane.sender().clone(),
+        session: chat,
+        agent: session.agent().clone(),
+        ctx: session.ctx_for(cancel.clone()),
+        events: session.sender().clone(),
         input: crate::driver::input::Input::new(
-            lane.root().to_path_buf(),
+            session.root().to_path_buf(),
             executions,
-            lane.notes(),
+            session.notes(),
         )
-        .with_queue(lane.queue().clone())
-        .with_checkpoint(save.clone(), lane.agent().meter.clone()),
+        .with_queue(session.queue().clone())
+        .with_checkpoint(save.clone(), session.agent().meter.clone()),
         retry,
     };
-    lane.seed_meter();
-    lane.begin_for(request, cancel);
-    tracing::info!(target: "pi::session", request = request.id, lane = request.lane, message_id = turn.responder.request().id().as_str(), session = lane.id(), "model execution started");
+    session.seed_meter();
+    session.begin_for(request, cancel);
+    tracing::info!(target: "pi::session", request = request.id, token = request.session, message_id = turn.responder.request().id().as_str(), session = session.id(), "model execution started");
     Ok(Opened {
         input: entry,
         entries,
@@ -129,15 +129,15 @@ impl ModelRun {
 impl crate::core::Core {
     /// One eligible input per idle session. Selection does not depend on a frontend.
     pub fn take_ready_inputs(&self) -> Vec<super::queue::Queued> {
-        ready(self.lanes.all())
+        ready(self.sessions.all())
     }
 }
 
-fn ready(lanes: &[Lane]) -> Vec<super::queue::Queued> {
-    lanes
+fn ready(sessions: &[Session]) -> Vec<super::queue::Queued> {
+    sessions
         .iter()
-        .filter(|lane| lane.ready_for_input())
-        .filter_map(|lane| lane.queue().pop_ready())
+        .filter(|session| session.ready_for_input())
+        .filter_map(|session| session.queue().pop_ready())
         .collect()
 }
 

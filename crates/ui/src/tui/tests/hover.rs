@@ -28,22 +28,22 @@ fn one_line_row(i: u64) -> Row {
 fn a_row_landing_under_a_still_pointer_paints_the_hover_where_the_pointer_is() {
     let mut ui = test_ui(40, 12);
     ui.show_thinking = true;
-    let (_dir, lane) = a_running_lane();
+    let (_dir, session) = a_running_session();
     let mut view = View::default();
     for i in 0..12 {
         view.surface.scrollback.push(one_line_row(i));
     }
-    ui.flush(&lane, &mut view);
+    ui.flush(&session, &mut view);
     let (col, row) = (4, ui.regions.history.y + 3);
     ui.on_mouse_move(&mut view, col, row);
-    ui.flush(&lane, &mut view);
-    ui.flush(&lane, &mut view);
+    ui.flush(&session, &mut view);
+    ui.flush(&session, &mut view);
     assert!(bold_at(&ui, col, row), "the hover lands: {:?}", ui.drawn[3]);
 
     // A row lands, so every row above the live text is a line further up.
     for i in 0..5 {
         view.surface.scrollback.push(one_line_row(99 + i));
-        ui.flush(&lane, &mut view);
+        ui.flush(&session, &mut view);
         // A frame of the new layout shows its own hover, never a stale one.
         assert!(
             !text_at(&ui, row).contains("thought") || bold_at(&ui, col, row),
@@ -51,7 +51,7 @@ fn a_row_landing_under_a_still_pointer_paints_the_hover_where_the_pointer_is() {
             text_at(&ui, row)
         );
         if std::mem::take(&mut ui.redraw) {
-            ui.flush(&lane, &mut view);
+            ui.flush(&session, &mut view);
         }
         assert!(
             bold_at(&ui, col, row),

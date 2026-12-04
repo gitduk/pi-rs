@@ -18,9 +18,9 @@ const ASK: usize = 2_000;
 
 /// A title a model wrote, on its way back to the session it is for.
 pub struct Titled {
-    pub lane: u64,
+    pub token: u64,
     /// The session the question came from: a `/new` or `/resume` in the
-    /// meantime leaves this lane holding another one.
+    /// meantime leaves this session holding another one.
     pub session: String,
     pub title: String,
 }
@@ -32,17 +32,17 @@ impl Core {
     /// none of that moment belongs to the turn, nor may a run in flight wait
     /// for a name it does not use.
     pub(crate) fn start_title(&mut self, at: usize, ask: String) {
-        let lane = self.lanes.at(at);
-        if !self.naming || lane.name().is_some() || lane.title().is_some() {
+        let session = self.sessions.at(at);
+        if !self.naming || session.name().is_some() || session.title().is_some() {
             return;
         }
         if ask.trim().is_empty() {
             return;
         }
-        let agent = lane.agent().clone();
-        let idle = lane.resolved().retry.idle;
-        let session = lane.id().to_owned();
-        let token = lane.token();
+        let agent = session.agent().clone();
+        let idle = session.resolved().retry.idle;
+        let token = session.token();
+        let id = session.id().to_owned();
         let titles = self.runtime.titles();
         tokio::spawn(async move {
             let (wire, spec) = agent.side();
@@ -53,20 +53,20 @@ impl Core {
                 pi_store::text::clip(&ask, ASK),
                 MAX_TOKENS,
                 idle,
-                Some(&session),
+                Some(&id),
             )
             .await;
             let title = match asked {
                 Ok((text, ..)) => for_row(&text),
                 Err(error) => {
-                    tracing::info!(target: "pi::session", session, %error, "no title this time");
+                    tracing::info!(target: "pi::session", session = %id, %error, "no title this time");
                     None
                 }
             };
             if let Some(title) = title {
                 let _ = titles.send(Titled {
-                    lane: token,
-                    session,
+                    token,
+                    session: id,
                     title,
                 });
             }
@@ -76,16 +76,16 @@ impl Core {
     /// Put a title on the session it was written for, and file it: `/resume`
     /// reads its row off the file, so the row has to be able to show it now.
     pub(crate) fn land_title(&mut self, titled: Titled) {
-        let Some(at) = self.position_of(titled.lane) else {
+        let Some(at) = self.position_of(titled.token) else {
             return;
         };
-        // The lane has to hold the session that asked, and a name the user
+        // The session has to hold the session that asked, and a name the user
         // gave while the model was thinking is the one that stands.
-        if self.lanes[at].id() != titled.session || self.lanes[at].name().is_some() {
+        if self.sessions[at].id() != titled.session || self.sessions[at].name().is_some() {
             return;
         }
-        self.lanes.at_mut(at).set_title(Some(titled.title));
-        self.save_lane_behind(at);
+        self.sessions.at_mut(at).set_title(Some(titled.title));
+        self.save_session_behind(at);
     }
 }
 

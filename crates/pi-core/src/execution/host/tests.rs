@@ -1,5 +1,5 @@
 use super::*;
-use crate::core::lane::Opening;
+use crate::core::session::{Opening, Session as Open};
 use crate::driver::Origin;
 use crate::execution::messages::Messages;
 use agent::session::{Prompt, Session};
@@ -45,7 +45,7 @@ impl llm::Transport for Wire {
     }
 }
 
-fn lane(root: &Path, wire: Arc<Wire>) -> Lane {
+fn session(root: &Path, wire: Arc<Wire>) -> Open {
     let spec = llm::model::ModelSpec {
         model: "fixture".into(),
         wire_id: None,
@@ -64,11 +64,11 @@ fn lane(root: &Path, wire: Arc<Wire>) -> Lane {
         pricing: Default::default(),
     };
     let id = pi_store::session::new_id();
-    let mut resolved = crate::core::lane::a_resolved("");
+    let mut resolved = crate::core::session::a_resolved("");
     Arc::make_mut(&mut resolved).watched =
         crate::core::resolve::watched(&crate::args::Pinned::default(), root);
     let environment = crate::core::environment::Environment::fixture(resolved.commands.clone());
-    let mut lane = Lane::opened(Opening {
+    let mut session = Open::opened(Opening {
         id: id.clone(),
         ..Opening::new(
             Arc::new(agent::Agent::new(wire, spec)),
@@ -78,8 +78,8 @@ fn lane(root: &Path, wire: Arc<Wire>) -> Lane {
             environment,
         )
     });
-    lane.return_session(Session::new());
-    lane
+    session.return_session(Session::new());
+    session
 }
 
 fn prompt() -> Prompt {
@@ -97,12 +97,12 @@ async fn a_model_run_saves_without_a_frontend_receiving_its_completion() {
     let dir = tempfile::tempdir().unwrap();
     let store = pi_store::session::Store::new(dir.path().join("state"));
     let wire = Arc::new(Wire::default());
-    let mut lane = lane(dir.path(), wire.clone());
-    let input = lane.messages().admit(Origin::Typed, prompt()).unwrap();
+    let mut session = session(dir.path(), wire.clone());
+    let input = session.messages().admit(Origin::Typed, prompt()).unwrap();
     let request_id = input.message().request_id().unwrap();
-    let request = Request::new(Origin::Typed, lane.token());
+    let request = Request::new(Origin::Typed, session.token());
     let opened = prepare(
-        &mut lane,
+        &mut session,
         input,
         request,
         &store,
@@ -111,16 +111,16 @@ async fn a_model_run_saves_without_a_frontend_receiving_its_completion() {
     )
     .unwrap();
     assert_eq!(opened.run.message().request_id().unwrap(), request_id);
-    assert!(lane.is_running());
-    assert!(lane.session().is_none());
+    assert!(session.is_running());
+    assert!(session.session().is_none());
     let task = tokio::spawn(opened.run.run());
     wire.entered.notified().await;
-    lane.set_name(Some("renamed during execution".into()));
+    session.set_name(Some("renamed during execution".into()));
     wire.release.notify_one();
     let done = task.await.unwrap();
     assert_eq!(done.request, request);
     assert!(matches!(done.ended(), Ended::Done));
-    let path = store.path_of(lane.root(), lane.id());
+    let path = store.path_of(session.root(), session.id());
     let stored = pi_store::session::Store::read(&path).unwrap();
     assert_eq!(stored.name.as_deref(), Some("renamed during execution"));
     assert!(
@@ -130,15 +130,15 @@ async fn a_model_run_saves_without_a_frontend_receiving_its_completion() {
             .iter()
             .any(|entry| matches!(entry, Entry::Answer { .. }))
     );
-    let restored = Messages::load(lane.messages().session(), &path).unwrap();
+    let restored = Messages::load(session.messages().session(), &path).unwrap();
     let response = restored.response(&request_id).unwrap().unwrap();
     assert_eq!(
         response.body(),
         &[message::Block::Text("complete answer".into())]
     );
-    let (session, _) = done.ran.unwrap();
-    lane.return_session(session);
-    lane.finish();
+    let (chat, _) = done.ran.unwrap();
+    session.return_session(chat);
+    session.finish();
 }
 
 #[tokio::test]
@@ -146,12 +146,12 @@ async fn cancellation_is_saved_before_the_model_run_returns() {
     let dir = tempfile::tempdir().unwrap();
     let store = pi_store::session::Store::new(dir.path().join("state"));
     let wire = Arc::new(Wire::default());
-    let mut lane = lane(dir.path(), wire.clone());
-    let input = lane.messages().admit(Origin::Typed, prompt()).unwrap();
+    let mut session = session(dir.path(), wire.clone());
+    let input = session.messages().admit(Origin::Typed, prompt()).unwrap();
     let id = input.message().request_id().unwrap();
-    let request = Request::new(Origin::Typed, lane.token());
+    let request = Request::new(Origin::Typed, session.token());
     let opened = prepare(
-        &mut lane,
+        &mut session,
         input,
         request,
         &store,
@@ -161,11 +161,11 @@ async fn cancellation_is_saved_before_the_model_run_returns() {
     .unwrap();
     let task = tokio::spawn(opened.run.run());
     wire.entered.notified().await;
-    lane.cancel();
+    session.cancel();
     let done = task.await.unwrap();
     assert!(matches!(done.ended(), Ended::Stopped));
-    let path = store.path_of(lane.root(), lane.id());
-    let restored = Messages::load(lane.messages().session(), &path).unwrap();
+    let path = store.path_of(session.root(), session.id());
+    let restored = Messages::load(session.messages().session(), &path).unwrap();
     assert!(matches!(
         restored.response(&id).unwrap().unwrap().kind(),
         message::Kind::Response {
@@ -220,26 +220,26 @@ fn readiness_covers_every_open_session_and_skips_only_busy_sessions() {
     use crate::execution::queue::{Pending, Queued};
     let a = tempfile::tempdir().unwrap();
     let b = tempfile::tempdir().unwrap();
-    let mut lanes = vec![
-        lane(a.path(), Arc::default()),
-        lane(b.path(), Arc::default()),
+    let mut sessions = vec![
+        session(a.path(), Arc::default()),
+        session(b.path(), Arc::default()),
     ];
-    for lane in &lanes {
-        let input = lane.messages().admit(Origin::Typed, prompt()).unwrap();
-        lane.queue().push(Queued {
+    for session in &sessions {
+        let input = session.messages().admit(Origin::Typed, prompt()).unwrap();
+        session.queue().push(Queued {
             input: Pending::Prompt(input),
-            request: Request::new(Origin::Typed, lane.token()),
+            request: Request::new(Origin::Typed, session.token()),
             line: None,
             note: String::new(),
         });
     }
-    lanes[0].begin(tokio_util::sync::CancellationToken::new());
-    let selected = ready(&lanes);
+    sessions[0].begin(tokio_util::sync::CancellationToken::new());
+    let selected = ready(&sessions);
     assert_eq!(selected.len(), 1);
-    assert_eq!(selected[0].request.lane, lanes[1].token());
-    assert_eq!(lanes[0].queue().lock().len(), 1);
-    lanes[0].finish();
-    assert_eq!(ready(&lanes)[0].request.lane, lanes[0].token());
+    assert_eq!(selected[0].request.session, sessions[1].token());
+    assert_eq!(sessions[0].queue().lock().len(), 1);
+    sessions[0].finish();
+    assert_eq!(ready(&sessions)[0].request.session, sessions[0].token());
 }
 
 #[tokio::test]
@@ -250,14 +250,14 @@ async fn a_crashed_model_keeps_the_native_archive_and_saves_its_terminal_message
         panic: true,
         ..Default::default()
     });
-    let mut lane = lane(dir.path(), wire.clone());
+    let mut session = session(dir.path(), wire.clone());
     let original = Session::new();
     let path = store
         .save(
-            lane.root(),
+            session.root(),
             pi_store::session::Header {
-                id: lane.id(),
-                model: lane.model(),
+                id: session.id(),
+                model: session.model(),
                 name: None,
                 title: None,
                 role: None,
@@ -268,11 +268,11 @@ async fn a_crashed_model_keeps_the_native_archive_and_saves_its_terminal_message
         )
         .unwrap();
     let before = pi_store::session::Store::read(&path).unwrap().session;
-    let input = lane.messages().admit(Origin::Typed, prompt()).unwrap();
+    let input = session.messages().admit(Origin::Typed, prompt()).unwrap();
     let id = input.message().request_id().unwrap();
-    let request = Request::new(Origin::Typed, lane.token());
+    let request = Request::new(Origin::Typed, session.token());
     let opened = prepare(
-        &mut lane,
+        &mut session,
         input,
         request,
         &store,
@@ -288,7 +288,7 @@ async fn a_crashed_model_keeps_the_native_archive_and_saves_its_terminal_message
     let saved = pi_store::session::Store::read(&path).unwrap().session;
     assert!(before.entries().is_empty());
     assert_eq!(saved.last_prompt().unwrap().text, prompt().text);
-    let restored = Messages::load(lane.messages().session(), &path).unwrap();
+    let restored = Messages::load(session.messages().session(), &path).unwrap();
     assert!(matches!(
         restored.response(&id).unwrap().unwrap().kind(),
         message::Kind::Response {

@@ -434,7 +434,7 @@ impl Core {
     pub fn refresh_models(&mut self) -> Option<Vec<String>> {
         let config = self.config().clone();
         let Some(refresh) = self.catalog.poll(&self.pinned, &config) else {
-            self.catalog.publish_status(self.lane().resolved());
+            self.catalog.publish_status(self.session().resolved());
             return None;
         };
         let mut notes = refresh.notes;
@@ -453,14 +453,14 @@ impl Core {
                 Err(why) => notes.push(why),
             }
         } else if !notes.is_empty() {
-            let spec = self.lane().agent().spec();
+            let spec = self.session().agent().spec();
             notes.extend(crate::core::dial::assumed(
                 &self.pinned,
                 self.config(),
                 spec,
             ));
         }
-        self.catalog.publish_status(self.lane().resolved());
+        self.catalog.publish_status(self.session().resolved());
         (!notes.is_empty()).then_some(notes)
     }
 }
@@ -545,8 +545,8 @@ max_output_tokens = 2048
         .unwrap()
     }
 
-    async fn two_lanes(root: &std::path::Path, file: &std::path::Path, discover: bool) -> Core {
-        use crate::core::lane::{Lane, Opening, a_resolved};
+    async fn two_sessions(root: &std::path::Path, file: &std::path::Path, discover: bool) -> Core {
+        use crate::core::session::{Opening, Session, a_resolved};
         use std::sync::Arc;
 
         let pinned = Pinned {
@@ -572,7 +572,7 @@ max_output_tokens = 2048
                 .unwrap();
         let agent = Arc::new(agent::Agent::new(dialled.transport, dialled.spec));
         let config = Arc::new(config);
-        let lanes = ["one", "two"]
+        let sessions = ["one", "two"]
             .into_iter()
             .map(|name| {
                 let root = root.join(name);
@@ -584,7 +584,7 @@ max_output_tokens = 2048
                     resolved.commands.clone(),
                     crate::core::mcp::Live::default(),
                 );
-                Lane::opened(Opening::new(
+                Session::opened(Opening::new(
                     agent.clone(),
                     resolved,
                     tool::Ctx::new(tool::Workspace::new(root).unwrap()),
@@ -592,15 +592,16 @@ max_output_tokens = 2048
                 ))
             })
             .collect::<Vec<_>>();
-        let mut lanes = lanes.into_iter();
-        let mut ring = crate::core::lanes::Lanes::of(lanes.next().expect("a first lane"));
-        ring.push(lanes.next().expect("a second lane"));
+        let mut sessions = sessions.into_iter();
+        let mut ring =
+            crate::core::sessions::Sessions::of(sessions.next().expect("a first session"));
+        ring.push(sessions.next().expect("a second session"));
         let mut core = Core {
             runtime: Default::default(),
             store: pi_store::session::Store::new(root.join("state")),
             catalog,
             pinned,
-            lanes: ring,
+            sessions: ring,
             executions: None,
             services: None,
             naming: false,
@@ -609,13 +610,13 @@ max_output_tokens = 2048
             surface: &[],
         };
         core.try_reload().unwrap();
-        core.lanes.show(1);
+        core.sessions.show(1);
         core.try_reload().unwrap();
         core
     }
 
     #[tokio::test]
-    async fn each_lane_installs_the_rotated_provider_credential() {
+    async fn each_session_installs_the_rotated_provider_credential() {
         use llm::Transport as _;
         let dir = tempfile::tempdir().unwrap();
         let file = dir.path().join("settings.toml");
@@ -633,13 +634,13 @@ context_window = 128000
             )
         };
         std::fs::write(&file, body("old-test-key")).unwrap();
-        let mut core = two_lanes(dir.path(), &file, false).await;
+        let mut core = two_sessions(dir.path(), &file, false).await;
         std::fs::write(&file, body("new-test-key")).unwrap();
         core.try_reload().unwrap();
-        core.lanes.show(0);
+        core.sessions.show(0);
         core.refresh_config().unwrap();
 
-        let agent = core.lane().agent();
+        let agent = core.session().agent();
         let _ = agent
             .wire()
             .stream(agent.spec(), &llm::Request::default())
@@ -655,7 +656,7 @@ context_window = 128000
     }
 
     #[tokio::test]
-    async fn a_lane_applies_new_catalog_facts_without_a_file_edit() {
+    async fn a_session_applies_new_catalog_facts_without_a_file_edit() {
         let dir = tempfile::tempdir().unwrap();
         let file = dir.path().join("settings.toml");
         let catalog = |window| json!({"data": [{"id": "m", "context_window": window}]});
@@ -665,7 +666,7 @@ context_window = 128000
             format!("[provider.local]\nbase_url = \"{url}\"\nformat = \"chat\"\n"),
         )
         .unwrap();
-        let mut core = two_lanes(dir.path(), &file, true).await;
+        let mut core = two_sessions(dir.path(), &file, true).await;
         core.dispatch(crate::input::Intent::Builtin(
             crate::input::Builtin::RefreshModels,
         ));
@@ -679,14 +680,14 @@ context_window = 128000
         })
         .await
         .unwrap();
-        assert_eq!(core.lane().agent().spec().context_window, 300000);
-        core.lanes.show(0);
+        assert_eq!(core.session().agent().spec().context_window, 300000);
+        core.sessions.show(0);
         let said = core.refresh_model_config().unwrap();
         assert!(
             said.is_empty(),
             "applying facts alone says nothing: {said:?}"
         );
-        assert_eq!(core.lane().agent().spec().context_window, 300000);
+        assert_eq!(core.session().agent().spec().context_window, 300000);
         assert!(
             core.refresh_model_config().is_none(),
             "the current generation is already applied"
@@ -919,20 +920,20 @@ format = "chat"
             )
         };
         std::fs::write(&file, body("first-key")).unwrap();
-        let mut core = two_lanes(dir.path(), &file, true).await;
-        assert_eq!(core.lane().agent().spec().context_window, 200000);
+        let mut core = two_sessions(dir.path(), &file, true).await;
+        assert_eq!(core.session().agent().spec().context_window, 200000);
 
         std::fs::write(&file, body("second-key")).unwrap();
         core.try_reload().unwrap();
         assert_eq!(
-            core.lane().agent().spec().context_window,
+            core.session().agent().spec().context_window,
             128000,
             "the new credential cannot inherit facts read under the old credential"
         );
     }
 
     #[tokio::test]
-    async fn a_lane_opened_after_discovery_is_already_current() {
+    async fn a_session_opened_after_discovery_is_already_current() {
         let dir = tempfile::tempdir().unwrap();
         let file = dir.path().join("settings.toml");
         let (url, _) = server(vec![(
@@ -944,14 +945,14 @@ format = "chat"
             format!("[provider.local]\nbase_url = \"{url}\"\nformat = \"chat\"\n"),
         )
         .unwrap();
-        let mut core = two_lanes(dir.path(), &file, true).await;
+        let mut core = two_sessions(dir.path(), &file, true).await;
         assert_ne!(core.catalog.generation(), Generation::default());
 
         let root = dir.path().join("three");
         std::fs::create_dir_all(root.join(".git")).unwrap();
-        core.open_lane(tool::Workspace::new(root).unwrap(), 0)
+        core.open_session(tool::Workspace::new(root).unwrap(), 0)
             .unwrap();
-        let resolved = core.lane().resolved();
+        let resolved = core.session().resolved();
         assert!(resolved.notes.is_empty(), "{:?}", resolved.notes);
         assert_eq!(resolved.catalog_generation, core.catalog.generation());
         assert!(core.refresh_model_config().is_none());
@@ -968,7 +969,7 @@ format = "chat"
             format!("[provider.local]\nbase_url = \"{url}\"\nformat = \"chat\"\n"),
         )
         .unwrap();
-        let mut core = two_lanes(dir.path(), &file, false).await;
+        let mut core = two_sessions(dir.path(), &file, false).await;
         core.dispatch(crate::input::Intent::Builtin(
             crate::input::Builtin::RefreshModels,
         ));

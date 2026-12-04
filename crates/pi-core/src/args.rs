@@ -92,30 +92,30 @@ pub struct Args {
     /// A checkout to open again beside `--cwd`, as `ID=ROOT` (ID empty when
     /// nothing was filed there); repeated, in the order they were open.
     #[arg(long, value_name = "ID=ROOT", hide = true)]
-    pub lane: Vec<String>,
+    pub session: Vec<String>,
 }
 
-/// One `--lane` value.
-pub fn lane_arg(root: &std::path::Path, id: Option<&str>) -> String {
+/// One `--session` value.
+pub fn session_arg(root: &std::path::Path, id: Option<&str>) -> String {
     format!("{}={}", id.unwrap_or_default(), root.display())
 }
 
-/// The command line a restart starts pi with: in `lanes[front]`, on its
-/// session, every other lane carried as a `--lane`, then `flags`.
+/// The command line a restart starts pi with: in `sessions[front]`, on its
+/// session, every other session carried as a `--session`, then `flags`.
 pub fn restart(
-    lanes: &[(std::path::PathBuf, Option<String>)],
+    sessions: &[(std::path::PathBuf, Option<String>)],
     front: usize,
     flags: &[String],
 ) -> Vec<std::ffi::OsString> {
-    let (root, id) = &lanes[front];
+    let (root, id) = &sessions[front];
     let mut out = vec!["-C".into(), root.into()];
     if let Some(id) = id {
         out.extend(["--resume".into(), id.into()]);
     }
-    // Alone, the lane in front is all there is to carry.
-    if lanes.len() > 1 {
-        for (root, id) in lanes {
-            out.extend(["--lane".into(), lane_arg(root, id.as_deref()).into()]);
+    // Alone, the session in front is all there is to carry.
+    if sessions.len() > 1 {
+        for (root, id) in sessions {
+            out.extend(["--session".into(), session_arg(root, id.as_deref()).into()]);
         }
     }
     out.extend(flags.iter().map(Into::into));
@@ -179,10 +179,10 @@ impl Pinned {
 }
 
 impl Args {
-    /// The `--lane`s, as [`Core::reopen`](crate::core::Core::reopen) takes them.
-    pub fn lanes(&self) -> Vec<(std::path::PathBuf, Option<String>)> {
+    /// The `--session`s, as [`Core::reopen`](crate::core::Core::reopen) takes them.
+    pub fn sessions(&self) -> Vec<(std::path::PathBuf, Option<String>)> {
         // An id never holds `=`, so the first one ends it.
-        (self.lane.iter())
+        (self.session.iter())
             .filter_map(|arg| arg.split_once('='))
             .map(|(id, root)| (root.into(), (!id.is_empty()).then(|| id.to_string())))
             .collect()
@@ -206,18 +206,18 @@ impl Args {
 
 #[cfg(test)]
 mod tests {
-    use super::{Args, Pinned, lane_arg};
+    use super::{Args, Pinned, session_arg};
     use clap::Parser;
     use std::path::{Path, PathBuf};
 
     // What a restart writes is what the next pi reads, `=` in a path and all.
     #[test]
-    fn a_lane_reads_back_as_it_was_written() {
-        let filed = lane_arg(Path::new("/w/a=b"), Some("1792332839-3028349-1"));
-        let fresh = lane_arg(Path::new("/w/c"), None);
-        let args = Args::parse_from(["pi", "--lane", &filed, "--lane", &fresh]);
+    fn a_session_reads_back_as_it_was_written() {
+        let filed = session_arg(Path::new("/w/a=b"), Some("1792332839-3028349-1"));
+        let fresh = session_arg(Path::new("/w/c"), None);
+        let args = Args::parse_from(["pi", "--session", &filed, "--session", &fresh]);
         assert_eq!(
-            args.lanes(),
+            args.sessions(),
             [
                 (PathBuf::from("/w/a=b"), Some("1792332839-3028349-1".into())),
                 (PathBuf::from("/w/c"), None),

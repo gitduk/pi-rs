@@ -472,7 +472,7 @@ fn edit_choices(files: &[EditChoice], head: &str, typed: &str) -> Vec<Candidate>
         .filter(|file| file.name.starts_with(typed) || file.basename.starts_with(typed))
         .map(|file| {
             let name = &file.name;
-            // Keep the exact path when Enter or Tab sends it back through the parser.
+            // Keep the exact path when Enter or Session sends it back through the parser.
             let value = if name.trim() != name || name.starts_with('"') {
                 std::borrow::Cow::Owned(
                     serde_json::to_string(name).expect("serializing a filename cannot fail"),

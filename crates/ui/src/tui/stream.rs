@@ -9,7 +9,7 @@ use super::view::{Doing, Retry, StreamKind, Surface, View};
 use crate::render;
 use agent::Event;
 use agent::session::Entry as LogEntry;
-use pi_core::core::lane::Lane;
+use pi_core::core::session::Session;
 use ratatui::text::{Line, Text};
 use std::time::{Duration, Instant};
 
@@ -108,12 +108,12 @@ impl Ui {
     }
 
     #[cfg(test)]
-    pub(super) fn on_event(&mut self, lane: &mut Lane, view: &mut View, event: Event) {
-        lane.note(&event);
-        self.render_event(lane, view, event);
+    pub(super) fn on_event(&mut self, session: &mut Session, view: &mut View, event: Event) {
+        session.note(&event);
+        self.render_event(session, view, event);
     }
 
-    pub(super) fn render_event(&mut self, lane: &mut Lane, view: &mut View, event: Event) {
+    pub(super) fn render_event(&mut self, session: &mut Session, view: &mut View, event: Event) {
         // Anything the model produces spends the chance to unsend: past this
         // the prompt has been answered, not merely sent. A prompt that joined
         // the run spends it too — one unsend would hand back that prompt and
@@ -151,7 +151,7 @@ impl Ui {
             // it, since it is about that reply and stays true of it.
             Event::Warning(w) => {
                 self.close(view);
-                self.say_notice_kept(lane, view, w);
+                self.say_notice_kept(session, view, w);
             }
             // State, not rows: the usage line marks it, `/status` says why.
             Event::Refit(_) => {}
@@ -160,14 +160,14 @@ impl Ui {
             Event::Compacted(r) => {
                 self.close(view);
                 let line = pi_core::core::meter::compaction_line(r);
-                self.say_notice_kept(lane, view, &line);
+                self.say_notice_kept(session, view, &line);
             }
             // A call's events are one line here: queued takes a place in the
             // group or live region, start sets its clock, end settles it,
             // each matched back by id.
             Event::ToolQueued { id, name, args } => {
                 self.close(view);
-                let cwd = view.surface.folds.keep_argument(id, args, lane.root());
+                let cwd = view.surface.folds.keep_argument(id, args, session.root());
                 view.state.tools.push(RunTool {
                     id: id.clone(),
                     name: name.clone(),
@@ -283,23 +283,23 @@ impl Ui {
     }
 
     // Filed here so the next adopt does not draw the same entry twice.
-    pub(super) fn say_notice_kept(&self, lane: &mut Lane, view: &mut View, text: &str) {
-        let kept = lane.push_notice(text);
+    pub(super) fn say_notice_kept(&self, session: &mut Session, view: &mut View, text: &str) {
+        let kept = session.push_notice(text);
         self.draw_kept(view, Row::report_lines(text, &self.paint), kept);
     }
 
     // A note is a fact filed for the model; the transcript draws no row for it.
-    pub(super) fn say_note(&self, lane: &mut Lane, view: &mut View, line: &str) {
-        let kept = lane.push_note(line);
+    pub(super) fn say_note(&self, session: &mut Session, view: &mut View, line: &str) {
+        let kept = session.push_note(line);
         self.draw_kept(view, Vec::new(), kept);
     }
 
     // A tool the person ran: the answer on screen and kept for a rebuild, the
     // note for the model.
-    pub(super) fn say_ran(&self, lane: &mut Lane, view: &mut View, shown: &str, note: &str) {
+    pub(super) fn say_ran(&self, session: &mut Session, view: &mut View, shown: &str, note: &str) {
         let rows = Row::notice_lines(shown, &self.paint);
-        let _ = lane.push_plain(shown);
-        let kept = lane.push_note(note);
+        let _ = session.push_plain(shown);
+        let kept = session.push_note(note);
         self.draw_kept(view, rows, kept);
     }
 

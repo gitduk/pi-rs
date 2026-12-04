@@ -74,19 +74,19 @@ mod tests {
         std::fs::write(&second_file, "retries = 7\n").unwrap();
         let mut core = crate::core::tests::a_repl(first.path(), Arc::default(), "m");
         core.try_reload().unwrap();
-        core.open_lane(tool::Workspace::new(second.path()).unwrap(), 0)
+        core.open_session(tool::Workspace::new(second.path()).unwrap(), 0)
             .unwrap();
         assert_eq!(core.config().retries, Some(7));
-        core.lanes.show(0);
+        core.sessions.show(0);
         assert_eq!(core.config().retries, Some(2));
         let selected = core.config().clone();
         std::fs::write(&second_file, "retries = 11\n").unwrap();
         assert!(core.refresh_config_at(1).is_some());
-        assert_eq!(core.lanes.front(), 0);
+        assert_eq!(core.sessions.front(), 0);
         assert!(Arc::ptr_eq(core.config(), &selected));
-        assert_eq!(core.lanes[1].environment().config.retries, Some(11));
-        assert_eq!(core.lanes[1].resolved().retry.attempts, 11);
-        assert_eq!(core.lanes[0].resolved().retry.attempts, 2);
+        assert_eq!(core.sessions[1].environment().config.retries, Some(11));
+        assert_eq!(core.sessions[1].resolved().retry.attempts, 11);
+        assert_eq!(core.sessions[0].resolved().retry.attempts, 2);
         assert_eq!(
             core.settings().project(),
             Some(first.path().join(".pi/settings.toml").as_path())

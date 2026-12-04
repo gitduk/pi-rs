@@ -37,7 +37,7 @@ use tokio::sync::mpsc::UnboundedReceiver;
 use crate::render::Paint;
 use crate::status;
 use crate::tty;
-use pi_core::core::lane::{Lane, Run};
+use pi_core::core::session::{Run, Session};
 use pi_core::core::{self, Core};
 use pi_core::driver::{Drivers, Origin, Said};
 use pi_core::input::commands::Choice;
@@ -51,7 +51,7 @@ use crate::theme::following_terminal;
 use menu::Lists;
 use run::Replies;
 use term::{HISTORY_KEEP, Hold, history_of, reader};
-use ui::{Mark, Tab, Ui, lane_name};
+use ui::{Mark, SessionMark, Ui, session_name};
 use view::{Pending, Queued, View, Views, front_view, prune_views, view_at};
 
 // What a folded run shows instead of what it is thinking.
@@ -91,7 +91,7 @@ fn land_handled(ui: &mut Ui, core: &Core, view: &mut View, rows: Listing) {
     ui.adopt_config(core, view);
 }
 
-// What the screen does to the lane itself, not the core. Admitted by
+// What the screen does to the session itself, not the core. Admitted by
 // `admit` (which says whether a run allows them), then carried out here.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum Deed {
@@ -118,10 +118,10 @@ pub(crate) enum Deed {
     OpenFile(PathBuf),
     // Drop the asides: the rows only drawn, never filed.
     Tidy,
-    // Step forward or back across already-open tabs.
-    StepLane(bool),
-    // Switch directly to an open tab by index.
-    SelectLane(usize),
+    // Step forward or back across already-open sessions.
+    StepSession(bool),
+    // Switch directly to an open session by index.
+    SelectSession(usize),
     // The person's answer to a question its asker waits on, or none.
     Answer {
         question: u64,
@@ -149,8 +149,8 @@ impl Deed {
             | Deed::RestartCommands(_)
             | Deed::OpenFile(_)
             | Deed::Tidy
-            | Deed::StepLane(_)
-            | Deed::SelectLane(_)
+            | Deed::StepSession(_)
+            | Deed::SelectSession(_)
             | Deed::Answer { .. } => Fate::Now,
         }
     }
@@ -170,26 +170,26 @@ enum Wake {
     Do(Asked, Option<String>),
     // A waiting operation, with the identity assigned when it entered the queue.
     Queued(Queued),
-    // A turn ended and has to be settled, whichever lane it belongs to.
+    // A turn ended and has to be settled, whichever session it belongs to.
     Runtime(pi_core::execution::host::Event),
     OpenInEditor(PathBuf),
     // Something only the screen cares about.
     Nothing,
-    // Leave. Not a `break` at the arm: the way out has lanes to settle.
+    // Leave. Not a `break` at the arm: the way out has sessions to settle.
     Leave(&'static str),
 }
 
 /// How the surface was left.
 pub enum Ended {
     Quit,
-    /// A different pi installed: run it on every lane.
+    /// A different pi installed: run it on every session.
     Restart(core::Restart),
 }
 
 pub struct Tui {
     core: Core,
-    // What each lane looks like, keyed by token — held here, not on the
-    // lane, since the lane list reorders/drops lanes by identity.
+    // What each session looks like, keyed by token — held here, not on the
+    // session, since the session list reorders/drops sessions by identity.
     views: Views,
     ui: Ui,
     events: UnboundedReceiver<TermEvent>,
@@ -224,7 +224,7 @@ impl Tui {
             core.config().key_table.clone(),
             core.choices(),
             core.commands().clone(),
-            Lists::new(core.store.clone(), core.lane_mut().root().to_path_buf()),
+            Lists::new(core.store.clone(), core.session_mut().root().to_path_buf()),
             paint,
         );
         ui.mcp = core.mcp().clone();
@@ -234,19 +234,19 @@ impl Tui {
         // Asking the terminal read it, so it is typed in here: the keyboard
         // reader would never see those bytes again.
         ui.editor.insert_str(&answer.typed);
-        ui.at_root = core.lane().root().to_path_buf();
+        ui.at_root = core.session().root().to_path_buf();
         ui.set_vim(&core.config().vim);
         ui.show_thinking = pi_store::state::show_thinking();
         ui.persist_thinking = true;
         core.store.drop_stale_history();
-        // Every lane, not just the front: a restart carries them all over.
+        // Every session, not just the front: a restart carries them all over.
         let mut views = Views::new();
-        for lane in core.lanes.all() {
-            let view = view::opened(&mut views, lane, &ui.paint);
+        for session in core.sessions.all() {
+            let view = view::opened(&mut views, session, &ui.paint);
             // A resumed session shows its transcript from the start: the whole
             // screen is rebuildable now, so there is no reason to hide it.
-            if let Some(session) = lane.session().filter(|s| !s.is_empty()) {
-                ui.rebuild(view, session, lane.root());
+            if let Some(chat) = session.session().filter(|s| !s.is_empty()) {
+                ui.rebuild(view, chat, session.root());
             }
         }
         let (events, hold) = reader();
@@ -275,10 +275,10 @@ impl Tui {
 
     fn restarted(&mut self, line: &(String, String)) {
         let (said, note) = line;
-        let lane = self.core.lane_mut();
-        let view = view::opened(&mut self.views, lane, &self.ui.paint);
-        self.ui.say_notice_kept(lane, view, said);
-        self.ui.say_note(lane, view, note);
+        let session = self.core.session_mut();
+        let view = view::opened(&mut self.views, session, &self.ui.paint);
+        self.ui.say_notice_kept(session, view, said);
+        self.ui.say_note(session, view, note);
     }
 
     // A surface on an in-memory screen, for tests driving the loop's
@@ -291,11 +291,11 @@ impl Tui {
             core.config().key_table.clone(),
             core.choices(),
             core.commands().clone(),
-            Lists::new(core.store.clone(), core.lane_mut().root().to_path_buf()),
+            Lists::new(core.store.clone(), core.session_mut().root().to_path_buf()),
             paint,
         );
         ui.mcp = core.mcp().clone();
-        ui.at_root = core.lane_mut().root().to_path_buf();
+        ui.at_root = core.session_mut().root().to_path_buf();
         let (_tx, rx) = tokio::sync::mpsc::unbounded_channel();
         Self {
             core,
@@ -319,7 +319,7 @@ impl Tui {
         let Some(services) = &self.core.services else {
             return;
         };
-        let session = self.core.lane().id().to_string();
+        let session = self.core.session().id().to_string();
         services.set_focus(&session, self.ui.focused);
     }
 
@@ -327,7 +327,7 @@ impl Tui {
         let Some(services) = &self.core.services else {
             return;
         };
-        let session = self.core.lane().id().to_string();
+        let session = self.core.session().id().to_string();
         services.touch(&session);
     }
 
@@ -337,7 +337,7 @@ impl Tui {
         let Some(id) = self.ui.editor.owner() else {
             return;
         };
-        let path = self.core.store.history_path(self.core.lane().root(), id);
+        let path = self.core.store.history_path(self.core.session().root(), id);
         let all = self.ui.editor.history();
         let keep = &all[all.len().saturating_sub(HISTORY_KEEP)..];
         if let Some(dir) = path.parent() {
@@ -346,21 +346,21 @@ impl Tui {
         let _ = tool::state::write_private(&path, editor::encode(keep).as_bytes());
     }
 
-    // Recall follows the session in front, which can change without the lane
+    // Recall follows the session in front, which can change without the session
     // moving: asked here, every time.
     fn follow_recall(&mut self) {
-        let lane = self.core.lane();
-        if self.ui.editor.owner() == Some(lane.id()) {
+        let session = self.core.session();
+        if self.ui.editor.owner() == Some(session.id()) {
             return;
         }
         // The list being replaced is already on disk: `save_history` runs on submit.
-        let lines = history_of(&self.core.store, lane.root(), lane.id());
-        self.ui.editor.seed_history(lane.id().to_string(), lines);
+        let lines = history_of(&self.core.store, session.root(), session.id());
+        self.ui.editor.seed_history(session.id().to_string(), lines);
     }
 
-    // What the input keys on the root goes where the lane in front is now.
+    // What the input keys on the root goes where the session in front is now.
     fn follow_root(&mut self) {
-        let root = self.core.lane().root().to_path_buf();
+        let root = self.core.session().root().to_path_buf();
         self.ui.lists.at(&root);
         self.ui.at_menu = None;
         self.ui.at_root = root;
@@ -368,36 +368,36 @@ impl Tui {
         self.look_git();
     }
 
-    // Brings the screen into step after a change: parks the old lane's
+    // Brings the screen into step after a change: parks the old session's
     // draft, restores the new one's, follows lists, replays news.
     fn reconcile(&mut self, was: u64) {
-        if was == self.core.lane().token() {
-            // `/new` and `/resume` hand the lane in front another session.
+        if was == self.core.session().token() {
+            // `/new` and `/resume` hand the session in front another session.
             self.follow_recall();
             return;
         }
-        if self.core.lanes.position_of(was).is_some() {
-            self.ui.leave_lane(view_at(&mut self.views, was));
+        if self.core.sessions.position_of(was).is_some() {
+            self.ui.leave_session(view_at(&mut self.views, was));
         } else if let Some(mut closed) = self.views.remove(&was) {
-            self.ui.leave_lane(&mut closed);
+            self.ui.leave_session(&mut closed);
             for queued in closed.queued.lock().drain() {
                 self.cancel_queued(queued.request, "its session was removed");
             }
         }
-        let parked = std::mem::take(&mut front_view(&mut self.views, self.core.lane()).draft);
+        let parked = std::mem::take(&mut front_view(&mut self.views, self.core.session()).draft);
         self.ui.editor.set_line(&parked);
         self.follow_root();
         // Parked first: reseeding `at` makes `take_composing` hand back the
         // recalled line instead of the one being typed.
         self.follow_recall();
         self.adopt_view();
-        // A newly opened lane has no banner yet. Nothing reads the screen
-        // here — the events below ask for it again, in their own lane.
-        view::opened(&mut self.views, self.core.lane(), &self.ui.paint);
+        // A newly opened session has no banner yet. Nothing reads the screen
+        // here — the events below ask for it again, in their own session.
+        view::opened(&mut self.views, self.core.session(), &self.ui.paint);
         // Esc asked the prompt back before the screen moved on and the run ended
         // out of sight: a rewind wants the screen, so it waited for it.
-        if self.core.lane_mut().take_ended() == Some(true)
-            && let Some(id) = self.core.lane().last_ask()
+        if self.core.session_mut().take_ended() == Some(true)
+            && let Some(id) = self.core.session().last_ask()
         {
             self.rewind_turn(id);
         }
@@ -405,7 +405,7 @@ impl Tui {
 
     // The line a turn or a `!` answers, onto the screen as it starts.
     fn echo(&mut self, line: &str) {
-        let view = front_view(&mut self.views, self.core.lane());
+        let view = front_view(&mut self.views, self.core.session());
         self.ui.submit(view, line);
         view.surface.follow();
     }
@@ -416,7 +416,7 @@ impl Tui {
         land_handled(
             &mut self.ui,
             &self.core,
-            front_view(&mut self.views, self.core.lane()),
+            front_view(&mut self.views, self.core.session()),
             rows,
         );
     }
@@ -431,7 +431,7 @@ impl Tui {
     // A notice for a change that may have moved config: applied as
     // `land_lines` does, without touching the slash page.
     pub(super) fn land_notice(&mut self, said: String) {
-        let view = front_view(&mut self.views, self.core.lane());
+        let view = front_view(&mut self.views, self.core.session());
         self.ui.adopt_config(&self.core, view);
         self.notice(said);
     }
@@ -459,21 +459,21 @@ impl Tui {
     // What the row shows of the parts nothing else holds, filed with the
     // session: written only when they move, so a second look costs a compare.
     fn save_shown(&mut self) {
-        let snap = self.core.lane().snapshot("", None, 0);
+        let snap = self.core.session().snapshot("", None, 0);
         let shown = pi_store::statusline::Shown {
             cached: snap.cached,
             cost: snap.cost,
             ctx: snap.ctx,
         };
         // A session that has not run yet has nothing to hand on.
-        let id = self.core.lane().id().to_string();
+        let id = self.core.session().id().to_string();
         let kept = (id.clone(), shown.clone());
         if shown == pi_store::statusline::Shown::default() || self.ui.shown.as_ref() == Some(&kept)
         {
             return;
         }
-        let lane = self.core.lane();
-        let dir = self.core.store.session_dir(lane.root(), &id);
+        let session = self.core.session();
+        let dir = self.core.store.session_dir(session.root(), &id);
         match shown.write(&dir) {
             Ok(()) => self.ui.shown = Some(kept),
             Err(why) => tracing::warn!(target: "pi::statusline", error = %why, "not kept"),
@@ -516,7 +516,7 @@ impl Tui {
             self.ui.git = None;
             return;
         }
-        let root = self.core.lane().root().to_path_buf();
+        let root = self.core.session().root().to_path_buf();
         if let Some((at, git)) = self.ui.git_seen.get(&root)
             && at.elapsed() < LOOKED
         {
@@ -554,13 +554,13 @@ impl Tui {
     }
 
     fn adopt_view(&mut self) {
-        let view = front_view(&mut self.views, self.core.lane());
+        let view = front_view(&mut self.views, self.core.session());
         self.ui.adopt_config(&self.core, view);
     }
 
-    // Take what every lane's run has posted since the last look into its own
+    // Take what every session's run has posted since the last look into its own
     // view, drawn or not: its meter, filed rows and end happen when they do.
-    fn serve_lanes(&mut self) {
+    fn serve_sessions(&mut self) {
         let started = std::time::Instant::now();
         for _ in 0..128 {
             if started.elapsed() >= std::time::Duration::from_millis(4) {
@@ -569,36 +569,36 @@ impl Tui {
             let Some(event) = self.core.try_agent_event() else {
                 break;
             };
-            let pi_core::execution::host::Event::Agent { lane, event } = event else {
+            let pi_core::execution::host::Event::Agent { session, event } = event else {
                 unreachable!("agent event drain")
             };
-            self.draw_agent(lane, event);
+            self.draw_agent(session, event);
         }
     }
 
     // Rebuilds the bar before every draw: an off-screen run must reach
     // the screen unasked, and a step walks this same order (bar = ring).
-    // The tab bar in lane order: branch (or directory name when outside git
-    // or detached), disambiguated by `·name` or `#2` when tabs share one.
-    fn refresh_tabs(&mut self) {
-        let current = self.core.lanes.front();
+    // The session bar in session order: branch (or directory name when outside git
+    // or detached), disambiguated by `·name` or `#2` when sessions share one.
+    fn refresh_sessions(&mut self) {
+        let current = self.core.sessions.front();
         let now = std::time::Instant::now();
         let fresh = |seen_at: std::time::Instant| now.saturating_duration_since(seen_at) < LOOKED;
         let mut stale_branches = false;
         let entries: Vec<(Mark, String, Option<String>)> = self
             .core
-            .lanes
+            .sessions
             .iter()
             .enumerate()
-            .map(|(at, lane)| {
+            .map(|(at, session)| {
                 // In front is in front, whatever it is doing: the run row above
                 // already says whether this one is working.
                 let mark = if at == current {
                     Mark::Front
                 } else {
-                    match lane.run() {
-                        // A driven lane between rounds: it has not finished.
-                        Run::Ended { ok: true, .. } if self.drivers.holds_for(lane.ctx()) => {
+                    match session.run() {
+                        // A driven session between rounds: it has not finished.
+                        Run::Ended { ok: true, .. } if self.drivers.holds_for(session.ctx()) => {
                             Mark::Plain
                         }
                         Run::Ended { ok: true, .. } => Mark::Done,
@@ -606,7 +606,7 @@ impl Tui {
                         Run::Running { .. } | Run::Idle => Mark::Plain,
                     }
                 };
-                let root = lane.root();
+                let root = session.root();
                 let branch = if at == current
                     && let Some(git) = &self.ui.git
                 {
@@ -627,13 +627,13 @@ impl Tui {
                         .insert(root.to_path_buf(), (now, branch.clone()));
                     branch
                 };
-                // The role first: with the same checkout open in several tabs,
+                // The role first: with the same checkout open in several sessions,
                 // what each one is for tells them apart better than a branch.
-                let base = match lane.role() {
+                let base = match session.role() {
                     Some(role) => role,
-                    None => branch.unwrap_or_else(|| lane_name(lane)),
+                    None => branch.unwrap_or_else(|| session_name(session)),
                 };
-                (mark, base, lane.name())
+                (mark, base, session.name())
             })
             .collect();
         if stale_branches {
@@ -644,9 +644,9 @@ impl Tui {
         let any_dup =
             (0..entries.len()).any(|i| entries[i + 1..].iter().any(|(_, b, _)| *b == entries[i].1));
         if !any_dup {
-            self.ui.tabs = entries
+            self.ui.sessions = entries
                 .into_iter()
-                .map(|(mark, name, _)| Tab { mark, name })
+                .map(|(mark, name, _)| SessionMark { mark, name })
                 .collect();
             return;
         }
@@ -656,7 +656,7 @@ impl Tui {
         for (_, base, _) in &entries {
             counts.entry(base.clone()).or_default().0 += 1;
         }
-        self.ui.tabs = entries
+        self.ui.sessions = entries
             .into_iter()
             .map(|(mark, base, session_name)| {
                 let name = if let Some((total, unnamed)) = counts.get_mut(&base)
@@ -679,27 +679,27 @@ impl Tui {
                 } else {
                     base
                 };
-                Tab { mark, name }
+                SessionMark { mark, name }
             })
             .collect();
     }
 
-    // Drops idle background lanes whose workspace was deleted outside pi (a
+    // Drops idle background sessions whose workspace was deleted outside pi (a
     // running or driven one stays).
-    fn drop_vanished_lanes(&mut self) {
-        let front = self.core.lanes.ahead().token();
+    fn drop_vanished_sessions(&mut self) {
+        let front = self.core.sessions.ahead().token();
         let mut gone: Vec<u64> = Vec::new();
         let mut checked: Vec<(&std::path::Path, bool)> = Vec::new();
-        // Back to front, stopping at a working lane: a run out of front is
+        // Back to front, stopping at a working session: a run out of front is
         // still owed its answer.
-        for lane in self.core.lanes.all().iter().rev() {
-            if lane.is_running() || self.drivers.holds_for(lane.ctx()) {
+        for session in self.core.sessions.all().iter().rev() {
+            if session.is_running() || self.drivers.holds_for(session.ctx()) {
                 break;
             }
-            if lane.token() == front {
+            if session.token() == front {
                 continue;
             }
-            let root = lane.root();
+            let root = session.root();
             let exists = match checked.iter().find(|(p, _)| *p == root) {
                 Some((_, exists)) => *exists,
                 None => {
@@ -711,48 +711,52 @@ impl Tui {
             if exists {
                 continue;
             }
-            gone.push(lane.token());
+            gone.push(session.token());
         }
         if gone.is_empty() {
             return;
         }
-        // By token: what goes first does not move the lanes still here.
+        // By token: what goes first does not move the sessions still here.
         for token in gone {
-            self.core.remove_lane(token);
+            self.core.remove_session(token);
         }
         // Drop cached workspace/worktree lists so a vanished directory isn't
         // still offered.
         self.ui.lists.forget();
     }
 
-    // The front lane's screen rebuilt from its transcript, for a swap or
+    // The front session's screen rebuilt from its transcript, for a swap or
     // rewind. a missing transcript refuses the operation rather than panicking.
     fn rebuild_front(&mut self) {
-        let Some(session) = self.core.lane().session() else {
+        let Some(session) = self.core.session().session() else {
             return;
         };
         self.ui.rebuild(
-            front_view(&mut self.views, self.core.lane()),
+            front_view(&mut self.views, self.core.session()),
             session,
-            self.core.lane().root(),
+            self.core.session().root(),
         );
     }
 
-    // A lane's news goes to its own screen, never the one in front; a
-    // never-drawn lane gets its banner first so it can't replace the row.
-    fn say_of(&mut self, lane: usize, what: impl Into<Text<'static>>) {
-        let view = view::opened(&mut self.views, &self.core.lanes[lane], &self.ui.paint);
+    // A session's news goes to its own screen, never the one in front; a
+    // never-drawn session gets its banner first so it can't replace the row.
+    fn say_of(&mut self, session: usize, what: impl Into<Text<'static>>) {
+        let view = view::opened(
+            &mut self.views,
+            &self.core.sessions[session],
+            &self.ui.paint,
+        );
         self.ui.say(view, what);
     }
 
     // Deeds the screen keeps for itself: only the surface can move the
-    // screen, keyboard, and process, and knows which lane is in front.
+    // screen, keyboard, and process, and knows which session is in front.
     async fn carry(&mut self, deed: Deed) {
         match deed {
             Deed::Nothing => {}
             Deed::Interrupt => self.stop_current(false),
             Deed::Background => {
-                let count = self.core.lane().ctx().background_running();
+                let count = self.core.session().ctx().background_running();
                 self.ui.flash(if count == 0 {
                     "no foreground command can move to the background"
                 } else {
@@ -769,7 +773,10 @@ impl Tui {
             Deed::External => self.edit_externally().await,
             Deed::ReadCommand(id) => {
                 if let Some(execution) = self.ui.every_command.iter().find(|j| j.id == id)
-                    && let Some(body) = self.drivers.background().body(self.core.lane().root(), id)
+                    && let Some(body) = self
+                        .drivers
+                        .background()
+                        .body(self.core.session().root(), id)
                 {
                     self.ui.background_open = None;
                     self.ui
@@ -778,23 +785,27 @@ impl Tui {
             }
             Deed::ToggleCommand(id) => self.toggle_command(id),
             Deed::StopCommands(ids) => {
-                let said = self.drivers.stop_commands(self.core.lane().root(), &ids);
+                let said = self.drivers.stop_commands(self.core.session().root(), &ids);
                 self.land_driven(said);
             }
             Deed::RestartCommands(ids) => {
-                let said = self.drivers.restart_commands(self.core.lane().root(), &ids);
+                let said = self
+                    .drivers
+                    .restart_commands(self.core.session().root(), &ids);
                 self.land_driven(said);
             }
-            Deed::Tidy => self.ui.tidy(front_view(&mut self.views, self.core.lane())),
-            Deed::StepLane(forward) => {
-                let was = self.core.lane().token();
-                let res = self.core.step_lane(forward);
-                self.land_lane_switch(was, res, Some("the only tab there is"));
+            Deed::Tidy => self
+                .ui
+                .tidy(front_view(&mut self.views, self.core.session())),
+            Deed::StepSession(forward) => {
+                let was = self.core.session().token();
+                let res = self.core.step_session(forward);
+                self.land_session_switch(was, res, Some("the only session there is"));
             }
-            Deed::SelectLane(at) => {
-                let was = self.core.lane().token();
-                let res = self.core.select_lane(at);
-                self.land_lane_switch(was, res, None);
+            Deed::SelectSession(at) => {
+                let was = self.core.session().token();
+                let res = self.core.select_session(at);
+                self.land_session_switch(was, res, None);
             }
             Deed::OpenFile(path) => {
                 self.file_opens.spawn(term::open_file(path));
@@ -803,7 +814,7 @@ impl Tui {
         }
     }
 
-    fn land_lane_switch(
+    fn land_session_switch(
         &mut self,
         was: u64,
         result: Result<Option<String>, String>,
@@ -838,29 +849,33 @@ impl Tui {
             Said::Notice(line) => self.notice(line),
             Said::Noted(line, note) => {
                 self.notice(line);
-                let lane = self.core.lane_mut();
-                let view = front_view(&mut self.views, lane);
-                self.ui.say_note(lane, view, &note);
+                let session = self.core.session_mut();
+                let view = front_view(&mut self.views, session);
+                self.ui.say_note(session, view, &note);
             }
         }
     }
 
-    fn say_notice_of(&mut self, lane: usize, text: &str) {
-        let view = view::opened(&mut self.views, &self.core.lanes[lane], &self.ui.paint);
+    fn say_notice_of(&mut self, session: usize, text: &str) {
+        let view = view::opened(
+            &mut self.views,
+            &self.core.sessions[session],
+            &self.ui.paint,
+        );
         self.ui.say_notice(view, text);
     }
 
     // A note rides the turn its line opens: nothing else reads it.
     fn file_note(&mut self, note: &str) {
         if !note.is_empty() {
-            self.core.lane_mut().push_note(note);
+            self.core.session_mut().push_note(note);
         }
     }
 
     // The one gate every input passes, so two ways of asking the same
     // thing can't get different answers. `fate` decides only mid-run.
     fn admit(&mut self, asked: Asked, origin: Origin, line: Option<String>, note: &str) -> Wake {
-        if !self.core.lane().is_running()
+        if !self.core.session().is_running()
             || matches!(&asked, Asked::Core(Intent::Prompt(_))) && origin == Origin::Typed
         {
             self.file_note(note);
@@ -886,7 +901,7 @@ impl Tui {
             Fate::Queued => {
                 self.enqueue(Queued {
                     input: Pending::Intent(intent),
-                    request: pi_core::execution::Request::new(origin, self.core.lane().token()),
+                    request: pi_core::execution::Request::new(origin, self.core.session().token()),
                     line,
                     note: note.to_string(),
                 });
@@ -894,9 +909,9 @@ impl Tui {
             }
             // A command refused because a run is in flight.
             Fate::Refused(why) => {
-                let request = pi_core::execution::Request::new(origin, self.core.lane().token());
+                let request = pi_core::execution::Request::new(origin, self.core.session().token());
                 tracing::info!(target: "pi::session", request = request.id, ?origin,
-                    lane = request.lane, session = self.core.lane().id(), why, "dispatch refused");
+                    session = request.session, session = self.core.session().id(), why, "dispatch refused");
                 self.drivers.started(request, false);
                 self.complete(
                     request,
@@ -913,11 +928,11 @@ impl Tui {
     fn stop_current(&mut self, unsend: bool) {
         // Said here rather than at the callers: the state is the only thing
         // that knows, and every way of asking to stop arrives through it.
-        if !self.core.lane_mut().stop(unsend) {
+        if !self.core.session_mut().stop(unsend) {
             self.ui.flash("nothing running to stop");
             return;
         }
-        if let Some(work) = &mut front_view(&mut self.views, self.core.lane()).state.work {
+        if let Some(work) = &mut front_view(&mut self.views, self.core.session()).state.work {
             work.stopping = true;
         }
     }
@@ -930,7 +945,8 @@ impl Tui {
             && self.ui.editor.is_empty()
             && self.ui.background_open.is_none()
             && (self.views.values()).all(|v| v.draft.is_empty() && v.queued.is_empty())
-            && !(self.core.lanes.all().iter()).any(|lane| self.drivers.holds_for(lane.ctx()));
+            && !(self.core.sessions.all().iter())
+                .any(|session| self.drivers.holds_for(session.ctx()));
         if !settled {
             return None;
         }
@@ -939,12 +955,12 @@ impl Tui {
         Some(Ended::Restart(restart))
     }
 
-    /// Drives the terminal until the user leaves. Each lane owns the
-    /// channel its runs post to, so a lane left behind keeps working.
+    /// Drives the terminal until the user leaves. Each session owns the
+    /// channel its runs post to, so a session left behind keeps working.
     pub async fn run(mut self) -> Result<Ended> {
         let mut ended = Ended::Quit;
-        // Every lane's runs report here when they end. One channel rather than a
-        // handle per lane: the loop waits on it like any other source.
+        // Every session's runs report here when they end. One channel rather than a
+        // handle per session: the loop waits on it like any other source.
         let (replies, mut inb) = Replies::channels();
         let mut tick = tokio::time::interval(status::SPIN);
         let mut shimmer = tokio::time::interval(std::time::Duration::from_millis(25));
@@ -957,12 +973,12 @@ impl Tui {
         let update = core::update::changed();
         let leaving = loop {
             self.report_focus();
-            self.serve_lanes();
+            self.serve_sessions();
             let look_now = looked.elapsed() >= LOOKED;
-            // Before `prune_views` and the bar rebuild, so a vanished tab goes with its lane.
+            // Before `prune_views` and the bar rebuild, so a vanished session goes with its session.
             if look_now {
                 looked = std::time::Instant::now();
-                self.drop_vanished_lanes();
+                self.drop_vanished_sessions();
             }
             for request in prune_views(&self.core, &mut self.views) {
                 self.cancel_queued(request, "its session was removed");
@@ -974,7 +990,7 @@ impl Tui {
                 self.say_facts();
             }
             // What changed on disk is taken up within a second: settings
-            // resolve the lane again, a skill's word starts to answer. Not on
+            // resolve the session again, a skill's word starts to answer. Not on
             // every frame: each look is a walk.
             if look_now {
                 self.refresh_files();
@@ -982,26 +998,27 @@ impl Tui {
                 self.reload_statusline();
                 self.save_shown();
             }
-            self.refresh_tabs();
+            self.refresh_sessions();
             let executions = self.drivers.background();
             // Taken down first, or the copy would put them back up.
             for question in std::mem::take(&mut self.ui.answered) {
                 executions.answer(question, None);
             }
-            self.ui.sync_questions(
-                executions.questions_for(self.core.lane().root(), self.core.lane().ctx().session()),
-            );
-            let root = self.core.lane().root();
+            self.ui.sync_questions(executions.questions_for(
+                self.core.session().root(),
+                self.core.session().ctx().session(),
+            ));
+            let root = self.core.session().root();
             self.ui.sync_background(executions.background(root));
             self.ui
-                .sync_services(self.drivers.services().statuses(self.core.lane().id()));
-            self.ui.tools = Some(self.core.lane().agent().brief.clone());
+                .sync_services(self.drivers.services().statuses(self.core.session().id()));
+            self.ui.tools = Some(self.core.session().agent().brief.clone());
             // Walked once per line completing it, not on every pass: the
             // transcript holds still while `/rewind` is on the line.
             if !self.ui.editor.text().starts_with(REWIND) {
                 self.ui.said.clear();
             } else if self.ui.said.is_empty() {
-                self.ui.said = said_of(self.core.lane());
+                self.ui.said = said_of(self.core.session());
             }
             let open = self.ui.background_open.take();
             let shown = |id: u64| self.ui.executions.iter().any(|j| j.id == id);
@@ -1009,19 +1026,24 @@ impl Tui {
                 let body = executions.body(root, o.id)?;
                 Some(ui::OpenCommand { id: o.id, body })
             });
-            let view = front_view(&mut self.views, self.core.lane());
-            self.ui.flush(self.core.lane(), view);
+            let view = front_view(&mut self.views, self.core.session());
+            self.ui.flush(self.core.session(), view);
             if std::mem::take(&mut self.ui.redraw) {
                 continue;
             }
-            let running = self.core.lane().is_running();
-            let anywhere = self.core.lanes.all().iter().any(|lane| lane.is_running());
+            let running = self.core.session().is_running();
+            let anywhere = self
+                .core
+                .sessions
+                .all()
+                .iter()
+                .any(|session| session.is_running());
             let shimmering = view.state.work.is_some();
             let waiting = !view.queued.is_empty();
             let host_waiting = view.queued.has_host_operation();
             // Who sent what is carried out this pass.
             let mut origin = Origin::Typed;
-            // Results and driven lines wait for a free lane. User submissions
+            // Results and driven lines wait for a free session. User submissions
             // also reach admission during a run, so immediate commands can answer.
             let free = !running && !waiting;
             let driven = (free || running).then(|| self.driver_line()).flatten();
@@ -1038,7 +1060,7 @@ impl Tui {
             } else if !host_waiting || running {
                 // A character held off the list shows in it once no pair took it back.
                 let held = self.ui.held().map(tokio::time::Instant::from_std);
-                // Only while the lane is free: a prompt due under a run would
+                // Only while the session is free: a prompt due under a run would
                 // wake this loop again and again with nothing it may do.
                 let executions = self.drivers.background();
                 let awaiting_models = self.core.awaiting_models();
@@ -1095,9 +1117,9 @@ impl Tui {
                     }
                     key = self.events.recv() => match key {
                         Some(key) => {
-                            let lane = self.core.lane();
-                            let view = front_view(&mut self.views, lane);
-                            let intent = self.ui.key(lane, view, key, running);
+                            let session = self.core.session();
+                            let view = front_view(&mut self.views, session);
+                            let intent = self.ui.key(session, view, key, running);
                             let line = self.ui.took_submit();
                             if line.is_some() {
                                 self.save_history();
@@ -1111,7 +1133,7 @@ impl Tui {
             } else {
                 // One at a time, each still the intent it was read as.
                 // Joined as lines, a command+prompt would lose its first word.
-                let queued = front_view(&mut self.views, self.core.lane())
+                let queued = front_view(&mut self.views, self.core.session())
                     .queued
                     .pop_host_operation()
                     .expect("a host operation is waiting");
@@ -1169,18 +1191,18 @@ impl Tui {
         Ok(ended)
     }
 
-    // The line a driver sends the front lane next, drawn, with who sent it:
+    // The line a driver sends the front session next, drawn, with who sent it:
     // a relay opens a turn, anything else is read.
     fn driver_line(&mut self) -> Option<(Origin, Wake)> {
-        let lane = self.core.lane();
-        let next = self.drivers.next_input(lane.root(), lane.ctx())?;
-        front_view(&mut self.views, self.core.lane())
+        let session = self.core.session();
+        let next = self.drivers.next_input(session.root(), session.ctx())?;
+        front_view(&mut self.views, self.core.session())
             .surface
             .follow();
         let intent = input::read(
             &next.line,
             self.core.commands(),
-            Some(&self.core.lane().agent().brief.registry),
+            Some(&self.core.session().agent().brief.registry),
         );
         let note = if intent.starts_turn(self.core.commands()) {
             next.note
@@ -1222,7 +1244,7 @@ impl Tui {
             Rewound::Kept => {
                 let at = self
                     .core
-                    .lane()
+                    .session()
                     .session()
                     .and_then(|s| s.last_node())
                     .map(|n| pi_store::text::clip(n.show(), 60))
@@ -1239,7 +1261,7 @@ impl Tui {
 
     // `/rewind ` on the line, what the user said completing it.
     fn open_rewind(&mut self) {
-        self.ui.said = said_of(self.core.lane());
+        self.ui.said = said_of(self.core.session());
         if self.ui.said.is_empty() {
             self.ui.flash(NOTHING_TO_REWIND);
             return;
@@ -1250,8 +1272,8 @@ impl Tui {
 
 // What the user said, for `/rewind`: a rewind takes a prompt back, and an
 // answer is a place the conversation carries on from.
-fn said_of(lane: &Lane) -> Vec<Choice> {
-    lane.session().map_or_else(Vec::new, |session| {
+fn said_of(session: &Session) -> Vec<Choice> {
+    session.session().map_or_else(Vec::new, |session| {
         (session.rewind_nodes().into_iter())
             .map(|node| Choice {
                 name: node.id().0.to_string(),

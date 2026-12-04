@@ -1,6 +1,6 @@
-//! What a lane's screen shows, and what the loop needs to know about it: the
+//! What a session's screen shows, and what the loop needs to know about it: the
 //! settled rows, the stream still writing them, the queue of what arrived while
-//! nobody was looking, and the map from a lane's token to its screen.
+//! nobody was looking, and the map from a session's token to its screen.
 
 use std::cell::Cell;
 use std::time::Instant;
@@ -12,13 +12,13 @@ use super::row::Row;
 use super::scrollback::{Folds, Scrollback, scrollback_from};
 use crate::render::Paint;
 use pi_core::core::Core;
-use pi_core::core::lane::Lane;
 use pi_core::core::meter::Snapshot;
 use pi_core::core::resolve::Resolved;
+use pi_core::core::session::Session;
 use pi_core::execution::Request;
 
-/// One lane's screen: conversation, stream, scroll, and parked draft.
-/// Keyed by lane token, so lanes can reorder or drop without confusion.
+/// One session's screen: conversation, stream, scroll, and parked draft.
+/// Keyed by session token, so sessions can reorder or drop without confusion.
 #[derive(Default)]
 pub struct View {
     // What this screen shows: a rewind replaces it whole.
@@ -30,9 +30,9 @@ pub struct View {
     // fate was settled at the door, so re-reading them wouldn't be right.
     pub(super) queued: Queue,
     // Whether the opening banner has been drawn; drawing it twice would
-    // stack two banners on one lane.
+    // stack two banners on one session.
     pub(super) drawn: bool,
-    // The half-typed line parked when the surface last left this lane,
+    // The half-typed line parked when the surface last left this session,
     // waiting in the view to come back to the editor with it.
     pub(super) draft: String,
     // Which theme these rows were painted in. A row holds the colours it
@@ -64,14 +64,14 @@ pub struct Surface {
 
 // What this run is doing, as far as the screen knows; ends with the run, the
 // time it took excepted.
-// Cost tally lives on the lane, outliving this screen.
+// Cost tally lives on the session, outliving this screen.
 #[derive(Default)]
 pub struct State {
     // Calls in flight, plus ended calls not yet adopted: parked until the
     // commit checks them, `abandon_tools` files the rest.
     pub(super) tools: Vec<RunTool>,
     // The run this screen is drawing, from `arm_view` until it ends.
-    // `Lane::turn` says whether a run is on; this field alone must not
+    // `Session::turn` says whether a run is on; this field alone must not
     // decide that.
     pub(super) work: Option<Work>,
     // How long the run that last ended took, kept past it: `elapsed` reads
@@ -290,17 +290,17 @@ pub(super) use pi_core::execution::queue::{Pending, Queue, Queued};
 
 pub(super) type Views = std::collections::BTreeMap<u64, View>;
 
-// The screen for a lane's token, built lazily: a newly opened lane has
-// none yet. A screen whose lane is gone stays unasked-for until prune.
+// The screen for a session's token, built lazily: a newly opened session has
+// none yet. A screen whose session is gone stays unasked-for until prune.
 pub(super) fn view_at(views: &mut Views, token: u64) -> &mut View {
     views.entry(token).or_default()
 }
 
-// What a lane's status line is drawn from: when the turn started or the last
+// What a session's status line is drawn from: when the turn started or the last
 // one ended, plus the queued lines not already drawn under the bar.
-pub(super) fn snapshot(lane: &Lane, view: &View) -> Snapshot {
-    lane.snapshot(
-        lane.model_name(),
+pub(super) fn snapshot(session: &Session, view: &View) -> Snapshot {
+    session.snapshot(
+        session.model_name(),
         view.state
             .work
             .as_ref()
@@ -316,11 +316,11 @@ pub(super) fn snapshot(lane: &Lane, view: &View) -> Snapshot {
 
 /// Keeps the first thing a session was asked, for a row to name it by: the
 /// transcript is away while a run holds it, so this is read between runs.
-pub(super) fn remember_first_ask(view: &mut View, lane: &Lane) {
+pub(super) fn remember_first_ask(view: &mut View, session: &Session) {
     if view.state.first_ask.is_some() {
         return;
     }
-    let Some(session) = lane.session() else {
+    let Some(session) = session.session() else {
         return;
     };
     let Some(ask) = session.first_ask() else {
@@ -330,15 +330,15 @@ pub(super) fn remember_first_ask(view: &mut View, lane: &Lane) {
 }
 
 // Fields rather than `&mut self`: the caller still reads/writes the
-// rest of the lane this screen belongs to.
-pub(super) fn front_view<'a>(views: &'a mut Views, lane: &Lane) -> &'a mut View {
-    let view = view_at(views, lane.token());
-    view.queued = lane.queue().clone();
+// rest of the session this screen belongs to.
+pub(super) fn front_view<'a>(views: &'a mut Views, session: &Session) -> &'a mut View {
+    let view = view_at(views, session.token());
+    view.queued = session.queue().clone();
     view
 }
 
-// Drops screens for lanes that are gone. `/worktree` can remove a lane
-// without telling the surface, so this reads the lane list instead.
+// Drops screens for sessions that are gone. `/worktree` can remove a session
+// without telling the surface, so this reads the session list instead.
 pub(super) fn prune_views(core: &Core, views: &mut Views) -> Vec<Request> {
     let mut cancelled = Vec::new();
     views.retain(|token, view| {
@@ -416,18 +416,18 @@ pub(super) fn tail_of(session: &agent::session::Session) -> Option<EntryId> {
     session.entries().last().map(|e| e.id())
 }
 
-// The screen for an undrawn lane, with the opening banner: a rebuild
+// The screen for an undrawn session, with the opening banner: a rebuild
 // replaces an undrawn screen, so any earlier row into it would be lost.
-pub(super) fn opened<'a>(views: &'a mut Views, lane: &Lane, paint: &Paint) -> &'a mut View {
-    let view = view_at(views, lane.token());
+pub(super) fn opened<'a>(views: &'a mut Views, session: &Session, paint: &Paint) -> &'a mut View {
+    let view = view_at(views, session.token());
     if !view.drawn {
-        *view = View::opening(lane.resolved(), paint);
+        *view = View::opening(session.resolved(), paint);
     }
     view
 }
 
 impl View {
-    /// A lane nobody has said anything in yet: the banner naming what it
+    /// A session nobody has said anything in yet: the banner naming what it
     /// stands on, and everything else empty.
     pub fn opening(resolved: &Resolved, paint: &Paint) -> Self {
         Self {

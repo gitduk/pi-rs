@@ -1,4 +1,4 @@
-//! What the surface keeps for itself across lanes: the editor and the rows
+//! What the surface keeps for itself across sessions: the editor and the rows
 //! around it, the bar, the reading page, the theme it paints in.
 
 use std::sync::Arc;
@@ -16,9 +16,9 @@ use super::screen::Screen;
 use super::view::View;
 use crate::render::Paint;
 use pi_core::core::Core;
-use pi_core::core::lane::Lane;
 use pi_core::core::question::Question;
 use pi_core::core::resolve::Resolved;
+use pi_core::core::session::Session;
 use pi_core::input::commands::{Choice, Command};
 use pi_store::icons;
 use pi_store::keys::Keys;
@@ -44,18 +44,18 @@ pub(super) struct Ui {
     pub(super) bang_prompts: [Span<'static>; 2],
     // The bar's separator, painted once beside the two above it: the bar
     // is rebuilt every frame and this depends only on the theme.
-    pub(super) tab_sep: Span<'static>,
+    pub(super) session_sep: Span<'static>,
     // Which theme is in force, counted up on every change. A screen whose
     // rows carry an earlier count is made again before it is drawn.
     pub(super) painted: u64,
     // Where the list over the line stands; the list itself is derived from
     // what's typed.
     pub(super) list: List,
-    // The questions up where the front lane stands, as pi keeps them: the
+    // The questions up where the front session stands, as pi keeps them: the
     // first one's options are the list over a line that completes to nothing
     // else.
     pub(super) questions: Vec<Question>,
-    // What the front lane's user said, by entry id, for `/rewind`.
+    // What the front session's user said, by entry id, for `/rewind`.
     pub(super) said: Vec<Choice>,
     // The line just submitted, carried to its answer: echoed only once the
     // answer is known to land under it. The recall list hears of it too.
@@ -85,7 +85,7 @@ pub(super) struct Ui {
         String,
         Vec<pi_core::input::complete::FileEntry>,
     )>,
-    // The directory @ paths resolve against: the lane's workspace root.
+    // The directory @ paths resolve against: the session's workspace root.
     pub(super) at_root: std::path::PathBuf,
     pub(super) spinner: usize,
     // The modal keys, or None while they are off.
@@ -93,7 +93,7 @@ pub(super) struct Ui {
     pub(super) insert_cursor: pi_store::config::Cursor,
     pub(super) normal_cursor: pi_store::config::Cursor,
     // What the bar says, in ring order. Rebuilt before every draw.
-    pub(super) tabs: Vec<Tab>,
+    pub(super) sessions: Vec<SessionMark>,
     // A note answering the last keypress, and when it landed. It stands
     // where the layout puts it for `flash_for` and then goes — see `statusline_lines`.
     pub(super) flash: Option<(String, Instant)>,
@@ -104,7 +104,7 @@ pub(super) struct Ui {
     // switch back inside the second the row lives by keeps that read.
     pub(super) git_seen:
         std::collections::HashMap<std::path::PathBuf, (Instant, Option<pi_store::statusline::Git>)>,
-    // Cached git HEAD branch names per workspace root for the tab bar.
+    // Cached git HEAD branch names per workspace root for the session bar.
     pub(super) branch_seen:
         std::collections::HashMap<std::path::PathBuf, (Instant, Option<String>)>,
     // What the last write put in a session's file, and which session that was:
@@ -119,7 +119,7 @@ pub(super) struct Ui {
         usize,
         super::statusline::FlashHit,
     )>,
-    pub(super) tab_hits: Vec<super::statusline::TabHit>,
+    pub(super) session_hits: Vec<super::statusline::SessionHit>,
     pub(super) jobs_hits: Vec<(pi_store::statusline::Place, usize, std::ops::Range<usize>)>,
     pub(super) more_hits: Vec<ratatui::layout::Rect>,
     // Rows a click opens a page from without a hint of their own: an open
@@ -181,7 +181,7 @@ pub(super) struct Ui {
     // Whether the terminal says this window has the person's attention, from
     // its focus reports: what a master among sessions is chosen by.
     pub(super) focused: bool,
-    // The front lane's tools, for slash commands; read only when needed,
+    // The front session's tools, for slash commands; read only when needed,
     // since reading one re-stats the tools directory.
     pub(super) tools: Option<Arc<agent::Briefing>>,
     pub(super) prompt_blocks: Vec<pi_core::input::commands::Choice>,
@@ -208,15 +208,16 @@ pub(super) struct LastPress {
     pub(super) opens: bool,
 }
 
-// What to call a lane's directory when no branch name applies.
-pub(super) fn lane_name(lane: &Lane) -> String {
-    lane.root()
+// What to call a session's directory when no branch name applies.
+pub(super) fn session_name(session: &Session) -> String {
+    session
+        .root()
         .file_name()
         .map(|n| n.to_string_lossy().into_owned())
         .unwrap_or_default()
 }
 
-// How a tab shows on the bar: front, how its last run ended, or plain
+// How a session shows on the bar: front, how its last run ended, or plain
 // name. A run in flight shows nothing — only finished state.
 #[derive(Clone, Copy, PartialEq, Eq, Debug, serde::Serialize)]
 #[serde(rename_all = "lowercase")]
@@ -235,15 +236,15 @@ impl Mark {
     }
 }
 
-// One open tab as the bar shows it, rebuilt before every draw — the bar is a
+// One open session as the bar shows it, rebuilt before every draw — the bar is a
 // view of state the surface does not own.
-pub(super) use super::statusline::Tab;
+pub(super) use super::statusline::SessionMark;
 
 impl Ui {
-    // What leaves with the checkout: the half-typed line, parked in its lane's
-    // view, and the state that was that lane's. A search found its hits
+    // What leaves with the checkout: the half-typed line, parked in its session's
+    // view, and the state that was that session's. A search found its hits
     // there, and gives the line back first.
-    pub(super) fn leave_lane(&mut self, view: &mut View) {
+    pub(super) fn leave_session(&mut self, view: &mut View) {
         self.leave_background();
         self.search_close(view);
         view.draft = self.editor.take_composing();
@@ -275,7 +276,7 @@ impl Ui {
             mcp: Default::default(),
             lists,
             editor,
-            tab_sep: Self::paint_sep(&paint),
+            session_sep: Self::paint_sep(&paint),
             painted: 0,
             paint,
             prompt,
@@ -296,7 +297,7 @@ impl Ui {
             insert_cursor: pi_store::config::Cursor::Default,
             normal_cursor: pi_store::config::Cursor::Default,
             spinner: 0,
-            tabs: Vec::new(),
+            sessions: Vec::new(),
             flash: None,
             git: None,
             git_seen: Default::default(),
@@ -305,7 +306,7 @@ impl Ui {
             scripts: super::statusline::Scripts::new(),
             statusline_at: None,
             flash_hit: None,
-            tab_hits: Vec::new(),
+            session_hits: Vec::new(),
             jobs_hits: Vec::new(),
             more_hits: Vec::new(),
             page_hits: Vec::new(),
@@ -341,7 +342,7 @@ impl Ui {
         }
     }
 
-    // The separator between lanes on the bar, dimmed so the names it
+    // The separator between sessions on the bar, dimmed so the names it
     // divides are what the eye lands on.
     pub(super) fn paint_sep(paint: &Paint) -> Span<'static> {
         paint.span(&paint.theme.muted, icons::PART_SEP)
@@ -375,7 +376,7 @@ impl Ui {
             .with_background(self.tty_bg)
             .with_foreground(self.tty_fg);
         self.bang_prompts = Self::bang_prompts(&self.paint);
-        self.tab_sep = Self::paint_sep(&self.paint);
+        self.session_sep = Self::paint_sep(&self.paint);
         self.band = self.paint.band(&self.paint.theme.prompt.panel.input);
         self.show_mode();
         // Every screen's rows were made in the old theme. Which of them is
@@ -391,19 +392,19 @@ impl Ui {
     // The rows a theme change left behind, made again in the new one. A
     // stream still writing is left alone: it would be thrown away with the
     // rows it has not finished. The scroll stays — a recolour moves nothing.
-    pub(super) fn repaint(&mut self, view: &mut View, lane: &Lane) {
+    pub(super) fn repaint(&mut self, view: &mut View, session: &Session) {
         if view.painted == self.painted || !view.surface.stream.text().is_empty() {
             return;
         }
         view.painted = self.painted;
         // Not `is_empty`, which asks after the conversation: a screen row
-        // is not one, and a lane holding only those still has rows to make.
-        let Some(session) = lane.session().filter(|s| !s.entries().is_empty()) else {
+        // is not one, and a session holding only those still has rows to make.
+        let Some(chat) = session.session().filter(|s| !s.entries().is_empty()) else {
             return;
         };
         let (scroll, opened) = (view.surface.scroll, view.surface.opened);
-        let banner = opened.then(|| Row::banner(lane.resolved(), &self.paint));
-        self.rebuild(view, session, lane.root());
+        let banner = opened.then(|| Row::banner(session.resolved(), &self.paint));
+        self.rebuild(view, chat, session.root());
         if let Some(banner) = banner {
             view.surface.opened = true;
             view.surface.scrollback.push_front(banner);
@@ -422,7 +423,7 @@ impl Ui {
         // Likewise the completion list: a reload is allowed to define models —
         // and skills — the last one did not.
         self.choices = core.choices();
-        let blocks = &core.lane().resolved().prompt_blocks;
+        let blocks = &core.session().resolved().prompt_blocks;
         if !self
             .prompt_blocks
             .iter()
@@ -439,7 +440,7 @@ impl Ui {
         let theme =
             crate::theme::following_terminal(&core.config().theme, self.tty_bg, self.tty_fg);
         if self.paint.theme.as_ref() != &theme {
-            self.set_theme(view, core.lane().resolved(), Arc::new(theme));
+            self.set_theme(view, core.session().resolved(), Arc::new(theme));
         }
         if !Arc::ptr_eq(&self.commands, core.commands()) {
             self.commands = core.commands().clone();

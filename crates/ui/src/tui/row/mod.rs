@@ -350,7 +350,7 @@ impl Row {
         }
     }
 
-    /// Something only the screen ever knew (a lane's answer, a warning, a
+    /// Something only the screen ever knew (a session's answer, a warning, a
     /// command's output), in the surface's own muted voice.
     pub fn notice(line: impl Into<Line<'static>>) -> Self {
         Self::new(Kind::Notice {

@@ -11,8 +11,8 @@ use serde::Serialize;
 
 use super::view::{Ending, View, Work, snapshot};
 use super::{Mark, Ui, flash_for, screen};
-use pi_core::core::lane::Lane;
 use pi_core::core::meter::Snapshot;
+use pi_core::core::session::Session as OpenSession;
 use pi_store::args::TierArg;
 use pi_store::icons;
 use pi_store::statusline::{self, Field, Item, Look, Tone};
@@ -22,11 +22,11 @@ const MUTED: Look = Look::Tone(Tone::Muted);
 // Room between the two sides of a row.
 const GAP: usize = 2;
 
-/// What a statusline row reads off the lane in front, and what its scripts are
+/// What a statusline row reads off the session in front, and what its scripts are
 /// told: one shape for both, so a value cannot drift between the two.
 #[derive(Debug, Clone, PartialEq, Serialize)]
 pub(crate) struct Facts {
-    /// The model as its endpoint names it; absent until a lane names one.
+    /// The model as its endpoint names it; absent until a session names one.
     pub model: Option<String>,
     /// The provider its selection identity names, when it names one.
     pub provider: Option<String>,
@@ -44,13 +44,13 @@ pub(crate) struct Facts {
     pub update: Option<String>,
     /// The latest release, while it is ahead of this pi.
     pub released: Option<String>,
-    /// The session in front; absent on a one-shot line, which has no lane.
+    /// The session in front; absent on a one-shot line, which has no session.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub session: Option<Session>,
     pub run: Run,
-    /// The open tabs on the bar, in order: state the screen owns, and a
+    /// The open sessions on the bar, in order: state the screen owns, and a
     /// script cannot read anywhere else.
-    pub tabs: Vec<Tab>,
+    pub sessions: Vec<SessionMark>,
     /// Where the checkout's background executions stand.
     pub jobs: Jobs,
     #[serde(skip)]
@@ -124,9 +124,9 @@ pub(crate) struct Retry {
     pub wait: f64,
 }
 
-/// One open tab on the bar: its label and how its last run ended.
+/// One open session on the bar: its label and how its last run ended.
 #[derive(Debug, Clone, PartialEq, Serialize)]
-pub(crate) struct Tab {
+pub(crate) struct SessionMark {
     pub name: String,
     pub mark: Mark,
 }
@@ -158,7 +158,7 @@ impl Jobs {
 }
 
 impl Run {
-    /// A snapshot's numbers, plus the window only the lane knows.
+    /// A snapshot's numbers, plus the window only the session knows.
     fn of(snapshot: &Snapshot, context_window: Option<usize>) -> Self {
         Self {
             elapsed: snapshot.elapsed.map(|d| d.as_secs_f64()),
@@ -192,7 +192,7 @@ fn screen_of(work: Option<&Work>, ended: Option<Ending>) -> (Option<Retry>, Opti
     (retry, outcome)
 }
 
-// The endpoint's own name for the model, or nothing before a lane names one.
+// The endpoint's own name for the model, or nothing before a session names one.
 fn endpoint_model(model: &str) -> Option<String> {
     (!model.is_empty()).then(|| model.to_string())
 }
@@ -248,7 +248,7 @@ impl Facts {
             Field::Services if self.services.is_empty() => return None,
             Field::Services => self.services.join(" · "),
             // The surface renders these itself.
-            Field::Tabs | Field::Flash | Field::Branch | Field::Diff => return None,
+            Field::Sessions | Field::Flash | Field::Branch | Field::Diff => return None,
         })
     }
 
@@ -263,7 +263,7 @@ impl Facts {
         })
     }
 
-    /// The one-shot line's facts: a run's numbers with no lane behind them,
+    /// The one-shot line's facts: a run's numbers with no session behind them,
     /// which is all `status.parts` reads.
     pub(crate) fn from_snapshot(run: Snapshot) -> Self {
         Self {
@@ -278,7 +278,7 @@ impl Facts {
             released: None,
             session: None,
             run: Run::of(&run, None),
-            tabs: Vec::new(),
+            sessions: Vec::new(),
             jobs: Jobs::default(),
             jobs_label: None,
             services: Vec::new(),
@@ -289,16 +289,16 @@ impl Facts {
     }
 
     pub(super) fn of(
-        lane: &Lane,
+        session: &OpenSession,
         view: &View,
         git: Option<statusline::Git>,
-        tabs: Vec<Tab>,
+        sessions: Vec<SessionMark>,
         executions: &[pi_core::driver::background::BackgroundCommand],
         services: Vec<String>,
     ) -> Self {
-        let snapshot = snapshot(lane, view);
-        let spec = lane.agent().spec();
-        let name = lane.name();
+        let snapshot = snapshot(session, view);
+        let spec = session.agent().spec();
+        let name = session.name();
         let work = view.state.work.as_ref();
         let (retry, outcome) = screen_of(work, view.state.outcome);
         let jobs = Jobs::of(executions);
@@ -307,16 +307,16 @@ impl Facts {
             provider: spec.provider().map(str::to_string),
             // A model that takes no effort thinks at no level the run sets.
             effort: Some(match spec.accepts_effort {
-                true => lane.agent().brief.effort,
+                true => session.agent().brief.effort,
                 false => Effort::Off,
             })
             .filter(|effort| *effort != Effort::Off)
             .map(Effort::name),
-            tier: Some(TierArg::name(lane.resolved().ceiling.into())),
-            running: lane.is_running(),
+            tier: Some(TierArg::name(session.resolved().ceiling.into())),
+            running: session.is_running(),
             state: state_of(work, view),
             alerts: [
-                lane.unsaved().map(|_| "unsaved"),
+                session.unsaved().map(|_| "unsaved"),
                 pi_store::diagnostics::failed().then_some("diagnostics stopped"),
             ]
             .into_iter()
@@ -326,29 +326,29 @@ impl Facts {
             update: pi_core::core::update::newer(),
             released: pi_core::core::update::released(),
             session: Some(Session {
-                id: lane.id().to_string(),
-                title: lane.called().or_else(|| view.state.first_ask.clone()),
+                id: session.id().to_string(),
+                title: session.called().or_else(|| view.state.first_ask.clone()),
                 name,
-                role: lane.role(),
-                started: lane.created(),
-                workspace: lane.root().to_string_lossy().into_owned(),
-                spent: lane.spent(),
+                role: session.role(),
+                started: session.created(),
+                workspace: session.root().to_string_lossy().into_owned(),
+                spent: session.spent(),
             }),
             run: Run {
                 retry,
                 outcome,
                 ..Run::of(&snapshot, Some(spec.context_window as usize))
             },
-            tabs,
+            sessions,
             jobs,
             jobs_label: jobs_summary_of(executions, jobs),
             services,
-            workspace: lane
+            workspace: session
                 .root()
                 .file_name()
                 .map(|name| name.to_string_lossy().into_owned()),
             git,
-            may_run_scripts: pi_store::statusline::may_run_scripts(lane.resolved().ceiling),
+            may_run_scripts: pi_store::statusline::may_run_scripts(session.resolved().ceiling),
         }
     }
 }
@@ -466,7 +466,7 @@ fn state_of(work: Option<&Work>, view: &View) -> String {
 // room the rest leaves, so they are drawn last.
 enum Piece {
     Spans(Vec<Span<'static>>),
-    Tabs,
+    Sessions,
     Jobs(Vec<Span<'static>>),
 }
 
@@ -482,11 +482,11 @@ pub(super) struct FlashHit {
 }
 
 #[derive(Clone, Debug)]
-pub(super) struct TabHit {
+pub(super) struct SessionHit {
     pub(super) place: statusline::Place,
     pub(super) row: usize,
     pub(super) strip: std::ops::Range<usize>,
-    pub(super) tabs: Vec<(usize, std::ops::Range<usize>)>,
+    pub(super) sessions: Vec<(usize, std::ops::Range<usize>)>,
 }
 
 fn shift_range(range: &mut std::ops::Range<usize>, by: usize, limit: usize) -> bool {
@@ -496,11 +496,12 @@ fn shift_range(range: &mut std::ops::Range<usize>, by: usize, limit: usize) -> b
     start < end
 }
 
-impl TabHit {
+impl SessionHit {
     fn shift(&mut self, by: usize, limit: usize) {
         shift_range(&mut self.strip, by, limit);
         let end = self.strip.end;
-        self.tabs.retain_mut(|(_, cols)| shift_range(cols, by, end));
+        self.sessions
+            .retain_mut(|(_, cols)| shift_range(cols, by, end));
     }
 }
 
@@ -528,39 +529,39 @@ impl Ui {
         self.services = statuses;
     }
 
-    pub(super) fn tabs_strip(&self, strip: usize) -> Vec<Span<'static>> {
-        self.tabs_strip_with_hits(strip).0
+    pub(super) fn sessions_strip(&self, strip: usize) -> Vec<Span<'static>> {
+        self.sessions_strip_with_hits(strip).0
     }
 
-    // The open tabs, one entry each in `refresh_tabs` order. Too narrow, the
+    // The open sessions, one entry each in `refresh_sessions` order. Too narrow, the
     // front one stays and each dropped end keeps its `…`. Also returns local
-    // column ranges per visible tab and for the strip as a whole.
-    fn tabs_strip_with_hits(&self, strip: usize) -> (Vec<Span<'static>>, TabHit) {
-        let empty_hit = TabHit {
+    // column ranges per visible session and for the strip as a whole.
+    fn sessions_strip_with_hits(&self, strip: usize) -> (Vec<Span<'static>>, SessionHit) {
+        let empty_hit = SessionHit {
             place: statusline::Place::Bottom,
             row: 0,
             strip: 0..0,
-            tabs: Vec::new(),
+            sessions: Vec::new(),
         };
         let theme = &self.paint.theme;
-        let sep = self.tab_sep.width();
-        let Some(front) = self.tabs.iter().position(|t| t.mark == Mark::Front) else {
+        let sep = self.session_sep.width();
+        let Some(front) = self.sessions.iter().position(|t| t.mark == Mark::Front) else {
             return (Vec::new(), empty_hit);
         };
         let items: Vec<Span<'static>> = self
-            .tabs
+            .sessions
             .iter()
-            .map(|tab| {
-                let style = match tab.mark {
+            .map(|session| {
+                let style = match session.mark {
                     // The one you are in reads as the current thing.
                     Mark::Front => &theme.heading,
-                    // Settled lanes are their colour alone: a glyph would repeat
+                    // Settled sessions are their colour alone: a glyph would repeat
                     // what `Done`/`Failed` already say.
                     Mark::Done => &theme.status.ok,
                     Mark::Failed => &theme.status.err,
                     Mark::Plain => &theme.muted,
                 };
-                self.paint.span(style, tab.name.clone())
+                self.paint.span(style, session.name.clone())
             })
             .collect();
         let dots = self.paint.span(&theme.muted, icons::ELLIPSIS);
@@ -578,7 +579,7 @@ impl Ui {
         };
         let (mut lo, mut hi) = (0, n - 1);
         while !fits(lo, hi) && (lo < front || hi > front) {
-            let quiet = |at: usize| self.tabs[at].mark.quiet();
+            let quiet = |at: usize| self.sessions[at].mark.quiet();
             let (left, right) = (
                 (lo < front).then(|| quiet(lo)),
                 (hi > front).then(|| quiet(hi)),
@@ -599,40 +600,40 @@ impl Ui {
             }
         }
         let mut spans: Vec<Span<'static>> = Vec::new();
-        let mut tabs: Vec<(usize, std::ops::Range<usize>)> = Vec::new();
+        let mut sessions: Vec<(usize, std::ops::Range<usize>)> = Vec::new();
         let mut x = 0;
         if lo > 0 {
             spans.push(dots.clone());
-            spans.push(self.tab_sep.clone());
+            spans.push(self.session_sep.clone());
             x += ell + sep;
         }
         for (i, item) in items.into_iter().enumerate().take(hi + 1).skip(lo) {
             if i > lo {
-                spans.push(self.tab_sep.clone());
+                spans.push(self.session_sep.clone());
                 x += sep;
             }
             let w = widths[i];
             let start = x.min(strip);
             let end = (x + w).min(strip);
             if start < end {
-                tabs.push((i, start..end));
+                sessions.push((i, start..end));
             }
             x += w;
             spans.push(item);
         }
         if hi + 1 < n {
-            spans.push(self.tab_sep.clone());
+            spans.push(self.session_sep.clone());
             spans.push(dots);
         }
-        // A front tab too long for its share folds itself here rather
+        // A front session too long for its share folds itself here rather
         // than eating the parts beside it.
         let clipped = screen::clip_line(&Line::from(spans), strip).spans;
         let width = spans_width(&clipped);
-        let hit = TabHit {
+        let hit = SessionHit {
             place: statusline::Place::Bottom,
             row: 0,
             strip: 0..width,
-            tabs,
+            sessions,
         };
         (clipped, hit)
     }
@@ -655,7 +656,7 @@ impl Ui {
             _ => {}
         }
         self.flash_hit = None;
-        self.tab_hits.clear();
+        self.session_hits.clear();
         self.jobs_hits.clear();
         // A script runs off the frame: started here, read back once it says
         // something. What has not answered yet stands as its placeholder.
@@ -668,7 +669,7 @@ impl Ui {
         let mut over = Vec::new();
         let mut under = Vec::new();
         for line in &self.layout.lines {
-            let (row, hit, tabs, jobs) = self.bar_row(line, facts, width, session);
+            let (row, hit, sessions, jobs) = self.bar_row(line, facts, width, session);
             let target = match line.place {
                 statusline::Place::Top => &mut over,
                 statusline::Place::Bottom => &mut under,
@@ -677,10 +678,10 @@ impl Ui {
             if let Some(hit) = hit {
                 self.flash_hit = Some((line.place, at, hit));
             }
-            for mut tab_hit in tabs {
-                tab_hit.place = line.place;
-                tab_hit.row = at;
-                self.tab_hits.push(tab_hit);
+            for mut session_hit in sessions {
+                session_hit.place = line.place;
+                session_hit.row = at;
+                self.session_hits.push(session_hit);
             }
             for range in jobs {
                 self.jobs_hits.push((line.place, at, range));
@@ -702,14 +703,14 @@ impl Ui {
     ) -> (
         StatuslineRow,
         Option<FlashHit>,
-        Vec<TabHit>,
+        Vec<SessionHit>,
         Vec<std::ops::Range<usize>>,
     ) {
         let left = self.pieces(&line.left, facts, session);
         let right = self.pieces(&line.right, facts, session);
         let sep = match &line.sep {
             Some(t) => self.text(&t.text, &t.style).unwrap_or_default(),
-            None => vec![self.tab_sep.clone()],
+            None => vec![self.session_sep.clone()],
         };
         let gap = if left.is_empty() || right.is_empty() {
             0
@@ -738,8 +739,8 @@ impl Ui {
         ])
         .areas(area);
         let lcut = self.natural(&left, &sep) > left_area.width as usize;
-        let (spans, left_tabs, left_jobs) = self.join(left, left_area.width as usize, &sep);
-        let (right, right_tabs, right_jobs) = self.join(right, right_area.width as usize, &sep);
+        let (spans, left_sessions, left_jobs) = self.join(left, left_area.width as usize, &sep);
+        let (right, right_sessions, right_jobs) = self.join(right, right_area.width as usize, &sep);
         let [_, right_text] = RowLayout::horizontal([
             Constraint::Fill(1),
             Constraint::Length(spans_width(&right) as u16),
@@ -747,15 +748,15 @@ impl Ui {
         .areas(right_area);
         let left_line = Line::from(spans);
         let right_line = Line::from(right);
-        let mut tabs = Vec::new();
+        let mut sessions = Vec::new();
         let mut jobs = Vec::new();
-        for (by, part_tabs, part_jobs) in [
-            (left_area.x as usize, left_tabs, left_jobs),
-            (right_text.x as usize, right_tabs, right_jobs),
+        for (by, part_sessions, part_jobs) in [
+            (left_area.x as usize, left_sessions, left_jobs),
+            (right_text.x as usize, right_sessions, right_jobs),
         ] {
-            for mut tab_hit in part_tabs {
-                tab_hit.shift(by, usize::MAX);
-                tabs.push(tab_hit);
+            for mut session_hit in part_sessions {
+                session_hit.shift(by, usize::MAX);
+                sessions.push(session_hit);
             }
             for mut range in part_jobs {
                 if shift_range(&mut range, by, usize::MAX) {
@@ -787,7 +788,7 @@ impl Ui {
                 parts: [(left_area, left_line), (right_text, right_line)],
             },
             hit,
-            tabs,
+            sessions,
             jobs,
         )
     }
@@ -799,8 +800,10 @@ impl Ui {
         let mut pieces = Vec::new();
         for item in items {
             match item {
-                Item::Field(Field::Tabs) => pieces.extend(self.tabs_piece()),
-                Item::Styled(s) if s.field == Field::Tabs => pieces.extend(self.tabs_piece()),
+                Item::Field(Field::Sessions) => pieces.extend(self.sessions_piece()),
+                Item::Styled(s) if s.field == Field::Sessions => {
+                    pieces.extend(self.sessions_piece())
+                }
                 Item::Field(Field::Jobs) => {
                     pieces.extend(self.spans(item, facts, session).map(Piece::Jobs))
                 }
@@ -834,16 +837,16 @@ impl Ui {
     // off the same facts the field draws from.
     fn silent(&self, field: Field, facts: &Facts, session: &std::path::Path) -> bool {
         match field {
-            Field::Tabs => self.tabs_piece().is_none(),
+            Field::Sessions => self.sessions_piece().is_none(),
             field => self.spans(&Item::Field(field), facts, session).is_none(),
         }
     }
 
-    // A lone tab draws nothing: `workspace` and `branch` already name it,
+    // A lone session draws nothing: `workspace` and `branch` already name it,
     // and a strip of one says no more than they do.
-    fn tabs_piece(&self) -> Option<Piece> {
-        let front = self.tabs.iter().any(|t| t.mark == Mark::Front);
-        (front && self.tabs.len() > 1).then_some(Piece::Tabs)
+    fn sessions_piece(&self) -> Option<Piece> {
+        let front = self.sessions.iter().any(|t| t.mark == Mark::Front);
+        (front && self.sessions.len() > 1).then_some(Piece::Sessions)
     }
 
     // One item other than the checkouts, a group or a condition: None when it
@@ -1015,7 +1018,7 @@ impl Ui {
             .iter()
             .map(|p| match p {
                 Piece::Spans(s) | Piece::Jobs(s) => spans_width(s),
-                Piece::Tabs => 0,
+                Piece::Sessions => 0,
             })
             .sum();
         spans + seps
@@ -1023,12 +1026,12 @@ impl Ui {
 
     // The width a side takes with every checkout shown.
     fn natural(&self, pieces: &[Piece], sep: &[Span<'static>]) -> usize {
-        let tabs = if pieces.iter().any(|p| matches!(p, Piece::Tabs)) {
-            spans_width(&self.tabs_strip(usize::MAX))
+        let sessions = if pieces.iter().any(|p| matches!(p, Piece::Sessions)) {
+            spans_width(&self.sessions_strip(usize::MAX))
         } else {
             0
         };
-        self.fixed(pieces, sep) + tabs
+        self.fixed(pieces, sep) + sessions
     }
 
     fn join(
@@ -1036,10 +1039,14 @@ impl Ui {
         pieces: Vec<Piece>,
         room: usize,
         sep: &[Span<'static>],
-    ) -> (Vec<Span<'static>>, Vec<TabHit>, Vec<std::ops::Range<usize>>) {
+    ) -> (
+        Vec<Span<'static>>,
+        Vec<SessionHit>,
+        Vec<std::ops::Range<usize>>,
+    ) {
         let strip = room.saturating_sub(self.fixed(&pieces, sep));
         let mut spans = Vec::new();
-        let mut tabs = Vec::new();
+        let mut sessions = Vec::new();
         let mut jobs = Vec::new();
         for (i, piece) in pieces.into_iter().enumerate() {
             if i > 0 {
@@ -1056,19 +1063,19 @@ impl Ui {
                     }
                     spans.extend(s);
                 }
-                Piece::Tabs => {
+                Piece::Sessions => {
                     let base = spans_width(&spans);
-                    let (tab_spans, mut hit) = self.tabs_strip_with_hits(strip);
+                    let (session_spans, mut hit) = self.sessions_strip_with_hits(strip);
                     hit.shift(base, room);
                     if !hit.strip.is_empty() {
-                        tabs.push(hit);
+                        sessions.push(hit);
                     }
-                    spans.extend(tab_spans);
+                    spans.extend(session_spans);
                 }
             }
         }
         if spans_width(&spans) <= room {
-            return (spans, tabs, jobs);
+            return (spans, sessions, jobs);
         }
         let ellipsis = self.paint.span(&self.paint.theme.muted, icons::ELLIPSIS);
         match room {
@@ -1077,14 +1084,14 @@ impl Ui {
             _ => {}
         }
         let cut_limit = room.saturating_sub(ellipsis.width());
-        tabs.retain_mut(|hit| {
+        sessions.retain_mut(|hit| {
             hit.shift(0, cut_limit);
             !hit.strip.is_empty()
         });
         jobs.retain_mut(|range| shift_range(range, 0, cut_limit));
         (
             screen::cut(&Line::from(spans), room, Some(ellipsis)).spans,
-            tabs,
+            sessions,
             jobs,
         )
     }
@@ -1368,7 +1375,7 @@ fn key_of(script: &statusline::Script, session: &std::path::Path) -> String {
         true => format!("name:{}", script.label()),
         false => format!("command:{}", script.label()),
     };
-    // A script's answer belongs to the session it answered for: a lane switch
+    // A script's answer belongs to the session it answered for: a session switch
     // must not pair one session's env with another's output.
     format!("{}|{label}", session.display())
 }
