@@ -126,6 +126,9 @@ const MENU_PADDING: usize = 2;
 
 impl Ui {
     pub(super) fn flush(&mut self, session: &Session, view: &mut View) {
+        // The size the terminal has, not the one the last event reported: a
+        // frame laid out for the old size draws nothing when the two differ.
+        self.screen.measure();
         if self.drawn_width != self.screen.width() {
             self.reflow_page(view);
         }
@@ -550,12 +553,7 @@ impl Ui {
         let firefly = (regions.editor.height > 0 && regions.editor.width > 0)
             .then(|| self.editor_firefly(view, regions.editor))
             .flatten();
-        let _ = self.screen.draw(|frame| {
-            // Laid out for the size last reported: a frame of another would
-            // draw off its edge, and the resize on its way redraws.
-            if frame.area() != area {
-                return;
-            }
+        let redraw = self.screen.draw(area, |frame| {
             frame.render_widget(Rows(&rows), regions.history);
             for (area, line) in &stamps {
                 frame.render_widget(line, *area);
@@ -678,6 +676,9 @@ impl Ui {
                 frame.set_cursor_position(pos);
             }
         });
+        // A frame drawn blank leaves the screen empty until the next one: lay
+        // it out again now, not on the next event, which may be a person's key.
+        self.redraw |= redraw;
     }
 
     // Where a hint for more is drawn, and where a click opens a background

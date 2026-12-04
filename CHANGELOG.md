@@ -78,6 +78,9 @@ Releases before 3.0.0 are recorded in the commit history, not here.
 
 ### Fixed
 
+- Resizing the window no longer blanks the whole screen: a frame laid out for
+  the size the last event reported was skipped when the terminal had already
+  changed, and a skipped frame is written as a blank one.
 - An MCP server's tool arguments reach the model with the schema's own
   `#/…` references written out. A server that shares one part of its schema
   between two places made every request fail on a wire that refuses a
