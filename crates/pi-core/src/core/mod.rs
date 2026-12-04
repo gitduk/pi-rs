@@ -474,7 +474,7 @@ impl Core {
                 dir => self.move_to(dir).unwrap_or_else(Step::Notice),
             },
             Builtin::Worktree(name) => self.worktree_step(&name),
-            Builtin::Tab(name) => self.open_tab(&name).unwrap_or_else(Step::Notice),
+            Builtin::Tab(names) => self.tab_step(&names),
             Builtin::CloseTab => self.close_tab().unwrap_or_else(Step::Notice),
             Builtin::Edit(name) => self.edit(&name),
         }
@@ -507,31 +507,59 @@ impl Core {
         }
     }
 
-    // The role rides with the session it was given to: `/role` refiles this
-    // one and the next resume reads it back off the file.
-    fn role_step(&mut self, role: String) -> Step {
-        let role = role.trim();
-        // `new <role>` opens the tab the role needs; a bare name sets the one
-        // in front, which is what a cleared tab wants back.
-        let (fresh, role) = match role.split_once(char::is_whitespace) {
-            Some(("new", name)) => (true, name.trim()),
-            _ => (false, role),
-        };
-        if fresh {
-            if role.is_empty() {
-                return Step::Notice(notice(["/role new needs a name".to_string()]));
+    // One tab per name, each filed as it opens: the name is what the tab is
+    // called and the role `tell` reaches it by, so a team is started in one
+    // line. Part of one name failing stops the run and says where.
+    fn tab_step(&mut self, names: &str) -> Step {
+        let names: Vec<&str> = names.split_whitespace().collect();
+        if names.is_empty() {
+            if let Err(why) = self.open_tab(None) {
+                return Step::Notice(why);
             }
-            if let Err(e) = self.open_tab("") {
-                return Step::Notice(notice([e]));
+            return Step::Notice(notice(["new tab".to_string()]));
+        }
+        for (opened, name) in names.iter().enumerate() {
+            if let Err(why) = self.open_tab(Some(name)) {
+                return Step::Notice(notice([format!(
+                    "{opened} tab(s) opened before “{name}” failed: {why}"
+                )]));
             }
         }
-        let role = (!role.is_empty()).then(|| role.to_string());
+        let said = match names.as_slice() {
+            [one] => format!("@{one} is up"),
+            many => format!(
+                "{}: {}",
+                many.len(),
+                many.iter()
+                    .map(|name| format!("@{name}"))
+                    .collect::<Vec<_>>()
+                    .join(" ")
+            ),
+        };
+        match self.save() {
+            Ok(()) => Step::Notice(notice([said])),
+            Err(e) => Step::Notice(notice([said, not_saved(&e)])),
+        }
+    }
+
+    // One place decides what the session in front plays: `/role` and `/tab`
+    // both go through here, and so does the socket the model is told about.
+    fn grant_role(&mut self, role: Option<String>) {
         let id = self.lane().id().to_string();
         self.lane_mut().set_role(role.clone());
         self.pinned.role = role.clone();
         if let Some(services) = &self.services {
             services.set_role(&id, role.as_deref());
         }
+    }
+
+    // The role rides with the session it was given to: `/role` refiles this
+    // one and the next resume reads it back off the file.
+    fn role_step(&mut self, role: String) -> Step {
+        let role = role.trim();
+        let role = (!role.is_empty()).then(|| role.to_string());
+        let id = self.lane().id().to_string();
+        self.grant_role(role.clone());
         let said = match role {
             Some(role) => format!("{id} is now “{role}”"),
             None => format!("{id} plays no role again"),
@@ -660,8 +688,8 @@ mod tests {
         );
     }
 
-    // `/role` names the tab it is given to; `new` opens the tab the role needs,
-    // and a bare `/role` clears the one in front.
+    // `/role` names the tab it is given to and opens nothing; `/tab` opens a
+    // tab per name and gives each that name as its role.
     #[test]
     fn a_role_lands_on_the_tab_it_was_given_to() {
         let dir = tempfile::tempdir().unwrap();
@@ -673,14 +701,24 @@ mod tests {
         assert_eq!(core.lane().role().as_deref(), Some("coder"));
 
         let before = core.lane().id().to_string();
-        core.builtin(Builtin::Role("new reviewer".into()));
-        assert_eq!(core.lanes.all().len(), 2, "`new` opens the tab it names");
+        core.builtin(Builtin::Tab("reviewer".into()));
+        assert_eq!(core.lanes.all().len(), 2, "each name opens a tab");
         assert_ne!(
             core.lane().id(),
             before.as_str(),
             "the role landed on a new tab, not the old one"
         );
         assert_eq!(core.lane().role().as_deref(), Some("reviewer"));
+        assert_eq!(
+            core.lanes.all()[0].role().as_deref(),
+            Some("coder"),
+            "the tab left behind keeps its role"
+        );
+
+        core.builtin(Builtin::Tab("writer reader".into()));
+        assert_eq!(core.lanes.all().len(), 4, "two names open two tabs");
+        assert_eq!(core.lane().role().as_deref(), Some("reader"));
+        assert_eq!(core.lanes.all()[2].role().as_deref(), Some("writer"));
 
         core.builtin(Builtin::Role(String::new()));
         assert_eq!(core.lane().role(), None, "a bare `/role` clears it");

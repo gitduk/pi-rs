@@ -126,12 +126,12 @@ pub(crate) const BUILTIN: &[Command] = &[
                 args: Args::None,
             }],
             fallback: Some(Parameter {
-                name: "name",
+                name: "names",
                 required: false,
                 values: Values::Text,
             }),
         },
-        "open a new tab in this workspace, or close the current one",
+        "open a tab per name, each called and addressed by that name, or close the current one",
         |_, rest| {
             Intent::Builtin(match rest.as_str() {
                 CLOSE_TAB => Builtin::CloseTab,
@@ -154,7 +154,7 @@ pub(crate) const BUILTIN: &[Command] = &[
     Command::builtin(
         "/role",
         Args::optional("text", Values::Text),
-        "say what part this session plays in a team, `new <role>` for a tab of its own, or drop it",
+        "say what part this session plays in a team, or drop it",
         |_, rest| Intent::Builtin(Builtin::Role(rest)),
     ),
     Command::builtin(

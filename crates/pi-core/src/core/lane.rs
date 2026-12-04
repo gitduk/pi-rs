@@ -1477,21 +1477,20 @@ impl Core {
         crate::input::notice(notes)
     }
 
-    /// Open a new tab in the current workspace on a fresh session.
-    pub(super) fn open_tab(&mut self, name: &str) -> Result<Step, String> {
+    /// Open a tab in the current workspace on a fresh session. A name is both
+    /// what the tab is called and the role `tell` reaches it by; why it is
+    /// being opened is the caller's. Filing is the caller's too, so a run of
+    /// tabs lands in one save.
+    pub(super) fn open_tab(&mut self, name: Option<&str>) -> Result<(), String> {
         self.leave("tab")?;
         let ws = self.lane().workspace().clone();
         self.open_lane(ws, self.lanes.front())?;
         self.fresh_session();
-        let name = name.trim();
-        let mut notes = Vec::new();
-        if !name.is_empty() {
+        if let Some(name) = name.map(str::trim).filter(|name| !name.is_empty()) {
             self.lane_mut().set_name(Some(name.to_string()));
-            if let Err(e) = self.save() {
-                notes.push(crate::core::not_saved(&e));
-            }
+            self.grant_role(Some(name.to_string()));
         }
-        Ok(Step::Notice(crate::input::notice(notes)))
+        Ok(())
     }
 
     /// Close the active tab, preserving its saved session on disk.
