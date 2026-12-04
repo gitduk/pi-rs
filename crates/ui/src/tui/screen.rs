@@ -372,7 +372,7 @@ impl Screen {
         self.width.max(1) as usize
     }
 
-    /// The whole screen at the size last reported.
+    /// The whole screen at the size it has now.
     pub fn area(&self) -> Rect {
         Rect::new(0, 0, self.width, self.height)
     }
@@ -382,20 +382,45 @@ impl Screen {
         self.height = height;
     }
 
-    /// Redraws one frame; the closure draws into ratatui's buffer, which
-    /// diffs against the last so only changed rows reach the terminal.
-    pub fn draw(&mut self, f: impl FnOnce(&mut ratatui::Frame<'_>)) -> std::io::Result<()> {
-        match &mut self.term {
-            Term::Live(t) => {
-                t.draw(|frame| f(frame))?;
+    /// Reads the size the terminal has right now, so the next frame is laid out
+    /// for it; a size that cannot be read leaves the last one in place.
+    pub fn measure(&mut self) {
+        let size = match &self.term {
+            Term::Live(t) => t.size(),
+            #[cfg(test)]
+            Term::Test(_) => return,
+        };
+        if let Ok(size) = size {
+            self.resized(size.width, size.height);
+        }
+    }
+
+    /// Redraws one frame laid out for `area`; the closure draws into ratatui's
+    /// buffer, which diffs against the last so only changed rows reach the
+    /// terminal. A frame of another size would draw off its edge, so the
+    /// closure is only run at `area`. The surface takes the size the frame was
+    /// really drawn at, and says whether the next one has to be laid out again.
+    pub fn draw(&mut self, area: Rect, f: impl FnOnce(&mut ratatui::Frame<'_>)) -> bool {
+        let paint = |frame: &mut ratatui::Frame<'_>| {
+            if frame.area() == area {
+                f(frame);
             }
+        };
+        let drawn = match &mut self.term {
+            Term::Live(t) => t
+                .draw(paint)
+                .inspect_err(|e| tracing::debug!(target: "pi::ui", error = %e, "frame not drawn"))
+                .ok()
+                .map(|done| done.area),
             // Drawing into memory cannot fail: its error type is `Infallible`.
             #[cfg(test)]
-            Term::Test(t) => {
-                let _ = t.draw(|frame| f(frame));
-            }
-        }
-        Ok(())
+            Term::Test(t) => t.draw(paint).ok().map(|done| done.area),
+        };
+        let Some(drawn) = drawn else {
+            return false;
+        };
+        self.resized(drawn.width, drawn.height);
+        drawn != area
     }
 
     /// Wipe the screen and start again at the top.
@@ -475,8 +500,7 @@ impl Screen {
             #[cfg(test)]
             Term::Test(_) => return Ok(()),
         };
-        self.width = size.width;
-        self.height = size.height;
+        self.resized(size.width, size.height);
         // Re-entering gives back a screen ratatui's diff no longer describes,
         // so the next frame has to be a whole one.
         self.clear();

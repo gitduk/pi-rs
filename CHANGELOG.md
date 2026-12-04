@@ -58,6 +58,9 @@ Releases before 3.0.0 are recorded in the commit history, not here.
 
 ### Fixed
 
+- Resizing the window no longer blanks the whole screen: a frame laid out for
+  the size the last event reported was skipped when the terminal had already
+  changed, and a skipped frame is written as a blank one.
 - One session may notify another only so many times a minute: past eight in a
   minute the line is refused with `busy`, so two sessions answering each other
   cannot spend the turn budget in a loop.
