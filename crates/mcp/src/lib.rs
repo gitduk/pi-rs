@@ -5,6 +5,8 @@
 //! listed them, and leave when it stops. One that cannot start, or stopped,
 //! stands in the set as a single tool whose description says why.
 
+mod schema;
+
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError, Weak};
@@ -440,7 +442,9 @@ async fn list(server: &Arc<Server>, epoch: u64, peer: &Peer<RoleClient>) {
                 .into_iter()
                 .zip(names)
                 .map(|(t, name)| {
-                    let (schema, described) = with_description((*t.input_schema).clone());
+                    let (schema, described) = with_description(schema::inlined(&Value::Object(
+                        (*t.input_schema).clone(),
+                    )));
                     Arc::new(Remote {
                         name,
                         remote: t.name.to_string(),
@@ -577,7 +581,11 @@ const DESCRIPTION: &str = "description";
 
 // A server's schema with `DESCRIPTION` among its properties, and whether it
 // was added; a tool that takes one of its own keeps it.
-fn with_description(mut schema: serde_json::Map<String, Value>) -> (Value, bool) {
+fn with_description(schema: Value) -> (Value, bool) {
+    let mut schema = match schema {
+        Value::Object(map) => map,
+        other => return (other, false),
+    };
     let properties = schema
         .entry("properties")
         .or_insert_with(|| Value::Object(Default::default()));
@@ -833,7 +841,7 @@ mod tests {
     #[test]
     fn a_description_is_added_only_where_the_tool_has_none() {
         let bare = serde_json::json!({ "type": "object" });
-        let (schema, added) = with_description(bare.as_object().unwrap().clone());
+        let (schema, added) = with_description(Value::Object(bare.as_object().unwrap().clone()));
         assert!(added);
         assert_eq!(schema["properties"][DESCRIPTION]["type"], "string");
 
@@ -841,7 +849,7 @@ mod tests {
             "type": "object",
             "properties": { "description": { "type": "string", "description": "PR body" } },
         });
-        let (schema, added) = with_description(own.as_object().unwrap().clone());
+        let (schema, added) = with_description(Value::Object(own.as_object().unwrap().clone()));
         assert!(!added);
         assert_eq!(schema["properties"][DESCRIPTION]["description"], "PR body");
     }

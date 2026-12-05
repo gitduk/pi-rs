@@ -350,7 +350,7 @@ impl Ctx {
         self
     }
 
-    /// Share file locks across lanes working in the same workspace root.
+    /// Share file locks across sessions working in the same workspace root.
     pub fn with_file_locks(mut self, file_locks: FileLocks) -> Self {
         self.file_locks = file_locks;
         self
