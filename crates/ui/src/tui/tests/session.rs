@@ -447,10 +447,10 @@ fn the_bar_keeps_its_row_when_a_flash_comes_and_goes() {
     );
 }
 
-// The bar lists open sessions in session order, using branch (or dir name) and
-// disambiguating sessions that share the same label via `·name` or `#2`.
+// The bar lists open sessions in session order, numbering those that share one
+// label: the first keeps it, the rest take `#2`, `#3`.
 #[test]
-fn the_bar_disambiguates_multiple_sessions_in_one_workspace() {
+fn the_bar_numbers_sessions_that_share_a_label() {
     let dir = tempfile::tempdir().expect("a temp dir");
     let mut tui = surface(dir.path());
     let base = dir
@@ -459,25 +459,16 @@ fn the_bar_disambiguates_multiple_sessions_in_one_workspace() {
         .expect("dir name")
         .to_string_lossy()
         .into_owned();
-    let mut second = running_session_as(dir.path(), "s2");
-    second.set_title(Some("very-long-session-name".into()));
-    let third = running_session_as(dir.path(), "s3");
-    tui.core.sessions.push(second);
-    tui.core.sessions.push(third);
+    tui.core.sessions.push(running_session_as(dir.path(), "s2"));
+    tui.core.sessions.push(running_session_as(dir.path(), "s3"));
     tui.refresh_sessions();
 
-    let clipped = pi_store::text::clip("very-long-session-name", 12);
     let names: Vec<&str> = tui.ui.sessions.iter().map(|t| t.name.as_str()).collect();
     assert_eq!(
         names,
-        vec![
-            base.clone(),
-            format!("{base}·{clipped}"),
-            format!("{base}#2")
-        ]
+        vec![base.clone(), format!("{base}#2"), format!("{base}#3")]
     );
     let shown = bar(&tui.ui, 80);
-    assert!(shown.contains(&format!("{base}·{clipped}")), "{shown:?}");
     assert!(shown.contains(&format!("{base}#2")), "{shown:?}");
 }
 

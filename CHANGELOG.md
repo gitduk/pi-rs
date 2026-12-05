@@ -63,6 +63,9 @@ Releases before 3.0.0 are recorded in the commit history, not here.
 
 ### Changed
 
+- The session bar numbers sessions that share one label — `coder`, `coder#2`,
+  `coder#3` — instead of appending each one's title, which could repeat the
+  label and leave the rows indistinguishable.
 - A session has one title, not a name and a title: `/title` sets it (was
   `/name`), `--title` names it on the command line (was `--name`), and a model's
   own title fills the same field only while it is empty. The resume list, the

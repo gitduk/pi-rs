@@ -585,7 +585,7 @@ impl Tui {
         let now = std::time::Instant::now();
         let fresh = |seen_at: std::time::Instant| now.saturating_duration_since(seen_at) < LOOKED;
         let mut stale_branches = false;
-        let entries: Vec<(Mark, String, Option<String>)> = self
+        let entries: Vec<(Mark, String)> = self
             .core
             .sessions
             .iter()
@@ -633,7 +633,7 @@ impl Tui {
                     Some(role) => role,
                     None => branch.unwrap_or_else(|| session_name(session)),
                 };
-                (mark, base, session.title())
+                (mark, base)
             })
             .collect();
         if stale_branches {
@@ -642,43 +642,24 @@ impl Tui {
                 .retain(|_, (seen_at, _)| fresh(*seen_at));
         }
         let any_dup =
-            (0..entries.len()).any(|i| entries[i + 1..].iter().any(|(_, b, _)| *b == entries[i].1));
+            (0..entries.len()).any(|i| entries[i + 1..].iter().any(|(_, b)| *b == entries[i].1));
         if !any_dup {
             self.ui.sessions = entries
                 .into_iter()
-                .map(|(mark, name, _)| SessionMark { mark, name })
+                .map(|(mark, name)| SessionMark { mark, name })
                 .collect();
             return;
         }
-        // `(total_count, unnamed_seen)` for each base label.
-        let mut counts: std::collections::HashMap<String, (usize, usize)> =
+        // One label can stand for several sessions: the first keeps it, the
+        // rest take a count, in session order.
+        let mut seen: std::collections::HashMap<String, usize> =
             std::collections::HashMap::with_capacity(entries.len());
-        for (_, base, _) in &entries {
-            counts.entry(base.clone()).or_default().0 += 1;
-        }
         self.ui.sessions = entries
             .into_iter()
-            .map(|(mark, base, session_name)| {
-                let name = if let Some((total, unnamed)) = counts.get_mut(&base)
-                    && *total > 1
-                {
-                    if let Some(session_name) = session_name
-                        .as_deref()
-                        .map(str::trim)
-                        .filter(|name| !name.is_empty())
-                    {
-                        format!("{base}·{}", pi_store::text::clip(session_name, 12))
-                    } else {
-                        *unnamed += 1;
-                        if *unnamed == 1 {
-                            base
-                        } else {
-                            format!("{base}#{unnamed}")
-                        }
-                    }
-                } else {
-                    base
-                };
+            .map(|(mark, base)| {
+                let n = seen.entry(base.clone()).or_default();
+                *n += 1;
+                let name = if *n == 1 { base } else { format!("{base}#{n}") };
                 SessionMark { mark, name }
             })
             .collect();
