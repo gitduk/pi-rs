@@ -7,7 +7,11 @@ use crate::core::Core;
 /// same string on every session — which is what makes it worth caching.
 const PROMPT: &str = "Name the session this opening question began, in at most \
 six words, in the language it is written in. Answer with the name alone: no \
-quotes, no full stop, no explanation.";
+quotes, no full stop, no explanation.\n\n\
+Question: How do I reset my wifi router?\n\
+Name: Wifi router reset\n\n\
+Question: 帮我看看这个报错\n\
+Name: 报错排查";
 
 /// A title is a handful of words; past this the model is explaining itself.
 const MAX_TOKENS: u32 = 32;
@@ -45,24 +49,36 @@ impl Core {
         let id = session.id().to_owned();
         let titles = self.runtime.titles();
         tokio::spawn(async move {
-            let (wire, spec) = agent.side();
-            let asked = agent::compaction::ask(
-                wire,
-                spec,
-                PROMPT,
-                pi_store::text::clip(&ask, ASK),
-                MAX_TOKENS,
-                idle,
-                Some(&id),
-            )
-            .await;
-            let title = match asked {
-                Ok((text, ..)) => for_row(&text),
-                Err(error) => {
-                    tracing::info!(target: "pi::session", session = %id, %error, "no title this time");
-                    None
+            // A model that hands the question back is asked once more: a row
+            // showing the question twice is a row with no name at all.
+            let mut title = None;
+            for attempt in 0..2 {
+                let (wire, spec) = agent.side();
+                let asked = agent::compaction::ask(
+                    wire,
+                    spec,
+                    PROMPT,
+                    format!("Question: {}\n\nName:", pi_store::text::clip(&ask, ASK)),
+                    MAX_TOKENS,
+                    idle,
+                    Some(&id),
+                )
+                .await;
+                title = match asked {
+                    Ok((text, ..)) => {
+                        let row = for_row(&text);
+                        tracing::debug!(target: "pi::session", session = %id, %text, ?row, "title answer");
+                        row.filter(|title| !echoes(title, &ask))
+                    }
+                    Err(error) => {
+                        tracing::info!(target: "pi::session", session = %id, %error, "no title this time");
+                        None
+                    }
+                };
+                if title.is_some() || attempt == 1 {
+                    break;
                 }
-            };
+            }
             if let Some(title) = title {
                 let _ = titles.send(Titled {
                     token,
@@ -103,4 +119,12 @@ fn for_row(text: &str) -> Option<String> {
         )
     });
     (!one.is_empty()).then(|| pi_store::text::clip(one, pi_store::session::RESUME_WIDTH))
+}
+
+/// Whether `title` gives the question back rather than naming it: over half of
+/// it, verbatim, is a copy.
+fn echoes(title: &str, ask: &str) -> bool {
+    let title = pi_store::text::collapsed(title);
+    let ask = pi_store::text::collapsed(ask);
+    !ask.is_empty() && ask.contains(&title) && title.chars().count() * 2 >= ask.chars().count()
 }
