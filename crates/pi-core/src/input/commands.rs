@@ -76,7 +76,7 @@ fn hand_on(word: &str, args: String) -> Intent {
     }
 }
 
-const CLOSE_TAB: &str = "close";
+const CLOSE_SESSION: &str = "close";
 const REFRESH_MODELS: &str = "--refresh";
 
 // Every built-in, once: help, completion and reading a line all come from
@@ -121,7 +121,7 @@ pub(crate) const BUILTIN: &[Command] = &[
         "/session",
         Args::Subcommands {
             commands: &[Subcommand {
-                word: CLOSE_TAB,
+                word: CLOSE_SESSION,
                 help: "close the current session, keeping its session on disk",
                 args: Args::None,
             }],
@@ -134,7 +134,7 @@ pub(crate) const BUILTIN: &[Command] = &[
         "open a session per name, each called and addressed by that name, or close the current one",
         |_, rest| {
             Intent::Builtin(match rest.as_str() {
-                CLOSE_TAB => Builtin::CloseSession,
+                CLOSE_SESSION => Builtin::CloseSession,
                 _ => Builtin::Session(rest),
             })
         },
