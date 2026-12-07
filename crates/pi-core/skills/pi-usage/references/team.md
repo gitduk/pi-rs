@@ -11,6 +11,8 @@ Multiple `pi` sessions can collaborate across tabs or separate terminals using r
 - Use `/peers` for a quick overview of tabs and same-repository sessions (`working`, `asking`, `done`, `failed`, `idle`).
 - Use `/tell <role|id|all> <message>` to send an instruction to a teammate or everyone in the repository without switching tabs.
 - Use `/session stop [all]` to stop the current session or every running session in this `pi`.
+- `/session @` plus Tab lists the agent presets a role can name; `/session @` with no name after it opens one session per preset, and `/session worktree @` gives each preset its own worktree.
+- A role that names an agent preset (`.pi/agents/<name>.md` or `~/.pi/agents/<name>.md`) dresses that session in it: `--role`, `/role` and `/session <name>` take the preset's instructions, tool allowlist, effort and tier cap, and its model unless `--model` named one. A role with no preset stays a plain label.
 
 ## Coordination discipline (for models)
 

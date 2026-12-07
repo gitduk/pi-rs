@@ -125,10 +125,10 @@ pub(crate) const BUILTIN: &[Command] = &[
             fallback: Some(Parameter {
                 name: "names",
                 required: false,
-                values: Values::Text,
+                values: Values::Roles,
             }),
         },
-        "open a session per name (or under `worktree`), close, or stop running sessions",
+        "open a session per name — a bare `@` opens one per agent preset — (or under `worktree`), close, or stop running sessions",
         |_, rest| {
             Intent::Builtin(match rest.as_str() {
                 CLOSE_SESSION => Builtin::CloseSession,

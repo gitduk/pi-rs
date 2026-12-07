@@ -84,8 +84,13 @@ impl Workspace {
 
     /// Drop the boundary: every tier may then change or run anywhere. For a
     /// run that has a shell, which reaches everywhere whatever this says.
-    pub fn unfenced(mut self) -> Self {
-        self.fenced = false;
+    pub fn unfenced(self) -> Self {
+        self.with_fenced(false)
+    }
+
+    /// Set whether writes and commands are held to the root and write roots.
+    pub fn with_fenced(mut self, fenced: bool) -> Self {
+        self.fenced = fenced;
         self
     }
 

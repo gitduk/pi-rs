@@ -11,6 +11,8 @@
 | `~/.pi/AGENTS.md`, `AGENTS.md`           | instructions: yours, a project's           |
 | `~/.pi/skills/`                          | skills: a directory with a `SKILL.md`      |
 | `.pi/skills/`                            | a project's skills                         |
+| `~/.pi/agents/*.md`                      | agent presets a `subagent` call can name   |
+| `.pi/agents/*.md`                        | a project's agent presets (they win over `~/.pi/agents/`) |
 | `~/.pi/memory/*.md`                      | memory: global, and one file per project   |
 | `~/.pi/tools/`                           | script tools                               |
 | `~/.pi/.env`                             | script environment and `$NAME` values, mode `0600` |

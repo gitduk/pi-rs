@@ -11,6 +11,10 @@ Releases before 3.0.0 are recorded in the commit history, not here.
 
 ### Added
 
+- `subagent` supports named agent presets from `~/.pi/agents/*.md` and
+  `<repo>/.pi/agents/*.md` via `agent`: each file defines a `description`,
+  instructions, and optional `model` (single or ordered fallback list),
+  `effort`, `tier` cap, `tools` allowlist, and `skills` to preload.
 - `provider.<name>.api_key` takes one key or an array of them: an array goes
   out one key per request, in turn, so several accounts on one provider share
   the load and a retry lands on the next key.
@@ -91,6 +95,16 @@ Releases before 3.0.0 are recorded in the commit history, not here.
 - Built-in slash subcommands no longer mix `--flag` syntax: `/model --refresh`
   became `/model refresh`, and `/session --worktree` became `/session worktree`,
   matching `/session close`, `/session stop`, and `/mcp restart`.
+- Workspace path completion is typed as `./path` instead of `@path`, so `@`
+  stays the team-role prefix (`/session @coder`, `/tell @coder …`) and no file
+  list covers it; `~/` still completes home paths.
+- `/session @` completes the agent preset names a role can take, with each
+  preset's description beside it; a bare `@` opens one session per preset, and
+  `@` under `worktree` gives each one its own worktree.
+- A team role that names an agent preset now applies that preset to the session
+  itself: `--role`, `/role` and `/session <name>` take its instructions, tool
+  allowlist, effort, tier cap and model (the model only when `--model` named
+  none); a role with no preset stays a plain label.
 - Team sessions now carry clearer context and status: a session's id and role
   are noted to the model when assigned (via `--role`, `/session <name>`, or
   `/role`), incoming `tell` notices show the sender's `@role` and preview on

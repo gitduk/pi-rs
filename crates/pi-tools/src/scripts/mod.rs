@@ -222,7 +222,7 @@ pub fn discover_in(dir: &Path) -> (Vec<Script>, Vec<Skip>) {
         };
         // Sent to the provider as is, and one that will not take it fails
         // every request, not only this tool's.
-        if !usable(name) {
+        if !tool::usable_name(name) {
             let why = format!("`{name}` is not a tool name: a-z, A-Z, 0-9, - and _, up to 64");
             skipped.push(Skip { path, why });
             continue;
@@ -256,11 +256,6 @@ pub fn discover_in(dir: &Path) -> (Vec<Script>, Vec<Skip>) {
         });
     }
     (tools, skipped)
-}
-
-// What every provider accepts as a tool name.
-fn usable(name: &str) -> bool {
-    (1..=64).contains(&name.len()) && name.chars().all(tool::name_char)
 }
 
 // The stand-in for a script that does not read: its name as near as a tool

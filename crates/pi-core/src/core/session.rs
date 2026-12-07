@@ -389,6 +389,7 @@ pub fn arm(
     if let Some(shelf) = &resolved.shelf {
         subagent = subagent.with_skills(shelf.clone());
     }
+    subagent = subagent.with_agents(resolved.agents.clone());
     // Changed from here on a fresh `Arc`, since the child holds this one: it
     // runs on the registry it came from, and only the session's copy carries the tool.
     offer_builtin(Arc::make_mut(&mut brief), Arc::new(subagent), &mut said);
@@ -420,7 +421,7 @@ pub fn arm(
     }
     // The session's copy only, as with the subagent: a child cannot reach the
     // session its prompt would come back to.
-    if let Some(executions) = executions
+    if let Some(ref executions) = executions
         && tool::Tier::Exec.under(resolved.ceiling)
     {
         let patch = Arc::make_mut(&mut brief);
@@ -434,6 +435,12 @@ pub fn arm(
                 .swap_source(&held, Arc::new(dir.with_shell(shell.clone(), ask.clone())));
             debug_assert!(swapped, "a script dir the brief never read");
         }
+    }
+    if executions.is_some()
+        && let Some(names) = &resolved.role_tools
+        && let Some(note) = crate::core::resolve::missing_role_tools(&brief.registry, names)
+    {
+        said.push(note);
     }
     agent.apply(brief);
     // Re-armed as often as the config or the execution table moves; the same
@@ -475,6 +482,8 @@ pub fn a_resolved(standing: &str) -> Arc<Resolved> {
         prompt_blocks: Vec::new(),
         hooks: Default::default(),
         subagent_models: None,
+        agents: Vec::new(),
+        role_tools: None,
         models: Arc::new(super::models::Models::new(&Default::default())),
         standing: standing.into(),
         ceiling: tool::Tier::Exec,
@@ -1236,6 +1245,16 @@ impl Core {
         stored: Stored,
         claim: session::Claim,
     ) -> Result<Vec<String>, String> {
+        self.adopt_session_in(stored, claim, true)
+    }
+
+    fn adopt_session_in(
+        &mut self,
+        stored: Stored,
+        claim: session::Claim,
+        resolve_role: bool,
+    ) -> Result<Vec<String>, String> {
+        let was_role = self.session().role();
         let (id, title, role, created) = (
             stored.id.clone(),
             stored.title.clone(),
@@ -1262,21 +1281,24 @@ impl Core {
         state.messages = messages;
         self.becomes(state);
         self.session().checkout.agent.meter.reset(spent);
+        let mut notes = if resolve_role && self.session().role() != was_role {
+            self.apply_role()
+        } else {
+            Vec::new()
+        };
         // The id (timestamp+pid) is nothing to read; only a title is worth a
         // line.
-        Ok(
-            match self
-                .session()
-                .state
-                .title
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .as_deref()
-            {
-                Some(title) => vec![format!("resumed “{title}”")],
-                None => Vec::new(),
-            },
-        )
+        if let Some(title) = self
+            .session()
+            .state
+            .title
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .as_deref()
+        {
+            notes.insert(0, format!("resumed “{title}”"));
+        }
+        Ok(notes)
     }
     /// `/mv`: the conversation in front carries on in `dir`, and all the tree
     /// decides is decided again there; whole or not at all.
@@ -1359,9 +1381,43 @@ impl Core {
         said.insert(0, format!("now in {}", to.display()));
         Ok(Step::Moved(crate::input::notice(said)))
     }
+    /// Record startup notes on the front session before the surface renders its banner.
+    pub fn note_resolved(&mut self, notes: impl IntoIterator<Item = String>) {
+        let mut notes = notes.into_iter().peekable();
+        if notes.peek().is_some() {
+            Arc::make_mut(&mut self.session_mut().checkout.resolved)
+                .notes
+                .extend(notes);
+        }
+    }
+
+    /// Equip the active one-shot session with a foreground shell and report any
+    /// role-requested tool still missing afterward.
+    pub fn arm_foreground_shell(&mut self) -> Option<String> {
+        let session = self.session_mut();
+        let agent = Arc::make_mut(&mut session.checkout.agent);
+        let patch = Arc::make_mut(&mut agent.brief);
+        patch.registry = super::shells::foreground(std::mem::take(&mut patch.registry));
+        session
+            .checkout
+            .resolved
+            .role_tools
+            .as_deref()
+            .and_then(|names| super::resolve::missing_role_tools(&patch.registry, names))
+    }
+
+    pub(super) fn open_session(&mut self, ws: tool::Workspace, like: usize) -> Result<(), String> {
+        self.open_session_with_role(ws, like, None)
+    }
+
     // Open a workspace as a new session in front, on session `like`'s agent; whole
     // or not at all. Which session it takes up is the caller's.
-    pub(super) fn open_session(&mut self, ws: tool::Workspace, like: usize) -> Result<(), String> {
+    fn open_session_with_role(
+        &mut self,
+        ws: tool::Workspace,
+        like: usize,
+        role: Option<&str>,
+    ) -> Result<(), String> {
         let root = ws.root().to_path_buf();
         let failed = |e| format!("nothing opened — {}", refused("session", e));
         let settings = Settings::load(self.pinned.config.as_deref(), &root).map_err(failed)?;
@@ -1381,8 +1437,10 @@ impl Core {
             None,
             self.surface,
             &mcp,
+            role,
         )
         .map_err(failed)?;
+        let ws = ws.with_fenced(!matches!(resolved.ceiling, tool::Tier::Exec));
         resolved.catalog_generation = self.catalog.generation();
 
         // The model travels; what the root decides does not. A switch changes
@@ -1455,19 +1513,29 @@ impl Core {
 
     /// Open a session in the current workspace on a fresh session. A name is
     /// the role `tell` reaches it by; why it is being opened is the caller's.
-    pub(super) fn open_named_session(&mut self, name: Option<&str>) -> Result<(), String> {
+    pub(super) fn open_named_session(&mut self, name: Option<&str>) -> Result<Vec<String>, String> {
+        let role = match name.map(str::trim) {
+            None => None,
+            Some(raw) => {
+                let trimmed = raw.strip_prefix('@').unwrap_or(raw).trim();
+                if trimmed.is_empty() {
+                    return Err(refused(
+                        "session",
+                        anyhow::anyhow!("a role after `@` cannot be empty"),
+                    ));
+                }
+                Some(trimmed.to_string())
+            }
+        };
         self.leave("session")?;
         let ws = self.session().workspace().clone();
-        self.open_session(ws, self.sessions.front())?;
-        let role = name
-            .map(str::trim)
-            .filter(|name| !name.is_empty())
-            .map(str::to_string);
+        self.open_session_with_role(ws, self.sessions.front(), role.as_deref())?;
         self.fresh_session_with_role(role.clone());
         if let Some(role) = role {
             self.push_role_note(&role);
+            return Ok(self.apply_role_model());
         }
-        Ok(())
+        Ok(Vec::new())
     }
 
     /// Enter (or create) `name`'s worktree relative to `origin` and switch to
@@ -1485,21 +1553,54 @@ impl Core {
             crate::input::refused("session", anyhow::anyhow!("{}: {e}", tree.path.display()))
         })?;
         let already_here = ws.root() == self.session().root();
-        let (opened, notes) = if already_here {
-            (false, Vec::new())
+        let (opened, mut notes, pre_resolved) = if already_here {
+            (false, Vec::new(), false)
         } else {
             self.leave("session")?;
             if let Some(i) = self.session_at(ws.root()) {
                 self.sessions.show(i);
                 let reload = self.refresh_front();
                 let notes = (!reload.is_empty()).then_some(reload).into_iter().collect();
-                (false, notes)
+                (false, notes, false)
             } else {
-                self.open_session(ws, self.sessions.front())?;
-                (true, self.take_up_latest())
+                match self.store.take_latest(ws.root()) {
+                    Ok((stored, claim)) => {
+                        let had_role = stored.role.is_some();
+                        let target_role = stored
+                            .role
+                            .clone()
+                            .or_else(|| (set_role && !tree.main).then(|| tree.name.clone()));
+                        self.open_session_with_role(
+                            ws,
+                            self.sessions.front(),
+                            target_role.as_deref(),
+                        )?;
+                        let mut notes =
+                            self.adopt_session_in(stored, claim, false)
+                                .unwrap_or_else(|why| {
+                                    self.fresh_session();
+                                    vec![why]
+                                });
+                        if had_role && self.session().role().is_some() {
+                            notes.extend(self.apply_role_model());
+                        }
+                        (true, notes, true)
+                    }
+                    Err(e) => {
+                        tracing::debug!(target: "pi::session", error = %e, "no session to resume in this workspace");
+                        let target_role = (set_role && !tree.main).then(|| tree.name.clone());
+                        self.open_session_with_role(
+                            ws,
+                            self.sessions.front(),
+                            target_role.as_deref(),
+                        )?;
+                        self.fresh_session();
+                        (true, Vec::new(), true)
+                    }
+                }
             }
         };
-        let role = self.assign_worktree_role(&tree, set_role);
+        let role = self.assign_worktree_role(&tree, set_role, pre_resolved, &mut notes);
         Ok(WorktreeOpened {
             tree,
             role,
@@ -1513,6 +1614,8 @@ impl Core {
         &mut self,
         tree: &super::worktree::Tree,
         set_role: bool,
+        pre_resolved: bool,
+        notes: &mut Vec<String>,
     ) -> Option<String> {
         if !set_role || tree.main {
             return self.session().role();
@@ -1523,6 +1626,11 @@ impl Core {
         let role = tree.name.clone();
         self.grant_role(Some(role.clone()));
         self.push_role_note(&role);
+        if pre_resolved {
+            notes.extend(self.apply_role_model());
+        } else {
+            notes.extend(self.apply_role());
+        }
         Some(role)
     }
 
@@ -1582,25 +1690,6 @@ impl Core {
         self.sessions.show(next);
         Ok(Some(self.refresh_front()))
     }
-    // The newest session filed for the workspace in front, or a fresh one.
-    pub(super) fn take_up_latest(&mut self) -> Vec<String> {
-        // Asked with the root the next save will file under, so a workspace is
-        // found by the same key it was stored by.
-        // One open in another session or pi stays there; this session starts its own.
-        match self.store.take_latest(self.session().root()) {
-            Ok((stored, claim)) => self.adopt_session(stored, claim).unwrap_or_else(|why| {
-                self.fresh_session();
-                vec![why]
-            }),
-            Err(e) => {
-                // Nothing recorded for this workspace is the ordinary case; an
-                // archive that will not load is not, and says so only here.
-                tracing::debug!(target: "pi::session", error = %e, "no session to resume in this workspace");
-                self.fresh_session();
-                Vec::new()
-            }
-        }
-    }
     /// The sessions a restart left open, `(root, filed session)` in the order they
     /// were in, opened again around the one in front, each on its own session
     /// and model. What does not come back is said under the front one's banner,
@@ -1638,16 +1727,17 @@ impl Core {
                 order.push(existing.token());
                 continue;
             }
-            if let Err(why) = self.open_session(ws, like) {
-                said.push(format!("{}: {why}", root.display()));
-                continue;
-            }
             if let Some(id) = id {
                 // Carried over, not chosen: nothing to say about which one it is.
-                match self.store.take(self.session().root(), id) {
+                match self.store.take(ws.root(), id) {
                     Ok((stored, claim)) => {
                         let model = stored.model.clone();
-                        match self.adopt_session(stored, claim) {
+                        let role = stored.role.clone();
+                        if let Err(why) = self.open_session_with_role(ws, like, role.as_deref()) {
+                            said.push(format!("{}: {why}", root.display()));
+                            continue;
+                        }
+                        match self.adopt_session_in(stored, claim, false) {
                             Ok(notes) => {
                                 said.extend(notes);
                                 said.extend(self.rejoin(&model));
@@ -1659,11 +1749,19 @@ impl Core {
                         }
                     }
                     Err(e) => {
+                        if let Err(why) = self.open_session(ws, like) {
+                            said.push(format!("{}: {why}", root.display()));
+                            continue;
+                        }
                         self.fresh_session();
                         said.push(format!("{}: started afresh — {e:#}", root.display()));
                     }
                 }
             } else {
+                if let Err(why) = self.open_session(ws, like) {
+                    said.push(format!("{}: {why}", root.display()));
+                    continue;
+                }
                 self.fresh_session();
             }
             order.push(self.session().token());

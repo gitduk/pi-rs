@@ -40,6 +40,10 @@ pub struct Resolved {
     pub standing: std::sync::Arc<str>,
     /// Model connections available to child calls, from this configuration snapshot.
     pub subagent_models: Option<subagent::ModelResolver>,
+    /// Preconfigured child agent presets discovered under `.pi/agents/` and `~/.pi/agents/`.
+    pub agents: Vec<subagent::Preset>,
+    /// Tool allowlist from the active role preset, validated once host-offered tools are armed.
+    pub role_tools: Option<Vec<String>>,
     pub(crate) models: Arc<super::models::Models>,
     /// How far this run may reach. The session needs it to decide whether the
     /// subagent, offered after this set is cut, belongs in it.
@@ -237,10 +241,19 @@ pub fn fence(
         effort: pinned.effort,
         tier: pinned.tier,
     });
-    match tool::Tier::from(settled.tier) {
-        tool::Tier::Exec => Ok(workspace.unfenced()),
-        _ => workspace.with_write_roots(&config.writable()),
-    }
+    let workspace = workspace.with_write_roots(&config.writable())?;
+    Ok(workspace.with_fenced(!matches!(tool::Tier::from(settled.tier), tool::Tier::Exec)))
+}
+
+/// Report any tool names requested by a role preset that are unavailable in `registry`.
+pub fn missing_role_tools(registry: &tool::Registry, names: &[String]) -> Option<String> {
+    let available: std::collections::BTreeSet<String> = registry.names().into_iter().collect();
+    let missing: Vec<&str> = (names.iter())
+        .map(String::as_str)
+        .filter(|name| !available.contains(*name))
+        .collect();
+    (!missing.is_empty())
+        .then(|| format!("role tool skipped — {}: no such tool", missing.join(", ")))
 }
 
 /// Fails whole or not at all. A half-applied config is worse than a stale one,
@@ -248,6 +261,7 @@ pub fn fence(
 ///
 /// `prompt_files` is the prompt's files as last read; `None` reads them now.
 /// `words` are the surface's own, listed with the built-ins.
+#[allow(clippy::too_many_arguments)]
 pub fn resolve(
     pinned: &Pinned,
     workspace: &tool::Workspace,
@@ -256,6 +270,7 @@ pub fn resolve(
     prompt_files: Option<Arc<PromptFiles>>,
     words: &[Command],
     mcp: &crate::core::mcp::Live,
+    role: Option<&str>,
 ) -> Result<Resolved> {
     let root = workspace.root();
     let mut notes = Vec::new();
@@ -380,6 +395,34 @@ pub fn resolve(
         EffortArg::Medium => Effort::Medium,
         EffortArg::High => Effort::High,
     };
+    // A team role that names a preset takes that profile: the preset may only
+    // tighten the run, never loosen what the flags and the config decided.
+    let found_agents = super::agents::discover(root);
+    notes.extend(
+        found_agents
+            .problems
+            .iter()
+            .map(|p| format!("agent skipped — {p}")),
+    );
+    let preset = role.and_then(|name| found_agents.agents.iter().find(|a| a.name == name));
+    let tier = preset
+        .and_then(|p| p.tier)
+        .map_or(tier, |ceiling| tier.narrow(ceiling));
+    let workspace = if !matches!(tier, tool::Tier::Exec) && workspace.write_roots().is_empty() {
+        workspace
+            .clone()
+            .with_write_roots(&config.writable())?
+            .with_fenced(true)
+    } else {
+        workspace
+            .clone()
+            .with_fenced(!matches!(tier, tool::Tier::Exec))
+    };
+    let effort = if pinned.effort.is_some() {
+        effort
+    } else {
+        preset.and_then(|p| p.effort).unwrap_or(effort)
+    };
 
     let prompt_files = match prompt_files {
         Some(files) => files,
@@ -416,6 +459,15 @@ pub fn resolve(
         prompt_blocks.push(block);
         system.push_str(&text);
     }
+    if let Some(preset) = preset.filter(|p| !p.prompt.is_empty()) {
+        let block_text = format!("\n\n{}", preset.prompt);
+        prompt_blocks.push(crate::core::prompt::Block::new(
+            "role",
+            format!("@{} preset", preset.name),
+            &block_text,
+        ));
+        system.push_str(&block_text);
+    }
     // A child stands on the same tree, machine and tier, but not on the blocks
     // that address a run serving a user: nobody can ask it for a tool, and it
     // has no next turn for one to appear in.
@@ -426,11 +478,17 @@ pub fn resolve(
     }
     .render();
 
-    let hooks = crate::core::hooks::Declared::new(&config.hooks, workspace);
+    let mut registry = registry.within(tier);
+    let role_tools = preset.and_then(|p| p.tools.clone());
+    if let Some(names) = &role_tools {
+        registry = registry.only(names);
+    }
+
+    let hooks = crate::core::hooks::Declared::new(&config.hooks, &workspace);
     Ok(Resolved {
         retry: crate::core::retry(config),
         brief: std::sync::Arc::new(agent::Briefing {
-            registry: registry.within(tier),
+            registry,
             system,
             summarize: prompt_files.prompt("summarize").into_owned(),
             effort,
@@ -443,6 +501,8 @@ pub fn resolve(
         prompt_blocks,
         hooks,
         subagent_models: Some(super::dial::subagent_models(pinned, models.clone())),
+        agents: found_agents.agents,
+        role_tools,
         models,
         standing: for_child.into(),
         ceiling: tier,
@@ -606,7 +666,9 @@ pub fn watched(pinned: &Pinned, root: &Path) -> Vec<Stamp> {
             .into_iter()
             .map(|(dir, _)| pi_store::envfile::path(&dir)),
     );
-    paths.into_iter().filter_map(tool::stamp::of).collect()
+    let mut stamps: Vec<Stamp> = paths.into_iter().filter_map(tool::stamp::of).collect();
+    stamps.extend(super::agents::watched(root));
+    stamps
 }
 
 /// A file `/edit` offers and how its changes take effect.
@@ -900,6 +962,7 @@ mod tests {
                 Some(files.clone()),
                 &[],
                 &crate::core::mcp::Live::default(),
+                None,
             )
             .unwrap();
             let block = format!("<project_tools path=\"{}\">", dir.display());
@@ -929,6 +992,7 @@ mod tests {
             Some(files),
             &[],
             &crate::core::mcp::Live::default(),
+            None,
         )
         .unwrap();
         assert!(!resolved.brief.system.contains("<project_tools"));
@@ -993,6 +1057,7 @@ mod tests {
                 Some(files.clone()),
                 &[],
                 &crate::core::mcp::Live::default(),
+                None,
             )
             .unwrap();
             assert!(resolved.brief.system.starts_with(&files.system));
@@ -1086,6 +1151,7 @@ mod tests {
                 Some(std::sync::Arc::new(super::PromptFiles::default())),
                 &[],
                 &crate::core::mcp::Live::default(),
+                None,
             )
             .unwrap();
             let loader = resolved.brief.registry.get(skills::Load::NAME);
@@ -1146,5 +1212,115 @@ mod tests {
             assert_eq!(schema["required"], serde_json::json!(["file"]));
             assert_eq!(schema["properties"]["file"]["type"], "string");
         }
+    }
+
+    #[test]
+    fn role_preset_narrows_tier_respects_pinned_effort_and_keeps_prompt_blocks_balanced() {
+        let dir = tempfile::tempdir().unwrap();
+        let agents = dir.path().join(".pi/agents");
+        std::fs::create_dir_all(&agents).unwrap();
+        std::fs::write(
+            agents.join("reviewer.md"),
+            "---\ndescription: Code reviewer\ntier: write\neffort: high\ntools: [read, bash, missing]\n---\nReview carefully.\n",
+        )
+        .unwrap();
+        std::fs::write(
+            agents.join("net-only.md"),
+            "---\ndescription: Web lookup\ntier: net\n---\nFetch only.\n",
+        )
+        .unwrap();
+
+        let workspace = tool::Workspace::new(dir.path()).unwrap().unfenced();
+        let settings = pi_store::settings::Settings::new(toml::Table::new().into(), None);
+        let pinned = crate::args::Pinned {
+            no_skills: true,
+            no_context_files: true,
+            effort: Some(pi_store::args::EffortArg::Low),
+            ..Default::default()
+        };
+        let resolved = super::resolve(
+            &pinned,
+            &workspace,
+            &Default::default(),
+            &settings,
+            Some(std::sync::Arc::new(super::PromptFiles::default())),
+            &[],
+            &crate::core::mcp::Live::default(),
+            Some("reviewer"),
+        )
+        .unwrap();
+        assert_eq!(resolved.ceiling, tool::Tier::Write);
+        assert_eq!(resolved.brief.effort, llm::request::Effort::Low);
+        assert!(
+            resolved
+                .brief
+                .system
+                .contains("can change files only inside the workspace")
+        );
+        assert!(resolved.brief.system.ends_with("Review carefully."));
+        let block_bytes: usize = resolved.prompt_blocks.iter().map(|b| b.bytes).sum();
+        assert_eq!(block_bytes, resolved.brief.system.len());
+        assert_eq!(
+            resolved.role_tools.as_deref(),
+            Some(
+                [
+                    "read".to_string(),
+                    "bash".to_string(),
+                    "missing".to_string()
+                ]
+                .as_slice()
+            )
+        );
+
+        let mut registry = resolved.brief.registry.clone();
+        registry.offer(std::sync::Arc::new(pi_tools::bash::Bash::foreground()));
+        let note = super::missing_role_tools(&registry, resolved.role_tools.as_deref().unwrap());
+        assert_eq!(
+            note.as_deref(),
+            Some("role tool skipped — bash, missing: no such tool")
+        );
+
+        std::fs::write(
+            agents.join("coder.md"),
+            "---\ndescription: Coder\ntools: [read, bash]\n---\nCode.\n",
+        )
+        .unwrap();
+        let exec_resolved = super::resolve(
+            &pinned,
+            &workspace,
+            &Default::default(),
+            &settings,
+            Some(std::sync::Arc::new(super::PromptFiles::default())),
+            &[],
+            &crate::core::mcp::Live::default(),
+            Some("coder"),
+        )
+        .unwrap();
+        let mut exec_registry = exec_resolved.brief.registry.clone();
+        exec_registry.offer(std::sync::Arc::new(pi_tools::bash::Bash::foreground()));
+        assert_eq!(
+            super::missing_role_tools(&exec_registry, exec_resolved.role_tools.as_deref().unwrap()),
+            None
+        );
+
+        // `Write` pinned + `net` preset meet at `Read` rather than failing open.
+        let write_pinned = crate::args::Pinned {
+            no_skills: true,
+            no_context_files: true,
+            tier: Some(pi_store::args::TierArg::Write),
+            ..Default::default()
+        };
+        let net_resolved = super::resolve(
+            &write_pinned,
+            &workspace,
+            &Default::default(),
+            &settings,
+            Some(std::sync::Arc::new(super::PromptFiles::default())),
+            &[],
+            &crate::core::mcp::Live::default(),
+            Some("net-only"),
+        )
+        .unwrap();
+        assert_eq!(net_resolved.ceiling, tool::Tier::Read);
     }
 }

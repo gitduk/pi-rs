@@ -17,6 +17,8 @@ pub enum Values {
     Models,
     Sessions,
     Worktrees,
+    /// A team role: an agent preset's name, typed after `@`.
+    Roles,
     Editable,
     Said,
     Servers,
@@ -39,6 +41,7 @@ impl Parameter {
             | Values::Models
             | Values::Sessions
             | Values::Worktrees
+            | Values::Roles
             | Values::Editable
             | Values::Said
             | Values::Servers
@@ -141,6 +144,8 @@ pub struct Sources<'a> {
     pub editable: Option<&'a dyn Fn() -> &'a [EditChoice]>,
     pub servers: Option<&'a dyn Fn() -> Vec<Choice>>,
     pub prompt_blocks: &'a [Choice],
+    /// Agent presets a role can name, offered after `@`.
+    pub agents: &'a [Choice],
 }
 
 enum Target {
@@ -345,7 +350,33 @@ fn values(
                 .collect();
             offer(&choices, head, typed)
         }
-        Values::Models | Values::Worktrees | Values::Servers | Values::Context
+        // Every word is a name of its own, so the one under the caret is sampled
+        // and the ones before it are settled.
+        Values::Worktrees | Values::Roles => {
+            let word = typed
+                .rsplit_once(char::is_whitespace)
+                .map_or(typed, |(_, word)| word);
+            let before = &typed[..typed.len() - word.len()];
+            if let Some(prefix) = word.strip_prefix('@') {
+                // The whole `@name` is the word, so the `@` rides on the choice.
+                return sources
+                    .agents
+                    .iter()
+                    .filter(|agent| agent.name.starts_with(prefix) && agent.name != prefix)
+                    .map(|agent| Candidate {
+                        show: format!("@{}", agent.name),
+                        line: format!("{head}{before}@{}", agent.name),
+                        help: agent.note.clone(),
+                        more: false,
+                    })
+                    .collect();
+            }
+            if matches!(source, Values::Roles) || !before.is_empty() {
+                return Vec::new();
+            }
+            offer(sources.worktrees.map_or(&[], |f| f()), head, typed)
+        }
+        Values::Models | Values::Servers | Values::Context
             if typed.contains(char::is_whitespace) =>
         {
             Vec::new()
@@ -367,7 +398,6 @@ fn values(
             });
             choices.into_iter().map(|c| c.candidate(head)).collect()
         }
-        Values::Worktrees => offer(sources.worktrees.map_or(&[], |f| f()), head, typed),
         Values::Editable => edit_choices(sources.editable.map_or(&[], |f| f()), head, typed),
         Values::Context => {
             let choices: Vec<_> = super::context::items(sources.prompt_blocks, tools)
@@ -563,5 +593,51 @@ mod tests {
         for line in ["/mcp invalid ", "/mcp restart alpha", "/mcp restart \n"] {
             assert!(Input::new(line, line.len(), BUILTIN, None).hint().is_none());
         }
+    }
+
+    #[test]
+    fn session_at_completes_agent_presets_for_roles_and_worktrees() {
+        let agents = vec![
+            Choice {
+                name: "coder".into(),
+                note: "Writes code".into(),
+            },
+            Choice {
+                name: "reviewer".into(),
+                note: "Reviews diffs".into(),
+            },
+        ];
+        let worktree_choices = vec![Choice {
+            name: "fix/bug".into(),
+            note: String::new(),
+        }];
+        let worktrees = || worktree_choices.as_slice();
+        let sources = Sources {
+            agents: &agents,
+            worktrees: Some(&worktrees),
+            ..Default::default()
+        };
+        let resolve = |line: &str| Input::new(line, line.len(), BUILTIN, None).complete(&sources);
+
+        let one: Vec<String> = resolve("/session @").into_iter().map(|c| c.line).collect();
+        assert_eq!(one, vec!["/session @coder", "/session @reviewer"]);
+
+        let second: Vec<String> = resolve("/session a @")
+            .into_iter()
+            .map(|c| c.line)
+            .collect();
+        assert_eq!(second, vec!["/session a @coder", "/session a @reviewer"]);
+
+        let wt_role: Vec<String> = resolve("/session worktree @r")
+            .into_iter()
+            .map(|c| c.line)
+            .collect();
+        assert_eq!(wt_role, vec!["/session worktree @reviewer"]);
+
+        let wt_branch: Vec<String> = resolve("/session worktree f")
+            .into_iter()
+            .map(|c| c.line)
+            .collect();
+        assert_eq!(wt_branch, vec!["/session worktree fix/bug"]);
     }
 }

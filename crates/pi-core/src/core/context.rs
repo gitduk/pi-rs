@@ -13,6 +13,19 @@ const ESTIMATES: &str =
     "Estimates use the conservative compaction budget, not a tokenizer or provider count.";
 
 impl Core {
+    /// The agent presets a `/session @role` may name here.
+    pub fn agents(&self) -> Vec<Choice> {
+        self.session()
+            .resolved()
+            .agents
+            .iter()
+            .map(|agent| Choice {
+                name: agent.name.clone(),
+                note: agent.description.clone(),
+            })
+            .collect()
+    }
+
     /// Names from the resolved prompt, including replacements and loaded files.
     pub fn prompt_blocks(&self) -> Vec<Choice> {
         self.session()

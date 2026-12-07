@@ -38,7 +38,8 @@ pub struct Args {
     pub title: Option<String>,
 
     /// The part this pi plays on a machine full of them: `coder`, `reviewer`,
-    /// `master`. A free name a team agrees on, not a setting pi interprets.
+    /// `master`. Used by `tell` as a team role, and applies `.pi/agents/<role>.md`
+    /// or `~/.pi/agents/<role>.md` when a preset of that name exists.
     #[arg(long, value_name = "TEXT")]
     pub role: Option<String>,
 
@@ -136,6 +137,8 @@ pub struct Pinned {
     pub no_context_files: bool,
     pub effort: Option<EffortArg>,
     pub tier: Option<TierArg>,
+    /// The model the command line named, so no preset's list outranks it.
+    pub model: Option<String>,
 }
 
 impl Pinned {
@@ -153,6 +156,7 @@ impl Pinned {
             no_context_files,
             effort,
             tier,
+            model: _,
         } = self;
         let mut out = Vec::new();
         // Joined with `=`, so a value starting with `-` is not read as a flag.
@@ -195,6 +199,7 @@ impl Args {
             no_context_files: self.no_context_files,
             effort: self.effort,
             tier: self.tier,
+            model: self.model.clone(),
         }
     }
 }

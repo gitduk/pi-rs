@@ -4,7 +4,6 @@ mod paths;
 pub use load::{Load, delivered, delivery, included, source, source_name};
 pub use paths::Paths;
 
-use llm::slice::head_bytes;
 use serde::Deserialize;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -41,7 +40,7 @@ impl Skill {
         else {
             return None;
         };
-        usable(&name).then(|| Self {
+        tool::usable_name(&name).then(|| Self {
             name,
             description,
             dir: PathBuf::new(),
@@ -120,11 +119,6 @@ impl Skill {
     }
 }
 
-// A name that cannot leave the skills directory it was found in.
-fn usable(name: &str) -> bool {
-    (1..=64).contains(&name.len()) && name.chars().all(tool::name_char)
-}
-
 #[derive(Default, Deserialize)]
 struct Header {
     name: Option<String>,
@@ -147,7 +141,7 @@ pub fn frontmatter(text: &str) -> Result<(Option<String>, Option<String>), Strin
 }
 
 fn header(text: &str) -> Result<Header, String> {
-    let Some((header, _)) = split(text).filter(|(header, _)| !header.is_empty()) else {
+    let Some((header, _)) = tool::fenced(text).filter(|(header, _)| !header.is_empty()) else {
         return Ok(Header::default());
     };
     serde_yaml_ng::from_str(header).map_err(|e| format!("not valid skill frontmatter: {e}"))
@@ -155,12 +149,7 @@ fn header(text: &str) -> Result<Header, String> {
 
 /// Everything below the frontmatter.
 pub fn body(text: &str) -> &str {
-    split(text).map_or(text, |(_, body)| body)
-}
-
-fn split(text: &str) -> Option<(&str, &str)> {
-    let (header, body) = text.strip_prefix("---")?.split_once("\n---")?;
-    Some((header.trim(), body.trim_start_matches(['\n', '\r'])))
+    tool::fenced(text).map_or(text, |(_, body)| body)
 }
 
 // What a skill directory turned out to be.
@@ -203,24 +192,11 @@ fn read_one(dir: &Path) -> Read {
 
     // One line in the catalog and help list; capped since the catalog rides
     // every request, so one poisoned description can't tax every turn.
-    let mut folded = String::new();
-    for word in description.split_whitespace() {
-        if !folded.is_empty() {
-            if folded.len() + 1 + word.len() > DESCRIPTION_LIMIT {
-                break;
-            }
-            folded.push(' ');
-        } else if word.len() > DESCRIPTION_LIMIT {
-            folded.push_str(head_bytes(word, DESCRIPTION_LIMIT));
-            break;
-        }
-        folded.push_str(word);
-    }
-    let description = folded;
+    let description = tool::fold_words(&description, DESCRIPTION_LIMIT);
 
     let fallback = dir.file_name().and_then(|n| n.to_str()).unwrap_or_default();
     let name = declared.unwrap_or_else(|| fallback.to_string());
-    if !usable(&name) {
+    if !tool::usable_name(&name) {
         return Read::Problem(format!(
             "{shown}: `{name}` is not a usable skill name (a-z, 0-9, - and _, up to 64)"
         ));
@@ -425,21 +401,5 @@ fn walk(dir: &Path, depth: usize, found: &mut Found) {
     kids.sort();
     for kid in kids {
         walk(&kid, depth - 1, found);
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    // Casing and hyphen style are left alone on purpose: skills are often
-    // copied in from other tools, written to their rules.
-    #[test]
-    fn a_name_that_could_leave_the_directory_is_refused() {
-        assert!(!usable("../escape"));
-        assert!(!usable("a/b"));
-        assert!(!usable(""));
-        assert!(usable("first-principles"));
-        assert!(usable("cc_clean2"));
     }
 }

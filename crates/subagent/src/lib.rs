@@ -1,3 +1,6 @@
+use std::borrow::Cow;
+use std::collections::BTreeSet;
+use std::fmt::Write as _;
 use std::num::NonZeroU64;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -13,10 +16,10 @@ use agent::session::Session;
 use agent::{Agent, AgentError, Archive, Briefing, Event, Retry};
 use tracing::Instrument as _;
 
-/// The role-specific part of the built-in subagent prompt.
+/// The part of the built-in subagent prompt that is not the shared execution policy.
 pub const PROMPT: &str = include_str!("../prompts/subagent.md");
 
-/// The default role and shared execution policy, ahead of the checkout's instructions.
+/// The default preset and shared execution policy, ahead of the checkout's instructions.
 pub fn default_prompt() -> String {
     format!("{PROMPT}\n\n{}", agent::EXECUTION)
 }
@@ -28,6 +31,8 @@ struct Args {
     // the log, which otherwise show a delegated task as a bare `subagent`.
     description: String,
     prompt: String,
+    #[serde(default)]
+    agent: Option<String>,
     #[serde(default)]
     background: bool,
     #[serde(default)]
@@ -42,6 +47,24 @@ struct Args {
     // child: a check it knows about is a check it can write itself around.
     #[serde(default)]
     verify: Option<String>,
+}
+
+/// Preconfigured agent preset for delegating specialized subagents.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Preset {
+    pub name: String,
+    pub description: String,
+    /// Candidate model names tried in order; empty inherits the caller's model.
+    pub models: Vec<String>,
+    pub effort: Option<llm::request::Effort>,
+    /// Maximum tool tier this preset may use (capped by the caller's ceiling).
+    pub tier: Option<Tier>,
+    /// Optional tool whitelist (applied after `tier` capping).
+    pub tools: Option<Vec<String>>,
+    /// Skills preloaded into the child task.
+    pub skills: Vec<String>,
+    /// Preset instructions placed ahead of shared execution policy.
+    pub prompt: String,
 }
 
 // How many written paths the result names before counting the rest — kept
@@ -84,6 +107,8 @@ pub struct Subagent {
     models: Option<ModelResolver>,
     skills: Option<Arc<skills::Shelf>>,
     executions: Option<Arc<dyn RunSink>>,
+    agents: Vec<Preset>,
+    description: Cow<'static, str>,
 }
 
 /// Build tools owned by one child run, released when its context is cancelled.
@@ -97,6 +122,29 @@ pub struct ModelConnection {
     pub transport: Arc<dyn llm::Transport>,
     pub spec: llm::ModelSpec,
     pub notes: Vec<String>,
+}
+
+/// The first of `candidates` that dials; `agent` names the preset in a refusal.
+pub fn resolve_connection(
+    resolve: &ModelResolver,
+    candidates: &[String],
+    agent: Option<&str>,
+) -> Result<ModelConnection, ToolError> {
+    let mut last_error = None;
+    for candidate in candidates {
+        match resolve(candidate) {
+            Ok(connection) => return Ok(connection),
+            Err(error) => last_error = Some(error),
+        }
+    }
+    let error = last_error.expect("callers pass at least one model");
+    match agent {
+        Some(agent) if candidates.len() > 1 => Err(ToolError::Invalid(format!(
+            "agent preset `{agent}` could not resolve any model ({}): {error}",
+            candidates.join(", ")
+        ))),
+        _ => Err(error),
+    }
 }
 
 impl Subagent {
@@ -146,7 +194,16 @@ impl Subagent {
             models: None,
             skills: None,
             executions: None,
+            agents: Vec::new(),
+            description: Cow::Borrowed(BASE_DESCRIPTION),
         }
+    }
+
+    /// Offer preconfigured agent presets through the optional `agent` argument.
+    pub fn with_agents(mut self, agents: Vec<Preset>) -> Self {
+        self.description = build_description(&agents);
+        self.agents = agents;
+        self
     }
 
     /// Register calls that must continue independently of their calling turn.
@@ -251,14 +308,7 @@ fn tell(caller: &Ctx, heard: &Heard, said: &mut String, prefix: &str) {
     }
 }
 
-#[async_trait]
-impl Tool for Subagent {
-    fn name(&self) -> &str {
-        Self::NAME
-    }
-
-    fn description(&self) -> &str {
-        "Delegate a self-contained task in the same checkout with a separate context. \
+const BASE_DESCRIPTION: &str = "Delegate a self-contained task in the same checkout with a separate context. \
          Supply the necessary context, tool limits, skills, and required result. \
          The subagent cannot ask questions or receive follow-up instructions. \
          It inherits your model and tools unless you override them. \
@@ -269,7 +319,71 @@ impl Tool for Subagent {
          Without background support, the call waits for the result.\n\n\
          You receive only the final response. \
          Use `verify` to run a check after the task and receive its exit status. \
-         Changed-path tracking covers `write` and `edit` calls only."
+         Changed-path tracking covers `write` and `edit` calls only.";
+
+// Room the preset list gets in a description that rides every request.
+const PRESETS_LIMIT: usize = 8_000;
+
+fn build_description(agents: &[Preset]) -> Cow<'static, str> {
+    if agents.is_empty() {
+        return Cow::Borrowed(BASE_DESCRIPTION);
+    }
+    let mut out = String::from(BASE_DESCRIPTION);
+    out.push_str("\n\nAvailable agent presets (pass `agent` to apply defaults):\n");
+    let start = out.len();
+    let mut shown = 0;
+    for agent in agents {
+        let before = out.len();
+        let _ = write!(out, "- {}", agent.name);
+        if !agent.models.is_empty() || agent.tier.is_some() {
+            out.push_str(" (");
+            let mut sep = "";
+            if !agent.models.is_empty() {
+                out.push_str("model: ");
+                for (i, model) in agent.models.iter().enumerate() {
+                    if i > 0 {
+                        out.push_str(" | ");
+                    }
+                    out.push_str(model);
+                }
+                sep = ", ";
+            }
+            if let Some(tier) = agent.tier {
+                let tier = match tier {
+                    Tier::Read => "read",
+                    Tier::Write => "write",
+                    Tier::Exec => "exec",
+                    Tier::Net => "net",
+                };
+                let _ = write!(out, "{sep}tier: {tier}");
+            }
+            out.push(')');
+        }
+        let _ = writeln!(out, ": {}", agent.description);
+        if out.len() - start > PRESETS_LIMIT {
+            out.truncate(before);
+            break;
+        }
+        shown += 1;
+    }
+    if shown < agents.len() {
+        let _ = writeln!(
+            out,
+            "- and {} more agent presets, each still taken by name",
+            agents.len() - shown
+        );
+    }
+    Cow::Owned(out)
+}
+
+#[async_trait]
+impl Tool for Subagent {
+    fn name(&self) -> &str {
+        Self::NAME
+    }
+
+    fn description(&self) -> &str {
+        &self.description
     }
 
     fn schema(&self) -> Value {
@@ -308,7 +422,7 @@ impl Tool for Subagent {
                     "type": "array",
                     "items": { "type": "string", "minLength": 1 },
                     "uniqueItems": true,
-                    "description": "Skill names whose full instructions and sources are loaded before the task starts. Missing or unreadable skills fail the call. Omit or pass [] to preload none. Preloading does not require the skill tool; allow that tool if the child needs supporting files or additional skills.",
+                    "description": "Skill names whose full instructions and sources are loaded before the task starts. Missing or unreadable skills fail the call. Omit or pass [] to preload none of your own; an agent preset's `skills` still load. Preloading does not require the skill tool; allow that tool if the child needs supporting files or additional skills.",
                 },
                 "timeout_ms": {
                     "type": "integer",
@@ -321,11 +435,24 @@ impl Tool for Subagent {
             "required": ["description", "prompt"],
             "additionalProperties": false,
         });
+        let props = schema["properties"].as_object_mut().expect("object schema");
         if self.executions.is_none() {
-            schema["properties"]
-                .as_object_mut()
-                .expect("object schema")
-                .remove("background");
+            props.remove("background");
+        }
+        if !self.agents.is_empty() {
+            let names: Vec<&str> = self
+                .agents
+                .iter()
+                .map(|agent| agent.name.as_str())
+                .collect();
+            props.insert(
+                "agent".into(),
+                json!({
+                    "type": "string",
+                    "enum": names,
+                    "description": "Preconfigured agent preset to apply. Explicit `model`, `tools`, and `skills` override or extend the preset.",
+                }),
+            );
         }
         schema
     }
@@ -419,7 +546,23 @@ struct Prepared {
 }
 
 impl Subagent {
-    async fn prepare(&self, args: Args, ctx: &Ctx) -> Result<Prepared, ToolError> {
+    fn resolve_agent(&self, name: Option<&str>) -> Result<Option<&Preset>, ToolError> {
+        let Some(name) = name else {
+            return Ok(None);
+        };
+        let name = name.trim();
+        if name.is_empty() {
+            return Err(ToolError::Invalid("agent preset must not be empty".into()));
+        }
+        self.agents
+            .iter()
+            .find(|agent| agent.name == name)
+            .map(Some)
+            .ok_or_else(|| ToolError::Invalid(format!("no agent preset named `{name}`")))
+    }
+
+    async fn prepare(&self, mut args: Args, ctx: &Ctx) -> Result<Prepared, ToolError> {
+        let preset = self.resolve_agent(args.agent.as_deref())?;
         let id = format!(
             "{}-subagent-{}",
             ctx.spill_namespace(),
@@ -438,28 +581,56 @@ impl Subagent {
         }
 
         let mut agent = self.agent.as_ref().clone();
-        let mut model_notes = Vec::new();
         if let Some(tools) = &self.tools {
             let patch = Arc::make_mut(&mut agent.brief);
             patch.registry = tools(&child, std::mem::take(&mut patch.registry));
         }
-        if let Some(name) = &args.model {
-            if name.trim().is_empty() {
+        if let Some(preset) = preset {
+            let patch = Arc::make_mut(&mut agent.brief);
+            if !preset.prompt.is_empty() {
+                patch.system = format!("{}\n\n{}", preset.prompt, patch.system);
+            }
+            if let Some(effort) = preset.effort {
+                patch.effort = effort;
+            }
+            if let Some(ceiling) = preset.tier {
+                // Tools above the tier never reach the approver.
+                patch.registry = std::mem::take(&mut patch.registry).within(ceiling);
+                if !matches!(ceiling, Tier::Exec) {
+                    child.workspace = child.workspace.with_fenced(true);
+                }
+            }
+        }
+        let model = match &args.model {
+            Some(name) if name.trim().is_empty() => {
                 return Err(ToolError::Invalid(
                     "subagent model must not be empty".into(),
                 ));
             }
+            Some(name) => Some((std::slice::from_ref(name), None)),
+            None => preset
+                .filter(|p| !p.models.is_empty())
+                .map(|p| (p.models.as_slice(), Some(p.name.as_str()))),
+        };
+        let model_notes = if let Some((candidates, agent_name)) = model {
             let resolve = self.models.as_ref().ok_or_else(|| {
                 ToolError::Invalid("model selection is not available for this subagent".into())
             })?;
-            let connection = resolve(name)?;
-            model_notes = connection.notes;
+            let connection = resolve_connection(resolve, candidates, agent_name)?;
             agent.retarget(connection.transport, connection.spec);
-        }
-        if let Some(names) = &args.tools {
+            connection.notes
+        } else {
+            Vec::new()
+        };
+        if let Some(names) = args
+            .tools
+            .as_deref()
+            .or_else(|| preset.and_then(|p| p.tools.as_deref()))
+        {
             let patch = Arc::make_mut(&mut agent.brief);
+            let available: BTreeSet<String> = patch.registry.names().into_iter().collect();
             for name in names {
-                if patch.registry.get(name).is_none() {
+                if !available.contains(name) {
                     return Err(ToolError::Invalid(format!(
                         "subagent tool `{name}` is unavailable"
                     )));
@@ -467,14 +638,21 @@ impl Subagent {
             }
             patch.registry = std::mem::take(&mut patch.registry).only(names);
         }
-        let instructions = if args.skills.is_empty() {
+        let mut skills = preset.map(|p| p.skills.clone()).unwrap_or_default();
+        for name in args.skills.drain(..) {
+            if !skills.contains(&name) {
+                skills.push(name);
+            }
+        }
+        let instructions = if skills.is_empty() {
             Vec::new()
         } else {
             let shelf = self.skills.as_ref().ok_or_else(|| {
                 ToolError::Invalid("skill preloading is not available for this subagent".into())
             })?;
-            shelf.preload(&args.skills).await?
+            shelf.preload(&skills).await?
         };
+        args.skills = skills;
 
         Ok(Prepared {
             args,

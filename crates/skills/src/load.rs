@@ -32,7 +32,7 @@ pub fn source(name: &str) -> String {
 pub fn source_name(source: &str) -> Option<&str> {
     source
         .strip_prefix(SOURCE_PREFIX)
-        .filter(|name| crate::usable(name))
+        .filter(|name| tool::usable_name(name))
 }
 
 impl Load {
@@ -45,7 +45,7 @@ impl Load {
             return None;
         }
         let args = Args::<&str>::deserialize(&call.args).ok()?;
-        (args.file.is_none() && crate::usable(args.name)).then_some(args.name)
+        (args.file.is_none() && tool::usable_name(args.name)).then_some(args.name)
     }
 }
 

@@ -165,6 +165,7 @@ mod tests {
             None,
             &[],
             &crate::core::mcp::Live::default(),
+            None,
         )
         .unwrap();
         let listing = super::raw(&resolved.brief, &resolved.prompt_blocks);

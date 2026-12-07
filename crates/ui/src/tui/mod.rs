@@ -233,12 +233,13 @@ impl Tui {
         );
         ui.mcp = core.mcp().clone();
         ui.lists.pinned = core.pinned.clone();
+        ui.agents = core.agents();
         ui.tty_bg = answer.bg;
         ui.tty_fg = answer.fg;
         // Asking the terminal read it, so it is typed in here: the keyboard
         // reader would never see those bytes again.
         ui.editor.insert_str(&answer.typed);
-        ui.at_root = core.session().root().to_path_buf();
+        ui.path_root = core.session().root().to_path_buf();
         ui.set_vim(&core.config().vim);
         ui.show_thinking = pi_store::state::show_thinking();
         ui.persist_thinking = true;
@@ -301,7 +302,7 @@ impl Tui {
             paint,
         );
         ui.mcp = core.mcp().clone();
-        ui.at_root = core.session_mut().root().to_path_buf();
+        ui.path_root = core.session_mut().root().to_path_buf();
         let (_tx, rx) = tokio::sync::mpsc::unbounded_channel();
         Self {
             core,
@@ -382,8 +383,8 @@ impl Tui {
     fn follow_root(&mut self) {
         let root = self.core.session().root().to_path_buf();
         self.ui.lists.at(&root);
-        self.ui.at_menu = None;
-        self.ui.at_root = root;
+        self.ui.path_menu = None;
+        self.ui.path_root = root;
         // The row's checkout follows the root now, not on the next look.
         self.look_git();
     }
@@ -1162,7 +1163,7 @@ impl Tui {
                     // Only while something runs, a flash is up or a model list
                     // is on its way: an idle loop waking ten times a second
                     // has nothing to spin.
-                    _ = tick.tick(), if anywhere || executions.working(self.ui.at_root.as_path()) || self.ui.flash.is_some() || self.ui.copied.is_some() || awaiting_models => {
+                    _ = tick.tick(), if anywhere || executions.working(self.ui.path_root.as_path()) || self.ui.flash.is_some() || self.ui.copied.is_some() || awaiting_models => {
                         self.ui.spinner += 1;
                         Wake::Nothing
                     }

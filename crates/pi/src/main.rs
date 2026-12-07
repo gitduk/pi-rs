@@ -261,7 +261,17 @@ async fn start(args: Arc<Args>, interactive: bool) -> Result<Start> {
     let words: &'static [_] = if interactive { tui::WORDS } else { &[] };
     let mcp = core::mcp::Live::default();
     mcp.sync(&config, workspace.root());
-    let mut resolved = resolve(&pinned, &workspace, &config, &settings, None, words, &mcp)?;
+    let mut resolved = resolve(
+        &pinned,
+        &workspace,
+        &config,
+        &settings,
+        None,
+        words,
+        &mcp,
+        role.as_deref(),
+    )?;
+    let workspace = workspace.with_fenced(!matches!(resolved.ceiling, tool::Tier::Exec));
     resolved.notes.extend(replaced.clone());
     pi_core::core::warm_rtk();
     if interactive {
@@ -479,6 +489,10 @@ async fn interactive(start: Start, updated_from: Option<String>) -> Result<Ended
     core.enable_services(services);
     core.reopen(&args.sessions());
     core.revive_commands();
+    // The brief already carries the role's preset; its model is the one thing
+    // only a live connection can take up.
+    let role_notes = core.apply_role_model();
+    core.note_resolved(role_notes);
     core::update::watch();
     core::update::check(env!("CARGO_PKG_REPOSITORY"));
     let out = tui::Tui::new(core, drivers, updated(updated_from.as_deref()))?
@@ -503,11 +517,11 @@ async fn once(start: Start, prompt: String) -> Result<Ended> {
         id,
         claim,
         title,
-        role: _,
+        role,
         created,
         carried,
         resumed,
-        mut ag,
+        ag,
         resolved,
         settings,
         catalog,
@@ -526,16 +540,6 @@ async fn once(start: Start, prompt: String) -> Result<Ended> {
         None => prompt.into(),
     };
 
-    // Only the one-shot path prints what a run emits.
-    let (tx, rx) = agent::event::channel();
-    let painter = paint(
-        rx,
-        args.quiet,
-        Arc::new(config.theme.clone()),
-        config.status.to_vec(),
-        ag.spec().wire_model().to_string(),
-        ag.meter.clone(),
-    );
     let mut ctx = tool::Ctx::new(workspace).with_cancel(cancel_on_interrupt());
     // Every run names its conversation, kept or not; one that keeps nothing
     // leaves its spills in the temp dir rather than `~/.pi`.
@@ -548,8 +552,6 @@ async fn once(start: Start, prompt: String) -> Result<Ended> {
     let stop = ctx.cancel.child_token();
     let _stop = stop.clone().drop_guard();
     ctx = ctx.with_cancel(stop.clone());
-    let patch = Arc::make_mut(&mut ag.brief);
-    patch.registry = core::shells::foreground(std::mem::take(&mut patch.registry));
 
     // A transient run uses an isolated archive, so long runs still have bounded
     // message lookup without creating a resumable session in the user's store.
@@ -561,6 +563,7 @@ async fn once(start: Start, prompt: String) -> Result<Ended> {
         id: id.clone(),
         created,
         title,
+        role,
         claim,
         ..open::Opening::new(
             Arc::new(ag),
@@ -587,6 +590,25 @@ async fn once(start: Start, prompt: String) -> Result<Ended> {
         surface: words,
     };
     core.restore_messages()?;
+    for note in core.apply_role_model() {
+        eprintln!("\x1b[{}m{note}\x1b[0m", config.theme.muted.codes());
+    }
+    if let Some(note) = core.arm_foreground_shell()
+        && !args.quiet
+    {
+        eprintln!("\x1b[{}m{note}\x1b[0m", config.theme.muted.codes());
+    }
+
+    // Only the one-shot path prints what a run emits.
+    let (tx, rx) = agent::event::channel();
+    let painter = paint(
+        rx,
+        args.quiet,
+        Arc::new(config.theme.clone()),
+        config.status.to_vec(),
+        core.session().agent().spec().wire_model().to_string(),
+        core.session().agent().meter.clone(),
+    );
     let input = core
         .session()
         .messages()

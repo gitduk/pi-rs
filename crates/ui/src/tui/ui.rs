@@ -80,13 +80,13 @@ pub(super) struct Ui {
     pub(super) pair_window: std::time::Duration,
     // The path-completion cache, keyed by the token the list was built for —
     // a directory walk sits behind every keystroke otherwise.
-    pub(super) at_menu: Option<(
+    pub(super) path_menu: Option<(
         super::menu::Path,
         String,
         Vec<pi_core::input::complete::FileEntry>,
     )>,
-    // The directory @ paths resolve against: the session's workspace root.
-    pub(super) at_root: std::path::PathBuf,
+    // The directory ./ paths resolve against: the session's workspace root.
+    pub(super) path_root: std::path::PathBuf,
     pub(super) spinner: usize,
     // The modal keys, or None while they are off.
     pub(super) vim: Option<pi_store::keys::Mode>,
@@ -185,6 +185,7 @@ pub(super) struct Ui {
     // since reading one re-stats the tools directory.
     pub(super) tools: Option<Arc<agent::Briefing>>,
     pub(super) prompt_blocks: Vec<pi_core::input::commands::Choice>,
+    pub(super) agents: Vec<pi_core::input::commands::Choice>,
     // The execution a click opened under its row.
     pub(super) background_open: Option<OpenCommand>,
     // Whose own line each live tool row the last frame drew is, from the top.
@@ -294,8 +295,8 @@ impl Ui {
             search: None,
             last_press: None,
             pair_window: std::time::Duration::ZERO,
-            at_menu: None,
-            at_root: std::path::PathBuf::new(),
+            path_menu: None,
+            path_root: std::path::PathBuf::new(),
             vim: None,
             insert_cursor: pi_store::config::Cursor::Default,
             normal_cursor: pi_store::config::Cursor::Default,
@@ -322,6 +323,7 @@ impl Ui {
             focused: false,
             tools: None,
             prompt_blocks: Vec::new(),
+            agents: Vec::new(),
             background_open: None,
             tool_rows: Vec::new(),
             command_rows: Vec::new(),
@@ -437,6 +439,7 @@ impl Ui {
         {
             self.prompt_blocks = core.prompt_blocks();
         }
+        self.agents = core.agents();
         self.mcp = core.mcp().clone();
         // The theme takes the view it was painted into — the opening block is
         // painted in it — and every copy takes the terminal's band.

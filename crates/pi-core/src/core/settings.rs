@@ -42,6 +42,7 @@ impl Core {
             None,
             self.surface,
             &self.sessions[index].environment().mcp,
+            session.role().as_deref(),
         ) {
             Ok(r) => r,
             Err(e) => {
@@ -155,6 +156,7 @@ impl Core {
             prompt_files,
             self.surface,
             &self.sessions[at].environment().mcp,
+            self.sessions[at].role().as_deref(),
         ) {
             Ok(r) => r,
             Err(e) => return failed(e),
@@ -181,6 +183,7 @@ impl Core {
         let archive = self.archive(root.clone());
         let idle = retry.idle;
         let executions = self.executions.clone();
+        let workspace = workspace.with_fenced(!matches!(resolved.ceiling, tool::Tier::Exec));
         self.sessions.at_mut(at).ctx_mut().workspace = workspace;
         self.sessions.at_mut(at).rearm(
             std::sync::Arc::new(resolved),

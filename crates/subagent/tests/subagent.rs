@@ -98,6 +98,7 @@ struct Seen {
     root: std::sync::Mutex<Option<std::path::PathBuf>>,
     namespace: std::sync::Mutex<Option<String>>,
     spill: std::sync::Mutex<Option<std::path::PathBuf>>,
+    fenced: std::sync::Mutex<Option<bool>>,
 }
 
 struct Probe {
@@ -127,6 +128,7 @@ impl Tool for Probe {
         *self.seen.root.lock().unwrap() = Some(ctx.workspace.root().to_path_buf());
         *self.seen.namespace.lock().unwrap() = Some(ctx.spill_namespace().to_string());
         *self.seen.spill.lock().unwrap() = Some(ctx.spill_root().to_path_buf());
+        *self.seen.fenced.lock().unwrap() = Some(ctx.workspace.fenced());
         if let Some(trip) = &self.trip {
             trip.cancel();
         }
@@ -849,4 +851,124 @@ async fn a_resumed_parent_keeps_child_sessions_distinct_across_processes() {
         ids[0], ids[1],
         "resuming the parent must not reuse a child's conversation"
     );
+}
+
+#[tokio::test]
+async fn agent_preset_applies_model_fallback_tier_cap_and_prompt() {
+    let (_dir, agent, ctx, seen, kept) = harness(vec![text_turn("unused parent")]);
+    let unfenced_ws = ctx.workspace.clone().unfenced();
+    let unfenced_ctx = Ctx::new(unfenced_ws);
+    let seen_alt = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let alt_transport = Arc::new(Scripted {
+        turns: vec![
+            call_turn("1", "sleeper", "{}"),
+            call_turn("2", "probe", "{}"),
+            text_turn("reviewed with alt"),
+        ],
+        next: AtomicUsize::new(0),
+        saw: seen_alt.clone(),
+    });
+    let shelf = Arc::new(
+        skills::Shelf::new(Vec::<std::path::PathBuf>::new())
+            .with_builtin(
+                skills::Skill::builtin(
+                    "---\nname: preset-skill\ndescription: p\n---\nPreset skill body",
+                )
+                .unwrap(),
+            )
+            .with_builtin(
+                skills::Skill::builtin(
+                    "---\nname: caller-skill\ndescription: c\n---\nCaller skill body",
+                )
+                .unwrap(),
+            ),
+    );
+    let subagent = Subagent::new(
+        &agent,
+        agent.brief.clone(),
+        kept.clone(),
+        STANDING,
+        Retry::default(),
+    )
+    .with_skills(shelf)
+    .with_models(Arc::new(move |name| match name {
+        "alt-model" => Ok(subagent::ModelConnection {
+            transport: alt_transport.clone(),
+            spec: ModelSpec {
+                model: "alt-model".into(),
+                ..spec()
+            },
+            notes: Vec::new(),
+        }),
+        other => Err(ToolError::Invalid(format!("unknown model `{other}`"))),
+    }))
+    .with_agents(vec![subagent::Preset {
+        name: "reviewer".into(),
+        description: "Read-only code reviewer".into(),
+        models: vec!["missing-model".into(), "alt-model".into()],
+        effort: Some(llm::request::Effort::High),
+        tier: Some(Tier::Write),
+        tools: Some(vec!["probe".into()]),
+        skills: vec!["preset-skill".into()],
+        prompt: "You are an independent reviewer.".into(),
+    }]);
+
+    assert_eq!(
+        subagent.schema()["properties"]["agent"]["enum"],
+        json!(["reviewer"])
+    );
+    assert!(subagent.description().contains("reviewer"));
+
+    // Preset tier `Write` + allowlist rejects tools outside `preset.tools` and
+    // re-fences an unfenced parent workspace.
+    let err = subagent
+        .execute(
+            json!({
+                "agent": "reviewer",
+                "description": "review",
+                "prompt": "check diff",
+                "tools": ["missing-tool"]
+            }),
+            &unfenced_ctx,
+        )
+        .await
+        .unwrap_err();
+    assert!(err.to_string().contains("missing-tool"), "{err}");
+
+    let out = subagent
+        .execute(
+            json!({
+                "agent": "reviewer",
+                "description": "review diff",
+                "prompt": "check the diff",
+                "skills": ["caller-skill"]
+            }),
+            &unfenced_ctx,
+        )
+        .await
+        .unwrap()
+        .flatten();
+    assert!(out.contains("reviewed with alt"), "{out}");
+    assert_eq!(*seen.fenced.lock().unwrap(), Some(true));
+    let saw_alt = seen_alt.lock().unwrap();
+    assert_eq!(saw_alt.len(), 3);
+    assert!(
+        saw_alt[0].starts_with("You are an independent reviewer."),
+        "{}",
+        saw_alt[0]
+    );
+    assert!(saw_alt[0].contains("Standing marker."), "{}", saw_alt[0]);
+    let sessions = kept.sessions.lock().unwrap();
+    assert_eq!(sessions.len(), 1);
+    assert!(
+        sessions[0].1.contains("Preset skill body"),
+        "{}",
+        sessions[0].1
+    );
+    assert!(
+        sessions[0].1.contains("Caller skill body"),
+        "{}",
+        sessions[0].1
+    );
+    assert!(sessions[0].1.contains("sleeper"), "{}", sessions[0].1);
 }

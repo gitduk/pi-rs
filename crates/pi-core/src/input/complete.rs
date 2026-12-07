@@ -1,4 +1,4 @@
-//! Path candidates: recognizing `@` and `~/` tokens, listing files or
+//! Path candidates: recognizing `./` and `~/` tokens, listing files or
 //! directories, and ranking matches. No terminal here, so tests run against
 //! a scratch tree.
 
@@ -13,7 +13,7 @@ const WALK_CAP: usize = 2000;
 const TOP: usize = 20;
 const GIT_DIR: &str = ".git";
 
-/// One candidate: the path as the completed `@token` should read,
+/// One candidate: the path as the completed token should read,
 /// workspace-relative, and whether it names a directory — a directory
 /// completes without a trailing space, so the walk can descend.
 pub struct FileEntry {
@@ -21,16 +21,16 @@ pub struct FileEntry {
     pub dir: bool,
 }
 
-/// The `@token` under the caret: where it starts (`@` included), where it
-/// ends, and the query after the `@`. `None` when the caret is not in one —
-/// the `@` must start the token, so `a@b` stays an email.
-pub fn at_prefix(line: &str, cursor: usize) -> Option<(usize, usize, &str)> {
+/// The `./token` under the caret: where it starts, where it ends, and the
+/// query after the `./`. `None` when the caret is not in one — the `./` must
+/// start the token, so `a./b` is not a path.
+pub fn dot_prefix(line: &str, cursor: usize) -> Option<(usize, usize, &str)> {
     let start = token_start(line, cursor);
-    let query = line[start..cursor].strip_prefix('@')?;
+    let query = line[start..cursor].strip_prefix("./")?;
     Some((start, cursor, query))
 }
 
-/// The `~/token` under the caret, read as `at_prefix` reads an `@` one; the
+/// The `~/token` under the caret, read as `dot_prefix` reads a `./` one; the
 /// query is what follows `~/`.
 pub fn home_prefix(line: &str, cursor: usize) -> Option<(usize, usize, &str)> {
     let start = token_start(line, cursor);
@@ -47,7 +47,7 @@ fn token_start(line: &str, cursor: usize) -> usize {
         .unwrap_or(0)
 }
 
-/// Ranked candidates for the text after the `@`, best first, at most `TOP`.
+/// Ranked candidates for the text after the `./`, best first, at most `TOP`.
 ///
 /// Only one level is listed, the folder the query names (`src/`, `src/fo`)
 /// or the root; absolute, `~` and `..` scopes are refused. Gitignored
@@ -208,17 +208,17 @@ mod tests {
     }
 
     #[test]
-    fn the_at_token_must_start_the_word() {
-        assert_eq!(at_prefix("@src/f", 6), Some((0, 6, "src/f")));
-        assert_eq!(at_prefix("hey @src/f", 10), Some((4, 10, "src/f")));
-        // An email is not a path.
-        assert_eq!(at_prefix("a@b", 3), None);
+    fn the_dot_slash_token_must_start_the_word() {
+        assert_eq!(dot_prefix("./src/f", 7), Some((0, 7, "src/f")));
+        assert_eq!(dot_prefix("see ./src/f", 11), Some((4, 11, "src/f")));
+        // A `.` inside a word is not a path.
+        assert_eq!(dot_prefix("a./b", 4), None);
         // The newline ends the token, as any delimiter.
-        assert_eq!(at_prefix("@a\n@b", 4), Some((3, 4, "")));
+        assert_eq!(dot_prefix("./a\n./b", 6), Some((4, 6, "")));
     }
 
     #[test]
-    fn bare_at_lists_the_root_folders_first() {
+    fn bare_dot_slash_lists_the_root_folders_first() {
         let (_dir, root) = tree();
         let got = candidates("", &root);
         // `.git` stays out; other dot entries are plain candidates.

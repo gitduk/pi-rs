@@ -10,6 +10,59 @@ pub fn name_char(c: char) -> bool {
     c.is_ascii_alphanumeric() || c == '-' || c == '_'
 }
 
+/// A name every provider accepts and no path separator can escape: 1–64
+/// characters, each of them a `name_char`.
+pub fn usable_name(name: &str) -> bool {
+    (1..=64).contains(&name.len()) && name.chars().all(name_char)
+}
+
+/// `text` on one line, cut between words at `limit` bytes — mid-word only when
+/// a single word is longer than that.
+pub fn fold_words(text: &str, limit: usize) -> String {
+    let mut folded = String::new();
+    for word in text.split_whitespace() {
+        if folded.is_empty() {
+            if word.len() <= limit {
+                folded.push_str(word);
+                continue;
+            }
+            folded.push_str(llm::slice::head_bytes(word, limit));
+            break;
+        }
+        if folded.len() + 1 + word.len() > limit {
+            break;
+        }
+        folded.push(' ');
+        folded.push_str(word);
+    }
+    folded
+}
+
+/// The `---` fenced header of `text` and the body under it — header trimmed,
+/// the body's leading line breaks dropped; `None` when `text` opens with no fence.
+pub fn fenced(text: &str) -> Option<(&str, &str)> {
+    let rest = text.strip_prefix("---")?;
+    // Spaces or tabs may trail either fence line; anything else on it is junk.
+    let rest = rest.trim_start_matches([' ', '\t']);
+    let rest = rest
+        .strip_prefix("\r\n")
+        .or_else(|| rest.strip_prefix('\n'))?;
+    let (header, after) = if let Some(after) = rest.strip_prefix("---") {
+        ("", after)
+    } else {
+        rest.split_once("\n---")?
+    };
+    let after = after.trim_start_matches([' ', '\t']);
+    let body = if after.is_empty() {
+        after
+    } else {
+        after
+            .strip_prefix("\r\n")
+            .or_else(|| after.strip_prefix('\n'))?
+    };
+    Some((header.trim(), body.trim_start_matches(['\n', '\r'])))
+}
+
 /// Parse a tool's arguments with a serde path on any error, so a missing or
 /// misspelled field says which one (`items[1].status`) instead of a bare
 /// `missing field 'status'` that could be any of a hundred places.
@@ -73,6 +126,18 @@ impl Tier {
         }
     }
 
+    /// The tighter of two tiers in the lattice: `Write` and `Net` meet at
+    /// `Read` because neither grants the other.
+    pub fn narrow(self, other: Tier) -> Tier {
+        if self.under(other) {
+            self
+        } else if other.under(self) {
+            other
+        } else {
+            Tier::Read
+        }
+    }
+
     /// Whether a path this tier resolves is held inside the workspace. Reading
     /// may name anything on the machine; changing it or running in it may not.
     ///
@@ -114,6 +179,11 @@ mod tier_tests {
         assert_eq!(reach(Exec), vec![Read, Write, Exec, Net]);
 
         assert!(!Net.under(Write));
+        assert_eq!(Write.narrow(Net), Read);
+        assert_eq!(Net.narrow(Write), Read);
+        assert_eq!(Exec.narrow(Write), Write);
+        assert_eq!(Write.narrow(Exec), Write);
+        assert_eq!(Read.narrow(Net), Read);
         assert!(!Write.under(Net));
         assert!(!Net.under(Read));
         assert!(Net.under(Exec));
@@ -651,4 +721,41 @@ pub trait Tool: Send + Sync {
     }
 
     async fn execute(&self, args: Value, ctx: &Ctx) -> Result<ToolOutput, ToolError>;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    // A fence line may end in spaces; junk on it means no fence at all.
+    #[test]
+    fn fenced_takes_a_header_off_a_fence_line_that_ends_in_spaces() {
+        assert_eq!(fenced("---\nname: a\n---\nbody"), Some(("name: a", "body")));
+        assert_eq!(
+            fenced("--- \nname: a\n--- \nbody"),
+            Some(("name: a", "body"))
+        );
+        assert_eq!(
+            fenced("---\r\nname: a\r\n---\r\nbody"),
+            Some(("name: a", "body"))
+        );
+        assert_eq!(fenced("---\nname: a\n---"), Some(("name: a", "")));
+        assert_eq!(fenced("---\n---\nbody"), Some(("", "body")));
+        assert_eq!(
+            fenced("---\n---\nbody\n---\nmore"),
+            Some(("", "body\n---\nmore"))
+        );
+        assert_eq!(fenced("---junk\nname: a\n---\nbody"), None);
+        assert_eq!(fenced("---\nname: a\n---junk\nbody"), None);
+        assert_eq!(fenced("no fence"), None);
+    }
+
+    #[test]
+    fn usable_name_refuses_empty_and_path_separators() {
+        assert!(!usable_name("../escape"));
+        assert!(!usable_name("a/b"));
+        assert!(!usable_name(""));
+        assert!(usable_name("first-principles"));
+        assert!(usable_name("cc_clean2"));
+    }
 }

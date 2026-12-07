@@ -529,7 +529,7 @@ fn argument_completion_hides_the_hint_until_the_menu_is_dismissed() {
     let mut ui = test_ui(80, 24);
     let (dir, session) = a_running_session();
     std::fs::create_dir(dir.path().join("src")).unwrap();
-    ui.at_root = dir.path().to_path_buf();
+    ui.path_root = dir.path().to_path_buf();
     let mut view = View::default();
 
     for command in ["/mv ", "/effort ", "/mcp "] {

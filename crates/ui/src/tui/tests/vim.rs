@@ -65,7 +65,7 @@ fn mv_browses_every_sibling_as_a_single_path_and_completes_the_selection() {
     let session = running_session(&root);
     let mut ui = test_ui(80, 12);
     let mut view = View::default();
-    ui.at_root = root;
+    ui.path_root = root;
     ui.editor.set_line("/mv ../");
 
     let menu = ui.menu();
@@ -113,10 +113,10 @@ fn mv_browses_every_sibling_as_a_single_path_and_completes_the_selection() {
     ));
 }
 
-// Tab completes the @ token onto the line, while Enter always submits the
+// Tab completes the ./ token onto the line, while Enter always submits the
 // current editor buffer as typed.
 #[test]
-fn an_at_token_completes_by_session_and_stays_on_enter() {
+fn a_dot_slash_token_completes_by_session_and_stays_on_enter() {
     use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
     let key = |code: KeyCode| crate::tui::TermEvent::Key(KeyEvent::new(code, KeyModifiers::NONE));
     let mut ui = test_ui(80, 24);
@@ -125,31 +125,31 @@ fn an_at_token_completes_by_session_and_stays_on_enter() {
     std::fs::write(dir.path().join("at_probe.rs"), "").unwrap();
     std::fs::write(dir.path().join("at_probe2.rs"), "").unwrap();
     std::fs::create_dir(dir.path().join("probe_dir")).unwrap();
-    ui.at_root = dir.path().to_path_buf();
+    ui.path_root = dir.path().to_path_buf();
 
-    ui.editor.set_line("look at @at_pro");
+    ui.editor.set_line("look at ./at_pro");
     let intent = ui.key(&session, &mut view, key(KeyCode::Tab), false);
-    assert_eq!(ui.editor.text(), "look at @at_probe.rs ");
+    assert_eq!(ui.editor.text(), "look at ./at_probe.rs ");
     assert!(matches!(intent, Asked::Own(Deed::Nothing)));
 
     // A directory keeps completing: no space, so the walk can descend.
-    ui.editor.set_line("in @probe_d");
+    ui.editor.set_line("in ./probe_d");
     ui.key(&session, &mut view, key(KeyCode::Tab), false);
-    assert_eq!(ui.editor.text(), "in @probe_dir/");
+    assert_eq!(ui.editor.text(), "in ./probe_dir/");
 
     // Enter always sends the current editor line.
-    ui.editor.set_line("look at @at_pro");
+    ui.editor.set_line("look at ./at_pro");
     let intent = ui.key(&session, &mut view, key(KeyCode::Enter), false);
     assert!(matches!(
         intent,
-        Asked::Core(Intent::Prompt(text)) if text == "look at @at_pro"
+        Asked::Core(Intent::Prompt(text)) if text == "look at ./at_pro"
     ));
 
     // A changed query clears the highlight on completion menus.
-    ui.editor.set_line("look at @at_probe");
+    ui.editor.set_line("look at ./at_probe");
     ui.list.picked = Some(0);
     ui.key(&session, &mut view, key(KeyCode::Tab), false);
-    assert_eq!(ui.editor.text(), "look at @at_probe.rs ");
+    assert_eq!(ui.editor.text(), "look at ./at_probe.rs ");
 }
 
 #[test]
@@ -161,9 +161,9 @@ fn path_completions_show_each_full_path_once() {
     std::fs::write(dir.path().join("tests/test.rs"), "").unwrap();
     std::fs::write(dir.path().join("tag.json"), "").unwrap();
     let mut ui = test_ui(80, 24);
-    ui.at_root = dir.path().to_path_buf();
+    ui.path_root = dir.path().to_path_buf();
 
-    ui.editor.set_line("@t");
+    ui.editor.set_line("./t");
     let menu = ui.menu();
     assert_eq!(menu.len(), 2);
     assert!(menu.iter().all(|entry| entry.help().is_empty()));
@@ -181,17 +181,17 @@ fn path_completions_show_each_full_path_once() {
         .collect();
     assert_eq!(rows, ["tag.json", "tests/"]);
 
-    ui.editor.set_line("@tests/t");
+    ui.editor.set_line("./tests/t");
     let menu = ui.menu();
     assert_eq!(menu.len(), 1);
     assert_eq!(menu[0].show(), "tests/test.rs");
     assert!(menu[0].help().is_empty());
 }
 
-// The @ walk follows the checkout in front: a session on another worktree
+// The ./ walk follows the checkout in front: a session on another worktree
 // completes its own files, not the first session's.
 #[test]
-fn an_at_token_completes_against_the_session_in_front() {
+fn a_dot_slash_token_completes_against_the_session_in_front() {
     use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
     let key = |code: KeyCode| crate::tui::TermEvent::Key(KeyEvent::new(code, KeyModifiers::NONE));
     let was = tempfile::tempdir().unwrap();
@@ -200,8 +200,8 @@ fn an_at_token_completes_against_the_session_in_front() {
     let mut tui = surface(was.path());
     switch_to(&mut tui, running_session(now.path()));
 
-    assert_eq!(tui.ui.at_root, now.path());
-    tui.ui.editor.set_line("see @mar");
+    assert_eq!(tui.ui.path_root, now.path());
+    tui.ui.editor.set_line("see ./mar");
     let token = tui.core.session().token();
     tui.ui.key(
         tui.core.session(),
@@ -209,7 +209,7 @@ fn an_at_token_completes_against_the_session_in_front() {
         key(KeyCode::Tab),
         false,
     );
-    assert_eq!(tui.ui.editor.text(), "see @marker.rs ");
+    assert_eq!(tui.ui.editor.text(), "see ./marker.rs ");
 }
 
 // The sequence is read where unbound characters are typed; `j` is a real

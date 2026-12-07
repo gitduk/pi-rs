@@ -4,6 +4,7 @@
 //! Each verb lives with its state — see `settings.rs`, `session.rs`,
 //! `status.rs`, `meter.rs`, `bash.rs`, `driver/`.
 
+mod agents;
 pub mod archive;
 pub mod ask;
 pub mod bash;
@@ -526,28 +527,65 @@ impl Core {
             Some("stop") => self.stop_session_step(tokens.collect()),
             Some("worktree") => {
                 let names: Vec<&str> = tokens.collect();
-                self.worktree_session_step(&names)
+                self.with_expanded_agents(&names, Self::worktree_session_step)
             }
             Some(first) => {
-                let mut names = vec![first];
-                names.extend(tokens);
-                self.named_sessions_step(&names)
+                let names: Vec<&str> = std::iter::once(first).chain(tokens).collect();
+                self.with_expanded_agents(&names, Self::named_sessions_step)
             }
             None => match self.open_named_session(None) {
-                Ok(()) => Step::Notice(notice(["new session".to_string()])),
+                Ok(said) => Step::Notice(notice(
+                    std::iter::once("new session".to_string()).chain(said),
+                )),
                 Err(why) => Step::Notice(why),
             },
         }
     }
 
+    // A bare `@` stands for every agent preset — the whole team in one line.
+    fn with_expanded_agents(
+        &mut self,
+        words: &[&str],
+        run: fn(&mut Self, &[&str]) -> Step,
+    ) -> Step {
+        if !words.contains(&"@") {
+            return run(self, words);
+        }
+        let agents: Vec<String> = self
+            .session()
+            .resolved()
+            .agents
+            .iter()
+            .map(|agent| format!("@{}", agent.name))
+            .collect();
+        if agents.is_empty() {
+            return Step::Notice("no agent presets here — add `.pi/agents/<name>.md`".to_string());
+        }
+        let mut expanded = Vec::new();
+        for &word in words {
+            if word == "@" {
+                expanded.extend(agents.iter().cloned());
+            } else {
+                expanded.push(word.to_string());
+            }
+        }
+        let refs: Vec<&str> = expanded.iter().map(String::as_str).collect();
+        run(self, &refs)
+    }
+
     fn named_sessions_step(&mut self, names: &[&str]) -> Step {
         let mut unsaved = None;
         let mut dups = Vec::new();
-        for (opened, name) in names.iter().enumerate() {
-            if let Err(why) = self.open_named_session(Some(name)) {
-                return Step::Notice(notice([format!(
-                    "{opened} session(s) opened before “{name}” failed: {why}"
-                )]));
+        let mut extra = Vec::new();
+        for (opened, raw) in names.iter().enumerate() {
+            let name = raw.strip_prefix('@').unwrap_or(raw);
+            match self.open_named_session(Some(name)) {
+                Ok(notes) => extra.extend(notes),
+                Err(why) => {
+                    return Step::Notice(notice([format!(
+                        "{opened} session(s) opened before “{raw}” failed: {why}"
+                    )]));
+                }
             }
             let role = self.session().role();
             self.record_duplicate_role(role.as_deref(), &mut dups);
@@ -558,21 +596,18 @@ impl Core {
             }
         }
         let mut said = match names {
-            [one] => format!("@{one} is up"),
+            [one] => format!("@{} is up", one.strip_prefix('@').unwrap_or(one)),
             many => format!(
                 "{}: {}",
                 many.len(),
                 many.iter()
-                    .map(|name| format!("@{name}"))
+                    .map(|name| format!("@{}", name.strip_prefix('@').unwrap_or(name)))
                     .collect::<Vec<_>>()
                     .join(" ")
             ),
         };
         append_dup_warning(&mut said, &dups);
-        match unsaved {
-            None => Step::Notice(notice([said])),
-            Some(err) => Step::Notice(notice([said, err])),
-        }
+        Step::Notice(notice(std::iter::once(said).chain(extra).chain(unsaved)))
     }
 
     fn worktree_session_step(&mut self, names: &[&str]) -> Step {
@@ -758,6 +793,47 @@ impl Core {
 
     // The role rides with the session it was given to: `/role` refiles this
     // one and the next resume reads it back off the file.
+    /// Dress the session in front as its role's preset: the brief is resolved
+    /// again with the role, then the session moves onto the preset's model.
+    pub fn apply_role(&mut self) -> Vec<String> {
+        let mut said = match self.rebuilt(None) {
+            Ok(said) => said,
+            Err(why) => return vec![why],
+        };
+        said.extend(self.apply_role_model());
+        said
+    }
+
+    /// Move the session in front onto its role's model, unless `--model` named one.
+    pub fn apply_role_model(&mut self) -> Vec<String> {
+        if self.pinned.model.is_some() {
+            return Vec::new();
+        }
+        let session = self.session();
+        let Some(resolve) = session.resolved().subagent_models.as_ref() else {
+            return Vec::new();
+        };
+        let Some(role) = session.role() else {
+            return Vec::new();
+        };
+        let Some(preset) = session.resolved().agents.iter().find(|a| a.name == role) else {
+            return Vec::new();
+        };
+        if preset.models.is_empty() {
+            return Vec::new();
+        }
+        let connection =
+            match subagent::resolve_connection(resolve, &preset.models, Some(&preset.name)) {
+                Ok(connection) => connection,
+                Err(e) => return vec![format!("role model — {e}")],
+            };
+        let said = connection.notes;
+        if connection.spec.model != self.session().model() {
+            self.retarget(connection.transport, connection.spec);
+        }
+        said
+    }
+
     fn role_step(&mut self, role: String) -> Step {
         let role = role.trim();
         let role = (!role.is_empty()).then(|| role.to_string());
@@ -767,7 +843,8 @@ impl Core {
         let dup = role
             .as_deref()
             .is_some_and(|name| self.duplicate_role(&id, name));
-        if role != had {
+        let changed = role != had;
+        if changed {
             let note = match &role {
                 Some(name) => {
                     format!("This session's id is {id} and its team role is now @{name}.")
@@ -783,10 +860,14 @@ impl Core {
         if dup {
             said.push_str(" (another session already holds this role — `tell` will need an id)");
         }
+        let mut said = vec![said];
+        if changed {
+            said.extend(self.apply_role());
+        }
         // A resume reads the role off the file, so it has to land now.
         match self.save() {
-            Ok(()) => Step::Notice(said),
-            Err(e) => Step::Notice(notice([said, not_saved(&e)])),
+            Ok(()) => Step::Notice(notice(said)),
+            Err(e) => Step::Notice(notice(said.into_iter().chain([not_saved(&e)]))),
         }
     }
 }
@@ -1482,5 +1563,101 @@ output_per_mtok = 5.0
         let mut shared = files.iter().filter(|f| f.name == PROJECT_FILE);
         assert!(shared.next().unwrap().note.starts_with("[USER+PROJ]"));
         assert!(shared.next().is_none());
+    }
+
+    #[test]
+    fn role_presets_apply_on_session_open_resume_and_at_expansion() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let agents = root.join(".pi/agents");
+        std::fs::create_dir_all(&agents).unwrap();
+        std::fs::write(
+            agents.join("reviewer.md"),
+            "---\ndescription: Code reviewer\nmodel: test/gpt-4o\ntier: write\n---\nReview carefully.\n",
+        )
+        .unwrap();
+        std::fs::write(
+            agents.join("coder.md"),
+            "---\ndescription: Code author\n---\nWrite code.\n",
+        )
+        .unwrap();
+
+        let transport = std::sync::Arc::new(Recording::default());
+        let mut core = a_repl(&root, transport, "model-a");
+        std::fs::write(
+            root.join("test-settings.toml"),
+            "[provider.test]\nbase_url = \"http://127.0.0.1:1\"\nformat = \"chat\"\napi_key = \"sk-test\"\n[models.\"test/gpt-4o\"]\ncontext_window = 128000\n",
+        )
+        .unwrap();
+        let reload_notes = core.reload();
+        assert!(
+            !reload_notes
+                .iter()
+                .any(|n| n.starts_with("nothing reloaded")),
+            "{reload_notes:?}"
+        );
+
+        // Save an unroled session for later `/resume` verification.
+        let mut plain = agent::session::Session::default();
+        plain.send_prompt("hi", None);
+        core.store
+            .save(
+                &root,
+                pi_store::session::Header {
+                    id: "plain-1",
+                    model: "model-a",
+                    title: None,
+                    role: None,
+                    created: 0,
+                    spent: Default::default(),
+                },
+                &plain,
+            )
+            .unwrap();
+
+        // `--model` pin prevents `apply_role_model` from retargeting away from the active model.
+        let before_model = core.session().model().to_string();
+        core.pinned.model = Some(before_model.clone());
+        core.builtin(Builtin::Role("reviewer".into()));
+        assert_eq!(core.session().model(), before_model);
+        core.pinned.model = None;
+        core.builtin(Builtin::Role(String::new()));
+
+        // `/session @reviewer` strips `@`, applies tier/fence/prompt and role model.
+        core.builtin(Builtin::Session("@reviewer".into()));
+        assert_eq!(core.session().role().as_deref(), Some("reviewer"));
+        assert_eq!(core.session().resolved().ceiling, tool::Tier::Write);
+        assert!(core.session().workspace().fenced());
+        assert!(
+            core.session()
+                .resolved()
+                .brief
+                .system
+                .ends_with("Review carefully.")
+        );
+        assert_eq!(core.session().model(), "test/gpt-4o");
+
+        // Resuming an unroled session drops the reviewer restrictions.
+        core.resume("plain-1").unwrap();
+        assert_eq!(core.session().role(), None);
+        assert_eq!(core.session().resolved().ceiling, tool::Tier::Exec);
+        assert!(!core.session().workspace().fenced());
+        assert!(
+            !core
+                .session()
+                .resolved()
+                .brief
+                .system
+                .ends_with("Review carefully.")
+        );
+
+        // `/session @` expands to all presets.
+        let agent_count = core.session().resolved().agents.len();
+        let before = core.sessions.len();
+        core.builtin(Builtin::Session("@".into()));
+        assert_eq!(core.sessions.len(), before + agent_count);
+        let roles: Vec<Option<String>> = core.sessions.iter().map(|s| s.role()).collect();
+        assert!(roles.contains(&Some("coder".into())));
+        assert!(roles.contains(&Some("reviewer".into())));
     }
 }

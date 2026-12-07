@@ -38,6 +38,9 @@ also disables preloading.
 
 Optional `model` selects a model through an existing provider connection, using the
 same model names as the main session. Omit it to inherit the main session's model.
+Optional `agent` (when presets exist under `.pi/agents/*.md` or `~/.pi/agents/*.md`)
+applies a preconfigured `model`, `effort`, `tier` cap, `tools` allowlist, `skills`,
+and instructions; explicit `model`, `tools`, and `skills` override or extend it.
 Optional `tools` is an allowlist of exact tool names. Omit it to inherit tools;
 `[]` disables all tools. It cannot grant tools unavailable to the caller or enable
 nested delegation. The allowlist also applies to tools discovered during the task.

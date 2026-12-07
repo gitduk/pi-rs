@@ -42,7 +42,7 @@ impl Ui {
             return Assistance::new(Vec::new(), hint);
         }
         // Directory names can contain spaces.
-        // @ and ~/ complete only the token under the caret.
+        // ./ and ~/ complete only the token under the caret.
         use pi_core::input::complete as path;
         let found = if input.edits_file() {
             None
@@ -50,29 +50,29 @@ impl Ui {
             input
                 .directory()
                 .map(|t| (t, Path::Directory))
-                .or_else(|| path::at_prefix(text, cursor).map(|t| (t, Path::At)))
+                .or_else(|| path::dot_prefix(text, cursor).map(|t| (t, Path::Workspace)))
                 .or_else(|| path::home_prefix(text, cursor).map(|t| (t, Path::Home)))
         };
         if let Some(((start, end, query), kind)) = found {
             let token = &text[start..end];
             if self
-                .at_menu
+                .path_menu
                 .as_ref()
                 .is_none_or(|(k, t, _)| (*k, t.as_str()) != (kind, token))
             {
                 let home = pi_core::core::instructions::home();
                 let items = match kind {
-                    Path::At => path::candidates(query, &self.at_root),
+                    Path::Workspace => path::candidates(query, &self.path_root),
                     Path::Home => home.map_or_else(Vec::new, |h| path::home_candidates(query, &h)),
-                    Path::Directory => path::directories(query, &self.at_root, home.as_deref()),
+                    Path::Directory => path::directories(query, &self.path_root, home.as_deref()),
                 };
-                self.at_menu = Some((kind, token.to_string(), items));
+                self.path_menu = Some((kind, token.to_string(), items));
             }
             let (lead, typed) = match kind {
-                Path::At => ("@", query),
+                Path::Workspace => ("./", query),
                 Path::Home | Path::Directory => ("", token),
             };
-            let (_, _, items) = self.at_menu.as_ref().expect("set above");
+            let (_, _, items) = self.path_menu.as_ref().expect("set above");
             if matches!(items.as_slice(), [file] if !file.dir && file.path == typed) {
                 return Assistance::new(Vec::new(), hint);
             }
@@ -111,6 +111,7 @@ impl Ui {
             editable: Some(&editable),
             servers: Some(&servers),
             prompt_blocks: &self.prompt_blocks,
+            agents: &self.agents,
         });
         // Bottom-up: the best match belongs right above the input.
         Assistance::new(
@@ -400,7 +401,7 @@ impl Assistance {
 // What a path token is completed against.
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum Path {
-    At,
+    Workspace,
     Home,
     Directory,
 }
