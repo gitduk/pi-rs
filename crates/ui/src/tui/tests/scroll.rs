@@ -122,7 +122,7 @@ fn banner_height_changes_invalidate_measurements() {
 #[test]
 fn markdown_continuations_align_in_live_and_settled_rows() {
     use crate::tui::screen::{Piece, plain};
-    use crate::tui::scrollback::{Folds, Scrollback, ScrollbackRows, body};
+    use crate::tui::scrollback::{Scrollback, ScrollbackRows, body};
 
     let source =
         "- abcdefghijklmnop\n  - nested words continue\n\n  > quoted words continue\n\n---";
@@ -133,17 +133,7 @@ fn markdown_continuations_align_in_live_and_settled_rows() {
             .flat_map(Piece::pieces)
             .map(|line| plain(&line))
             .collect();
-        let live: Vec<String> = body(
-            &Folds::default(),
-            &Scrollback::default(),
-            false,
-            source,
-            width,
-            &paint,
-        )
-        .iter()
-        .map(plain)
-        .collect();
+        let live: Vec<String> = body(source, width, &paint).iter().map(plain).collect();
         assert_eq!(settled, live, "width {width}");
         assert_eq!(settled.last().unwrap(), &"─".repeat(width));
     }
@@ -413,7 +403,6 @@ fn ctrl_t_toggles_thinking_visibility_and_tally() {
     // and tally omits thinking line counts.
     assert!(!ui.show_thinking);
     streamed(&mut view.surface.folds, &mut view.surface.scrollback);
-    assert!(view.surface.folds.holds(true, &view.surface.scrollback));
     view.surface
         .folds
         .close_block(&mut view.surface.scrollback, &ui.paint);
@@ -444,6 +433,33 @@ fn ctrl_t_toggles_thinking_visibility_and_tally() {
     let hidden_again = ui.drawn.join("\n");
     assert!(!hidden_again.contains("thought"), "{hidden_again}");
     assert!(!hidden_again.contains("thinking line"), "{hidden_again}");
+}
+
+#[test]
+fn live_thinking_stays_above_a_windowed_groups_bar() {
+    let mut ui = test_ui(80, 16);
+    ui.show_thinking = true;
+    let (_dir, session) = a_running_session();
+    let mut view = View::default();
+    view.surface.scrollback.push(step_calls(8));
+    ui.write(
+        &mut view,
+        "first thought\nsecond\nthird\nfourth\nfifth\nsixth\nstill typing",
+        true,
+    );
+    ui.flush(&session, &mut view);
+
+    let bar = ui
+        .drawn
+        .iter()
+        .position(|line| line.contains("more") && line.contains("8 read"))
+        .expect("window bar drawn");
+    let live = ui
+        .drawn
+        .iter()
+        .position(|line| line.contains("still typing"))
+        .expect("live partial line drawn");
+    assert!(live < bar, "live line pierced below bar: {:?}", ui.drawn);
 }
 
 #[test]
@@ -480,10 +496,10 @@ fn the_live_text_follows_show_thinking() {
     let mut t = Folds::default();
     let mut scrollback = Scrollback::default();
     t.start(&mut scrollback);
-    assert!(t.holds(true, &scrollback));
+    assert_eq!(scrollback[0].len(), 0);
     t.show_thinking = true;
     scrollback[0].set_show_thinking(true);
-    assert!(!t.holds(true, &scrollback));
+    assert_eq!(scrollback[0].len(), 1);
 }
 
 #[test]

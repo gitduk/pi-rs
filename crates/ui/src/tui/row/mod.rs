@@ -176,6 +176,15 @@ impl Height {
         self.at(width, i + 1).lines[i] = Some(height);
     }
 
+    fn invalidate_line(&self, i: usize) {
+        if let Some(m) = self.measured.borrow_mut().as_mut()
+            && let Some(slot) = m.lines.get_mut(i)
+        {
+            *slot = None;
+        }
+        *self.layout.borrow_mut() = None;
+    }
+
     fn clear(&self) {
         *self.measured.borrow_mut() = None;
         *self.layout.borrow_mut() = None;
@@ -546,15 +555,6 @@ impl Row {
         matches!(&self.0, Kind::Steps(_))
     }
 
-    /// The indent reasoning block `id` shows its lines under, if this group
-    /// shows them; the block's unfinished line follows them there.
-    pub fn shows_block(&self, id: u64) -> Option<&'static str> {
-        match &self.0 {
-            Kind::Steps(g) => g.shows_block(id),
-            _ => None,
-        }
-    }
-
     /// Whether this row is an expandable row.
     #[cfg(test)]
     pub fn is_expandable(&self) -> bool {
@@ -759,8 +759,14 @@ impl Row {
     }
 
     /// Brings a row up to date before the frame draws: hover line, spinner
-    /// tick, and the calls in flight this row draws.
-    pub fn update_live(&mut self, hovered: Option<usize>, spin: usize, held: Vec<PendingTool>) {
+    /// tick, calls in flight, and unfinished streaming reasoning.
+    pub fn update_live(
+        &mut self,
+        hovered: Option<usize>,
+        spin: usize,
+        held: Vec<PendingTool>,
+        thought: Option<(u64, Line<'static>)>,
+    ) {
         // Hover bolds, and bold is no wider: only what else changed moves
         // a height.
         self.1.hovered.set(
@@ -771,19 +777,25 @@ impl Row {
         let hovered = hovered
             .filter(|&i| !matches!(self.layout_line(i), Some(LayoutLine::More { .. })))
             .map(|i| self.source_line(i));
-        let reshaped = match &mut self.0 {
-            Kind::Steps(g) => g.update(hovered, spin, held),
+        let reshape = match &mut self.0 {
+            Kind::Steps(g) => g.update(hovered, spin, held, thought),
             Kind::Code(Code { note, .. }) | Kind::Block(Block { note, .. }) => {
-                note.update(hovered.is_some())
+                if note.update(hovered.is_some()) {
+                    steps::Reshape::All
+                } else {
+                    steps::Reshape::None
+                }
             }
             Kind::Relayed(r) => {
                 r.hover(hovered.is_some());
-                false
+                steps::Reshape::None
             }
-            _ => false,
+            _ => steps::Reshape::None,
         };
-        if reshaped {
-            self.1.clear();
+        match reshape {
+            steps::Reshape::None => {}
+            steps::Reshape::Line(i) => self.1.invalidate_line(i),
+            steps::Reshape::All => self.1.clear(),
         }
     }
 

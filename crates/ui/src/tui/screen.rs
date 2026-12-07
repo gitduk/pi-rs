@@ -19,7 +19,7 @@ use ratatui::style::Style as RStyle;
 use ratatui::text::{Line, Span};
 use ratatui::widgets::Widget;
 
-pub use crate::wrap::{clip_line, cut, fit, rows};
+pub use crate::wrap::{clip_line, cut, fit, fit_bounded, rows};
 
 /// How many rows `wrap` makes of `line`, without making them.
 pub fn wrap_rows(border: Option<&Line<'_>>, line: &Line<'_>, width: usize) -> usize {

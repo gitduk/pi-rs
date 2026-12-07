@@ -25,6 +25,41 @@ pub fn rows(line: &Line<'_>, width: usize) -> usize {
     n
 }
 
+/// Like [`fit`], but returns `None` when `line` already fits in `max_rows`
+/// rows, materializing only the kept first or last `max_rows` rows when it
+/// overflows.
+pub fn fit_bounded(
+    line: &Line<'_>,
+    width: usize,
+    max_rows: usize,
+    keep_tail: bool,
+) -> Option<Vec<Line<'static>>> {
+    let width = width.max(1);
+    let (run, ends) = cells(line);
+    let mut ranges = Vec::new();
+    let mut start = 0;
+    for end in ends.into_iter().chain([run.len()]) {
+        rows_of(&run[start..end], width, &mut |_, row| {
+            ranges.push((start + row.start)..(start + row.end));
+        });
+        start = end;
+    }
+    if ranges.len() <= max_rows {
+        return None;
+    }
+    let kept = if keep_tail {
+        let skip = ranges.len().saturating_sub(max_rows);
+        &ranges[skip..]
+    } else {
+        &ranges[..max_rows]
+    };
+    Some(
+        kept.iter()
+            .map(|r| line_of(&run[r.clone()]).style(line.style))
+            .collect(),
+    )
+}
+
 /// `line` up to its first `\n`, cut at the column `width` ends on: for a
 /// strip that is clipped, where a word boundary would only waste columns.
 pub fn clip_line(line: &Line<'_>, width: usize) -> Line<'static> {

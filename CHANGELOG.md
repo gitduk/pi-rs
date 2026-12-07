@@ -133,6 +133,9 @@ Releases before 3.0.0 are recorded in the commit history, not here.
   the `session.prev` / `session.next` / `session.close` key ids. A settings
   file that overrides the old `lane.*` ids has to rename them; the names it
   binds stay the same.
+- Reasoning that is still streaming is drawn in the step it will land in, at
+  that step's indent, instead of below the whole transcript: a live step shows
+  what it already said above its newest rows.
 
 ### Fixed
 

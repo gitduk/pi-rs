@@ -100,13 +100,19 @@ fn cut_line(line: Line<'static>, room: usize) -> Line<'static> {
     screen::cut(&line, room, Some(Span::raw(icons::ELLIPSIS)))
 }
 
-fn cap_wrapped(line: Line<'static>, room: usize, max_rows: usize) -> Line<'static> {
-    if room == 0 || screen::rows(&line, room) <= max_rows {
+fn limit_wrapped(
+    line: Line<'static>,
+    room: usize,
+    max_rows: usize,
+    keep_tail: bool,
+) -> Line<'static> {
+    if room == 0 {
         return line;
     }
-    let mut rows = screen::fit(&line, room);
-    rows.truncate(max_rows);
-    if let Some(last) = rows.pop() {
+    let Some(mut rows) = screen::fit_bounded(&line, room, max_rows, keep_tail) else {
+        return line;
+    };
+    if !keep_tail && let Some(last) = rows.pop() {
         rows.push(screen::cut(&last, room, Some(Span::raw(icons::ELLIPSIS))));
     }
     let style = line.style;
@@ -134,6 +140,14 @@ fn non_blank<'a>(lines: &'a [Line<'_>]) -> impl DoubleEndedIterator<Item = usize
         .map(|(i, _)| i)
 }
 
+fn live_partial<'a>(partial: Option<&'a Line<'static>>) -> Option<&'a Line<'static>> {
+    partial.filter(|line| !is_blank(line))
+}
+
+fn live_visible_count(non_blank_lines: usize, partial: Option<&Line<'static>>) -> usize {
+    non_blank_lines + usize::from(live_partial(partial).is_some())
+}
+
 /// One step of a group, in the order the run took it: a read-only call that
 /// landed well, or a block of reasoning; each opens on its own.
 pub enum Step {
@@ -142,6 +156,10 @@ pub enum Step {
         // The stream appends a block's lines to the row holding its id.
         block: u64,
         lines: Vec<Line<'static>>,
+        // Cached count of non-blank settled entries in `lines`.
+        non_blank_lines: usize,
+        // Unfinished line still streaming into this block, updated each frame.
+        partial: Option<Line<'static>>,
         // Those lines as they read opened, rendered once the block ends;
         // till then the lines themselves.
         shown: Vec<render::Rendered>,
@@ -283,10 +301,13 @@ fn shown_of(lines: &[Line<'static>], paint: &Paint) -> Vec<render::Rendered> {
 impl Step {
     /// A block of reasoning, `live` while it still streams.
     pub fn thinking(block: u64, lines: Vec<Line<'static>>, live: bool, paint: &Paint) -> Self {
+        let non_blank_lines = non_blank(&lines).count();
         Step::Thinking {
             block,
             shown: shown_of(&lines, paint),
             lines,
+            non_blank_lines,
+            partial: None,
             open: false,
             live,
         }
@@ -323,26 +344,37 @@ impl Step {
         match self {
             Step::Tool(call) => call.height(),
             Step::Thinking {
-                lines, live: true, ..
-            } => non_blank(lines).count().clamp(1, LIVE_ROWS),
+                non_blank_lines,
+                partial,
+                live: true,
+                ..
+            } => live_visible_count(*non_blank_lines, partial.as_ref()).clamp(1, LIVE_ROWS),
             Step::Thinking { shown, .. } => shown.len().max(1),
         }
     }
 
-    // Whether a live reasoning line wraps across screen rows rather than
-    // clipping to a single row.
-    fn wraps_live(&self, j: usize) -> bool {
+    // How a live reasoning line wraps across screen rows, or whether it clips
+    // to a single row.
+    fn live_wrap(&self, j: usize) -> Wrap {
         let Step::Thinking {
-            lines, live: true, ..
+            non_blank_lines,
+            partial,
+            live: true,
+            ..
         } = self
         else {
-            return false;
+            return Wrap::Cut;
         };
-        let mut visible = non_blank(lines);
-        if visible.next().is_none() {
-            return false;
+        let settled = *non_blank_lines;
+        let has_tail = live_partial(partial.as_ref()).is_some();
+        let n = settled + usize::from(has_tail);
+        if n > 0 && (j > 0 || n <= LIVE_ROWS) {
+            Wrap::Cap {
+                tail: has_tail && j == settled.min(LIVE_ROWS - 1),
+            }
+        } else {
+            Wrap::Cut
         }
-        j > 0 || visible.take(LIVE_ROWS).count() < LIVE_ROWS
     }
 
     // Line `j` opened, whole, less the border its place gives: its own line,
@@ -358,11 +390,17 @@ impl Step {
         let mut page: PageLine = match (self, j) {
             (
                 Step::Thinking {
-                    lines, live: true, ..
+                    lines,
+                    non_blank_lines,
+                    partial,
+                    live: true,
+                    ..
                 },
                 _,
             ) => {
-                let n = non_blank(lines).count();
+                let tail = live_partial(partial.as_ref());
+                let settled = *non_blank_lines;
+                let n = settled + usize::from(tail.is_some());
                 if n > LIVE_ROWS {
                     debug_assert!(j < LIVE_ROWS, "a live row asks for its own line");
                     let skipped = n - LIVE_ROWS;
@@ -377,15 +415,24 @@ impl Step {
                         };
                         return head.content(false, hovered, paint, width).into();
                     }
-                    let idx = non_blank(lines)
-                        .nth_back(LIVE_ROWS - 1 - j)
-                        .expect("j < LIVE_ROWS < n");
-                    lines[idx].clone().into()
+                    let from_back = LIVE_ROWS - 1 - j;
+                    if from_back == 0
+                        && let Some(line) = tail
+                    {
+                        line.clone().into()
+                    } else {
+                        let idx = non_blank(lines)
+                            .nth_back(from_back - usize::from(tail.is_some()))
+                            .expect("j < LIVE_ROWS < n");
+                        lines[idx].clone().into()
+                    }
                 } else {
-                    non_blank(lines)
-                        .nth(j)
-                        .map(|idx| lines[idx].clone())
-                        .map_or_else(|| self.head_line(tick, paint), PageLine::from)
+                    let line = if tail.is_some() && j == settled {
+                        tail.cloned()
+                    } else {
+                        non_blank(lines).nth(j).map(|idx| lines[idx].clone())
+                    };
+                    line.map_or_else(|| self.head_line(tick, paint), PageLine::from)
                 }
             }
             (
@@ -493,11 +540,16 @@ impl Step {
         match self {
             Step::Tool(_) => unreachable!("a call draws its own line"),
             Step::Thinking {
-                lines, shown, live, ..
+                lines,
+                partial,
+                shown,
+                live,
+                ..
             } => {
                 let mut visible = non_blank(lines);
                 let first = visible.next();
-                let has_more = visible.next().is_some();
+                let tail = live.then(|| live_partial(partial.as_ref())).flatten();
+                let has_more = visible.next().is_some() || (first.is_some() && tail.is_some());
                 Head {
                     tool: None,
                     mark: match live {
@@ -505,7 +557,9 @@ impl Step {
                         false => StepMark::Thought,
                     },
                     text: first
-                        .map_or_else(|| THINKING.to_string(), |idx| screen::plain(&lines[idx])),
+                        .map(|idx| screen::plain(&lines[idx]))
+                        .or_else(|| tail.map(screen::plain))
+                        .unwrap_or_else(|| THINKING.to_string()),
                     tail: String::new(),
                     more: has_more || (!live && shown.len() > 1),
                 }
@@ -671,6 +725,19 @@ pub(super) struct Group {
     spinner: usize,
     // Whether reasoning steps and tally are shown.
     show_thinking: bool,
+    // Whether any `Step::Thinking` holds a streaming `partial` line.
+    has_partial: bool,
+}
+
+pub(super) enum Reshape {
+    None,
+    Line(usize),
+    All,
+}
+
+enum Wrap {
+    Cut,
+    Cap { tail: bool },
 }
 
 impl Group {
@@ -684,6 +751,7 @@ impl Group {
             hovered: None,
             spinner: 0,
             show_thinking,
+            has_partial: false,
         }
     }
 
@@ -950,18 +1018,19 @@ impl Group {
         let Some(at) = framed.at(i) else {
             return (Line::default(), None);
         };
-        let (mut page, border) = self.drawn(i, at, paint, width);
+        let (mut page, border, wrap) = self.drawn(i, at, paint, width);
         if let Some(prefix) = &page.prefix {
             page.line = prefix.fit_body(page.line, width);
         }
         let edge = border.as_ref().map_or(0, Line::width);
         let room = width.saturating_sub(edge);
-        if self.wraps_at(at) {
-            return (cap_wrapped(page.line, room, MAX_LIVE_LINE_ROWS), border);
-        }
-        // One window row is one screen row: what overruns is cut, and the
-        // page reads it whole.
-        (cut_line(page.line, room), border)
+        let line = match wrap {
+            Wrap::Cap { tail } => limit_wrapped(page.line, room, MAX_LIVE_LINE_ROWS, tail),
+            // One window row is one screen row: what overruns is cut, and the
+            // page reads it whole.
+            Wrap::Cut => cut_line(page.line, room),
+        };
+        (line, border)
     }
 
     // The row under the steps: where the window sits (N more at the bottom,
@@ -1038,23 +1107,15 @@ impl Group {
         self.drawn(i, at, paint, width).0.prefix.map(|p| p.rest)
     }
 
-    fn wraps_at(&self, at: usize) -> bool {
-        let rows = self.height();
-        matches!(
-            unit_at(&self.steps, &self.pending, rows, self.show_thinking, at),
-            Some((Unit::Step(s), j)) if s.shows_open(rows, self.show_thinking) && s.wraps_live(j)
-        )
-    }
-
     // Window row `i` at content line `at`, with what in it reads as one,
-    // and its border.
+    // its border, and how its body wraps.
     fn drawn(
         &self,
         i: usize,
         at: usize,
         paint: &Paint,
         width: usize,
-    ) -> (PageLine, Option<Line<'static>>) {
+    ) -> (PageLine, Option<Line<'static>>, Wrap) {
         let rows = self.height();
         let tick = self.spinner;
         let hovered = self.hovered == Some(i);
@@ -1065,34 +1126,85 @@ impl Group {
                 call.line(j, usize::MAX, hovered.then_some(j), paint, width)
             }
             Some((Unit::Step(s), j)) if s.shows_open(rows, self.show_thinking) => {
-                return s.drawn(j, hovered, tick, paint, width);
+                let (page, border) = s.drawn(j, hovered, tick, paint, width);
+                return (page, border, s.live_wrap(j));
             }
             Some((Unit::Step(s), _)) => s.head(tick).drawn(false, hovered, paint, width),
             Some((Unit::Pending(p), _)) => pending_head(p, tick).drawn(false, false, paint, width),
             None => (Line::default(), None),
         };
-        (line.into(), border)
+        (line.into(), border, Wrap::Cut)
     }
 
-    // Hover line, spinner tick and the calls in flight it draws; whether
-    // its count may have moved — a tick alone can't, lines are clipped.
+    // Hover line, spinner tick, calls in flight, and unfinished streaming
+    // reasoning; how much of the group's cached layout must be re-measured.
     pub(super) fn update(
         &mut self,
         hovered: Option<usize>,
         spin: usize,
         held: Vec<PendingTool>,
-    ) -> bool {
+        mut thought: Option<(u64, Line<'static>)>,
+    ) -> Reshape {
         self.hovered = hovered;
         self.spinner = spin;
-        if self.pending == held {
-            return false;
+        let mut reshape = Reshape::None;
+        if self.pending != held {
+            if self.pending.len() != held.len()
+                || self.pending.iter().zip(&held).any(|(a, b)| {
+                    (&a.name, &a.summary, a.landed()) != (&b.name, &b.summary, b.landed())
+                })
+            {
+                reshape = Reshape::All;
+            }
+            self.pending = held;
         }
-        let reshaped = self.pending.len() != held.len()
-            || self.pending.iter().zip(&held).any(|(a, b)| {
-                (&a.name, &a.summary, a.landed()) != (&b.name, &b.summary, b.landed())
-            });
-        self.pending = held;
-        reshaped
+        let mut partial_step: Option<(usize, usize)> = None;
+        if thought.is_some() || self.has_partial {
+            let mut has_partial = false;
+            for (k, step) in self.steps.iter_mut().enumerate() {
+                if let Step::Thinking {
+                    block,
+                    non_blank_lines,
+                    partial,
+                    live,
+                    ..
+                } = step
+                    && (*live || partial.is_some())
+                {
+                    let next = thought
+                        .take_if(|(id, _)| *id == *block)
+                        .map(|(_, line)| line);
+                    if *partial != next {
+                        let same_presence = partial.is_some() == next.is_some();
+                        *partial = next;
+                        if same_presence && matches!(reshape, Reshape::None) {
+                            partial_step = Some((k, *non_blank_lines));
+                        } else {
+                            reshape = Reshape::All;
+                        }
+                    }
+                    has_partial |= partial.is_some();
+                }
+            }
+            self.has_partial = has_partial;
+        }
+        if matches!(reshape, Reshape::None)
+            && let Some((k, settled)) = partial_step
+        {
+            let rows = self.height();
+            if self.steps[k].shows_open(rows, self.show_thinking) {
+                let offset: usize = self.steps[..k]
+                    .iter()
+                    .map(|s| s.len_in(rows, self.show_thinking))
+                    .sum();
+                let at = offset + settled.min(LIVE_ROWS - 1);
+                let framed = self.framed();
+                if let Some(i) = at.checked_sub(framed.top).filter(|&i| i < framed.body) {
+                    reshape = Reshape::Line(i);
+                }
+            }
+        }
+        reshape
     }
 
     pub(super) fn holds_block(&self, id: u64) -> bool {
@@ -1101,26 +1213,20 @@ impl Group {
             .any(|s| matches!(s, Step::Thinking { block, .. } if *block == id))
     }
 
-    pub(super) fn shows_block(&self, id: u64) -> Option<&'static str> {
-        if !self.show_thinking {
-            return None;
-        }
-        let rows = self.height();
-        self.steps
-            .iter()
-            .any(|s| {
-                matches!(s, Step::Thinking { block, .. } if *block == id && s.shows_open(rows, true))
-            })
-            .then_some(STEP_INDENT)
-    }
-
     pub(super) fn push_line(&mut self, id: u64, line: Line<'static>) {
-        if let Some(Step::Thinking { lines, .. }) = self
+        if let Some(Step::Thinking {
+            lines,
+            non_blank_lines,
+            ..
+        }) = self
             .steps
             .iter_mut()
             .rev()
             .find(|s| matches!(s, Step::Thinking { block, .. } if *block == id))
         {
+            if !is_blank(&line) {
+                *non_blank_lines += 1;
+            }
             lines.push(line);
         }
     }
@@ -1131,15 +1237,26 @@ impl Group {
             Step::Thinking {
                 block,
                 lines,
+                partial,
                 shown,
                 live,
                 ..
             } if *block == id => {
                 *live = false;
+                *partial = None;
                 *shown = shown_of(lines, paint);
                 !lines.is_empty()
             }
             _ => true,
+        });
+        self.has_partial = self.steps.iter().any(|s| {
+            matches!(
+                s,
+                Step::Thinking {
+                    partial: Some(_),
+                    ..
+                }
+            )
         });
         self.steps.is_empty()
     }
@@ -1292,6 +1409,7 @@ mod tests {
                 pending("bash", "cargo test", false),
                 pending("read", "b.rs", true),
             ],
+            None,
         );
         let super::super::Kind::Steps(group) = &row.0 else {
             panic!("expected a group");
@@ -1306,11 +1424,11 @@ mod tests {
     #[test]
     fn a_pending_call_has_its_own_line_until_it_leaves() {
         let mut row = bundle(vec![tool("read", "a.rs")]);
-        row.update_live(None, 0, vec![pending("grep", "match 1", false)]);
+        row.update_live(None, 0, vec![pending("grep", "match 1", false)], None);
         assert_eq!(row.len(), 2, "one line per call, without a group header");
         assert!(shown(&row, 80)[1].contains("grep match 1"));
 
-        row.update_live(None, 0, Vec::new());
+        row.update_live(None, 0, Vec::new(), None);
         assert_eq!(row.len(), 1, "folded back to the one tool it holds");
         assert!(!row.is_expandable());
     }
@@ -1539,5 +1657,34 @@ mod tests {
 
         let one = bundle(vec![tool("bash", &long)]);
         assert_eq!(pi_store::text::width(&shown(&one, 80)[0]), 79);
+    }
+
+    #[test]
+    fn live_thinking_caps_settled_head_and_streaming_partial_tail() {
+        let paint = Paint::new(false);
+        let settled = "alpha beta gamma delta epsilon zeta eta theta iota kappa omega";
+        let partial = "one two three four five six seven eight nine ten eleven twelve";
+        let mut row = Row::steps(
+            Step::thinking(7, vec![Line::from(settled)], true, &paint),
+            true,
+        );
+        row.update_live(None, 0, Vec::new(), Some((7, Line::from(partial))));
+
+        let (head_line, head_border) = row.line(0, &paint, 20);
+        let head_rows = screen::rows(&head_line, 20);
+        assert_eq!(head_rows, MAX_LIVE_LINE_ROWS);
+        let head_text = screen::plain(&head_line);
+        assert!(head_text.contains("alpha"), "{head_text}");
+        assert!(!head_text.contains("omega"), "{head_text}");
+        assert!(head_text.ends_with(icons::ELLIPSIS), "{head_text}");
+        assert!(head_border.is_some());
+
+        let (tail_line, _) = row.line(1, &paint, 20);
+        let tail_rows = screen::rows(&tail_line, 20);
+        assert_eq!(tail_rows, MAX_LIVE_LINE_ROWS);
+        let tail_text = screen::plain(&tail_line);
+        assert!(tail_text.contains("twelve"), "{tail_text}");
+        assert!(!tail_text.contains("one "), "{tail_text}");
+        assert!(!tail_text.ends_with(icons::ELLIPSIS), "{tail_text}");
     }
 }

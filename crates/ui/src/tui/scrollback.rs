@@ -141,26 +141,6 @@ impl Default for Folds {
 }
 
 impl Folds {
-    // Whether the reasoning streaming now is hidden: thinking is off, or no
-    // open step holds the stream.
-    #[cfg_attr(not(test), allow(dead_code))]
-    pub(super) fn holds(&self, reasoning: bool, scrollback: &[Row]) -> bool {
-        reasoning && self.stream_indent(scrollback).is_none()
-    }
-
-    // The indent the streaming block shows its lines under, if they show.
-    pub(super) fn stream_indent(&self, scrollback: &[Row]) -> Option<&'static str> {
-        if !self.show_thinking {
-            return None;
-        }
-        let id = self.streaming?;
-        scrollback
-            .iter()
-            .rev()
-            .find(|r| r.holds_block(id))
-            .and_then(|row| row.shows_block(id))
-    }
-
     // Keep the argument call `id` was made with, for the step it lands as;
     // where it runs comes back too, for the live line.
     pub(super) fn keep_argument(
@@ -224,6 +204,8 @@ impl Folds {
             Step::Thinking {
                 block,
                 lines: Vec::new(),
+                non_blank_lines: 0,
+                partial: None,
                 shown: Vec::new(),
                 open: false,
                 live: true,
@@ -456,69 +438,37 @@ impl<'a> DoubleEndedIterator for ScrollbackRows<'a> {
     }
 }
 
-// Rows between the scrollback and status line: the reasoning window,
-// plus the paragraph still being written.
-pub(super) fn body(
-    folds: &Folds,
-    scrollback: &[Row],
-    reasoning: bool,
-    partial: &str,
-    width: usize,
-    paint: &Paint,
-) -> Vec<Line<'static>> {
+// Rows between the scrollback and status line: the answer still being
+// written, rendered as markdown with code lines indented as they will land.
+pub(super) fn body(partial: &str, width: usize, paint: &Paint) -> Vec<Line<'static>> {
     if partial.is_empty() {
         return Vec::new();
     }
-    if reasoning {
-        if partial.trim().is_empty() {
-            return Vec::new();
-        }
-        // Only show live reasoning while an open step holds the stream.
-        let Some(indent) = folds.stream_indent(scrollback) else {
-            return Vec::new();
-        };
-        // Wrap with the same indent as the settled lines above so a line does
-        // not jump when a newline lands it, keeping only its newest rows.
-        const MAX_LIVE_ROWS: usize = 3;
-        let line = Row::reasoning_line(partial, paint);
-        let prefix =
-            render::Prefix::hanging(Line::from(paint.span(&paint.reasoning_style(), indent)));
-        let mut rows =
-            screen::wrap_continued(Some(&prefix.first), Some(&prefix.rest), &line, width);
-        if rows.len() > MAX_LIVE_ROWS {
-            rows.drain(..rows.len() - MAX_LIVE_ROWS);
-        }
-        rows
-    } else {
-        // The code lines, all of them: this is the only copy until `close`
-        // lands it, and scrolling up must reach its head.
-        // Code lines indented, as they will land.
-        let indent = Line::from(super::row::CODE_INDENT);
-        render::render_coded_at(partial, paint, Some(width))
-            .into_iter()
-            .flat_map(|r| {
-                let mut border = r.prefix.as_ref().map(|p| p.first.clone());
+    let indent = Line::from(super::row::CODE_INDENT);
+    render::render_coded_at(partial, paint, Some(width))
+        .into_iter()
+        .flat_map(|r| {
+            let mut border = r.prefix.as_ref().map(|p| p.first.clone());
+            if r.coded == render::Coded::Code {
+                border
+                    .get_or_insert_with(Line::default)
+                    .spans
+                    .extend(indent.spans.clone());
+            }
+            let line = match &r.prefix {
+                Some(prefix) => prefix.fit_body(r.line, width),
+                None => r.line,
+            };
+            let rest = r.prefix.map(|prefix| {
+                let mut rest = prefix.rest;
                 if r.coded == render::Coded::Code {
-                    border
-                        .get_or_insert_with(Line::default)
-                        .spans
-                        .extend(indent.spans.clone());
+                    rest.spans.extend(indent.spans.clone());
                 }
-                let line = match &r.prefix {
-                    Some(prefix) => prefix.fit_body(r.line, width),
-                    None => r.line,
-                };
-                let rest = r.prefix.map(|prefix| {
-                    let mut rest = prefix.rest;
-                    if r.coded == render::Coded::Code {
-                        rest.spans.extend(indent.spans.clone());
-                    }
-                    rest
-                });
-                screen::wrap_continued(border.as_ref(), rest.as_ref(), &line, width)
-            })
-            .collect()
-    }
+                rest
+            });
+            screen::wrap_continued(border.as_ref(), rest.as_ref(), &line, width)
+        })
+        .collect()
 }
 // The transcript as rows, exactly as the live stream would draw them.
 // A rewind rebuilds from this, so the view returns to where it left off.

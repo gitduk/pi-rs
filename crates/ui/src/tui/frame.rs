@@ -162,6 +162,19 @@ impl Ui {
         {
             self.copied = None;
         }
+        let partial = view.surface.stream.text();
+        let mut live_thought = (self.show_thinking
+            && view.surface.stream.kind == StreamKind::Reasoning
+            && !partial.trim().is_empty())
+        .then_some(view.surface.folds.streaming)
+        .flatten()
+        .and_then(|id| {
+            view.surface
+                .scrollback
+                .iter()
+                .rposition(|r| r.holds_block(id))
+                .map(|idx| (idx, (id, Row::reasoning_line(partial, &self.paint))))
+        });
         for (idx, row) in view.surface.scrollback.iter_mut().enumerate() {
             // Only the last row takes them, and only the last row can be the
             // summary they belong to: any other is handed nothing.
@@ -170,8 +183,11 @@ impl Ui {
             } else {
                 Vec::new()
             };
+            let thought = live_thought
+                .take_if(|(at, _)| *at == idx)
+                .map(|(_, thought)| thought);
             let hovered = self.hovered_scrollback.filter(|h| h.0 == idx).map(|h| h.1);
-            row.update_live(hovered, self.spinner, flight);
+            row.update_live(hovered, self.spinner, flight, thought);
         }
         let (live, live_targets, tool_ids) = self.live(view, row_holds, now);
         self.tool_rows = tool_ids;
@@ -1063,22 +1079,13 @@ impl Ui {
                 }
             }
         }
-        let body = |text: &str| {
-            body(
-                &view.surface.folds,
-                &view.surface.scrollback,
-                thinking,
-                text,
-                width,
-                &self.paint,
-            )
-        };
-        // Reasoning streams only its unfinished line; an answer streams
-        // whole until it closes, too long to draw anew every frame.
-        let content = if thinking {
-            body(view.surface.stream.text()).into()
+        // Reasoning streams inside the group holding its block; an answer
+        // streams whole until it closes, too long to draw anew every frame.
+        let content: std::sync::Arc<[Line<'static>]> = if thinking {
+            Vec::new().into()
         } else {
-            (view.surface.stream).answer_lines(width, &self.paint, body)
+            (view.surface.stream)
+                .answer_lines(width, &self.paint, |text| body(text, width, &self.paint))
         };
         // The blank row parts the prompt from what answers it, and it stands
         // from the moment the run is on: adding it with the first byte moved
