@@ -194,6 +194,8 @@ struct Start {
     // What this session is called: the user's `--title`, else the title it
     // came back from disk with.
     title: Option<String>,
+    // What part this session plays in a team: `--role`, else the session file's.
+    role: Option<String>,
     created: u64,
     carried: agent::session::Session,
     // How many messages the session came back with.
@@ -232,8 +234,9 @@ async fn start(args: Arc<Args>, interactive: bool) -> Result<Start> {
     }
 
     let mut pinned = args.pinned();
-    pinned.role = pinned
+    let role = args
         .role
+        .clone()
         .or_else(|| prior.as_ref().and_then(|p| p.role.clone()));
     pinned.skills = ui::skills::builtins();
     let from_project = settings.project_sets("model").is_some();
@@ -339,6 +342,7 @@ async fn start(args: Arc<Args>, interactive: bool) -> Result<Start> {
         id,
         claim,
         title,
+        role,
         created,
         carried,
         resumed,
@@ -424,6 +428,7 @@ async fn interactive(start: Start, updated_from: Option<String>) -> Result<Ended
         id,
         claim,
         title,
+        role,
         created,
         carried,
         words,
@@ -438,15 +443,23 @@ async fn interactive(start: Start, updated_from: Option<String>) -> Result<Ended
     let kept = store.shown(workspace.root(), &id);
     let ctx = tool::Ctx::new(workspace).with_session(&id, pi_store::spill_root());
     let mut first = open::Session::opened(open::Opening {
-        id,
+        id: id.clone(),
         created,
         title,
-        role: pinned.role.clone(),
+        role: role.clone(),
         claim,
         kept,
         ..open::Opening::new(Arc::new(ag), resolved, ctx, environment)
     });
     first.return_session(carried);
+    if let Some(role) = &role
+        && (first.session().is_some_and(|s| s.is_empty())
+            || args.role.as_deref() == Some(role.as_str()))
+    {
+        first.push_note(&format!(
+            "This session's id is {id} and its team role is @{role}."
+        ));
+    }
     let mut core = Core {
         runtime: Default::default(),
         store,
@@ -456,8 +469,6 @@ async fn interactive(start: Start, updated_from: Option<String>) -> Result<Ended
         executions: None,
         services: None,
         naming: keeps,
-        removals: Default::default(),
-        trees: None,
         surface: words,
     };
     core.restore_messages()?;
@@ -492,6 +503,7 @@ async fn once(start: Start, prompt: String) -> Result<Ended> {
         id,
         claim,
         title,
+        role: _,
         created,
         carried,
         resumed,
@@ -572,8 +584,6 @@ async fn once(start: Start, prompt: String) -> Result<Ended> {
         executions: None,
         services: None,
         naming: keeps,
-        removals: Default::default(),
-        trees: None,
         surface: words,
     };
     core.restore_messages()?;

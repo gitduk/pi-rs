@@ -25,22 +25,44 @@ impl Messages {
         let Kind::Request(Request::ToModel(kind)) = message.kind() else {
             return Err(Error::Parent);
         };
+        let automatic = *kind == message::InputKind::Automatic;
         let mut text = Vec::new();
         let mut images = Vec::new();
+        let mut envelope: Option<EventEnvelope<'_>> = None;
         for block in message.body() {
             match block {
                 Block::Text(value) => text.push(Cow::Borrowed(value.as_str())),
-                Block::Data(value) => text.push(Cow::Owned(value.to_string())),
+                Block::Data(value) => {
+                    if automatic
+                        && envelope.is_none()
+                        && let Some(parsed) = EventEnvelope::parse(value)
+                    {
+                        envelope = Some(parsed);
+                    } else {
+                        text.push(Cow::Owned(value.to_string()));
+                    }
+                }
                 Block::Image(image) => images.push(image.clone()),
                 Block::Reasoning(_) => return Err(Error::Parent),
             }
         }
-        let automatic = *kind == message::InputKind::Automatic;
+        let body = text.join("\n");
+        let (shown, relayed) = if automatic {
+            match envelope {
+                Some(meta) => (meta.shown(&body), meta.relayed()),
+                None => (
+                    "automatic input".into(),
+                    "This input was submitted by a program.".into(),
+                ),
+            }
+        } else {
+            (String::new(), String::new())
+        };
         let prompt = agent::session::Prompt {
-            text: text.join("\n"),
+            text: body,
             images,
-            shown: automatic.then(|| "automatic input".into()),
-            relayed: automatic.then(|| "This input was submitted by a program.".into()),
+            shown: automatic.then_some(shown),
+            relayed: automatic.then_some(relayed),
             context: Vec::new(),
         };
         self.admit_message(message, prompt)
@@ -273,4 +295,136 @@ impl Drop for PendingInput {
                 .stop_waiting(self.original.id(), Status::Stopped);
         }
     }
+}
+
+struct EventEnvelope<'a> {
+    source: &'a str,
+    reason: &'a str,
+    event: &'a str,
+    reply_to: Option<&'a str>,
+}
+
+impl<'a> EventEnvelope<'a> {
+    fn parse(value: &'a serde_json::Value) -> Option<Self> {
+        let obj = value.as_object()?;
+        let source = obj.get("source")?.as_str().filter(|s| !s.is_empty())?;
+        let reason = obj.get("reason")?.as_str().filter(|s| !s.is_empty())?;
+        let event = obj.get("event")?.as_str().filter(|s| !s.is_empty())?;
+        let reply_to = obj
+            .get("reply_to")
+            .and_then(|v| v.as_str())
+            .filter(|s| !s.is_empty());
+        Some(Self {
+            source,
+            reason,
+            event,
+            reply_to,
+        })
+    }
+
+    fn no_reply(&self) -> bool {
+        self.reason.ends_with(" (no reply)")
+    }
+
+    fn base_reason(&self) -> &str {
+        self.reason
+            .strip_suffix(" (no reply)")
+            .unwrap_or(self.reason)
+    }
+
+    fn is_peer(&self) -> bool {
+        let base = self.base_reason();
+        base.starts_with("from @") || base == "from peer session"
+    }
+
+    fn is_user_tell(&self) -> bool {
+        self.reason == "from user" || self.reason.starts_with("from user (")
+    }
+
+    fn is_delivery_failure(&self) -> bool {
+        self.reason == "delivery failure"
+    }
+
+    fn shown(&self, body: &str) -> String {
+        let base = self.base_reason();
+        let sender = if self.is_delivery_failure() {
+            "delivery failure"
+        } else if self.is_user_tell() {
+            base.strip_prefix("from ").unwrap_or("user")
+        } else {
+            base.strip_prefix("from ")
+                .filter(|role| role.starts_with('@'))
+                .unwrap_or(self.source)
+        };
+        let preview = body.lines().map(str::trim).find(|line| !line.is_empty());
+        match preview {
+            Some(line) => format!("{sender}: {}", pi_store::text::clip(line, 72)),
+            None if self.is_peer() || self.is_user_tell() || self.is_delivery_failure() => {
+                sender.to_string()
+            }
+            None => format!("{sender} — {base}"),
+        }
+    }
+
+    fn relayed(&self) -> String {
+        let reply = self
+            .reply_to
+            .map(|id| format!(", reply_to: `{id}`"))
+            .unwrap_or_default();
+        if self.is_delivery_failure() {
+            format!(
+                "Delivery failure notice from `{}` (event: `{}`{reply}). Informational only; do not reply back.",
+                self.source, self.event,
+            )
+        } else if self.is_user_tell() {
+            format!(
+                "Direct instruction from the user ({}, source session: `{}`, event: `{}`{reply}). Use `{}` back to \"{}\" with reply_to=\"{}\" if you need to report results.",
+                self.reason,
+                self.source,
+                self.event,
+                crate::core::tell::Tell::NAME,
+                self.source,
+                self.event,
+            )
+        } else if self.is_peer() && self.no_reply() {
+            format!(
+                "Message {} (source: `{}`, event: `{}`{reply}). No reply needed unless you hit a blocker or have a concrete question.",
+                self.base_reason(),
+                self.source,
+                self.event,
+            )
+        } else if self.is_peer() {
+            format!(
+                "Message {} (source: `{}`, event: `{}`{reply}). Reply using `{}` with session=\"{}\" and reply_to=\"{}\".",
+                self.reason,
+                self.source,
+                self.event,
+                crate::core::tell::Tell::NAME,
+                self.source,
+                self.event,
+            )
+        } else {
+            format!(
+                "Automatic event from `{}` (reason: {}, event: `{}`{reply}).",
+                self.source, self.reason, self.event,
+            )
+        }
+    }
+}
+
+/// Extract `(source_session, event_id)` when `message` carries a peer `tell`
+/// whose unexpected failure/stop should notify the sender.
+pub(crate) fn peer_reply_target(message: &Message) -> Option<(String, String)> {
+    if !matches!(
+        message.kind(),
+        Kind::Request(Request::ToModel(message::InputKind::Automatic))
+    ) {
+        return None;
+    }
+    let meta = message.body().iter().find_map(|block| match block {
+        Block::Data(value) => EventEnvelope::parse(value),
+        _ => None,
+    })?;
+    (meta.is_peer() && !meta.is_delivery_failure())
+        .then(|| (meta.source.to_string(), meta.event.to_string()))
 }

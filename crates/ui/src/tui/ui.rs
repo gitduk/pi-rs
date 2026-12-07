@@ -217,12 +217,14 @@ pub(super) fn session_name(session: &Session) -> String {
         .unwrap_or_default()
 }
 
-// How a session shows on the bar: front, how its last run ended, or plain
-// name. A run in flight shows nothing — only finished state.
+// How a session shows on the bar: front, blocked waiting on a human answer,
+// running out of sight, how its last run ended, or plain idle name.
 #[derive(Clone, Copy, PartialEq, Eq, Debug, serde::Serialize)]
 #[serde(rename_all = "lowercase")]
 pub(crate) enum Mark {
     Front,
+    Asking,
+    Working,
     Done,
     Failed,
     Plain,
@@ -250,6 +252,7 @@ impl Ui {
         view.draft = self.editor.take_composing();
         self.flash = None;
         self.list.seeded = None;
+        self.list.restart();
         self.said.clear();
     }
 

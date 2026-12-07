@@ -44,7 +44,7 @@ pub(super) const PROGRESS_EVERY: std::time::Duration = std::time::Duration::from
 pub struct Table {
     tasks: TaskTracker,
     inner: Mutex<Inner>,
-    changed: Notify,
+    changed: Arc<Notify>,
 }
 
 #[derive(Default)]
@@ -832,9 +832,10 @@ impl Table {
         queue: crate::execution::queue::Queue,
     ) -> Arc<crate::execution::ingress::Ingress> {
         let id = messages.session();
-        let ingress = Arc::new(crate::execution::ingress::Ingress::new(
-            root, token, messages, queue,
-        ));
+        let ingress = Arc::new(
+            crate::execution::ingress::Ingress::new(root, token, messages, queue)
+                .with_wake(Arc::clone(&self.changed)),
+        );
         let mut inner = self.lock();
         inner.inputs.retain(|_, input| input.strong_count() > 0);
         inner.inputs.insert(id, Arc::downgrade(&ingress));
@@ -1025,6 +1026,14 @@ impl Table {
 
     pub fn questions_for(&self, root: &Path, session: Option<&str>) -> Vec<Question> {
         self.questions_selected(root, Delivery::Session(session))
+    }
+
+    pub fn has_questions_for(&self, root: &Path, session: Option<&str>) -> bool {
+        let mut inner = self.lock();
+        inner.sweep();
+        inner.standing.iter().any(|(at, q)| {
+            at == root && Delivery::Session(session).accepts_owner(q.session.as_deref())
+        })
     }
 
     fn questions_selected(&self, root: &Path, delivery: Delivery<'_>) -> Vec<Question> {

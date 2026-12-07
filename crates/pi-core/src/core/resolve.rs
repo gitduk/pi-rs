@@ -269,8 +269,6 @@ pub fn resolve(
     let models = Arc::new(super::models::Models::new(config));
     let mut registry = pi_tools::builtin();
     registry.read(models.clone());
-    registry.offer(Arc::new(super::peers::Peers));
-    registry.offer(Arc::new(super::tell::Tell));
     // Read live, like the scripts: a skill written while pi runs can be loaded
     // on the next turn, and typed once `Core::refresh_skills` has seen it.
     let shelf_dirs = super::tools::dirs(root, "skills");
@@ -554,10 +552,14 @@ const ARCHITECTURE: &str = include_str!("../../skills/architecture/SKILL.md");
 // What a session, a tool, a script or a file does: the pages the README no
 // longer carries, so the model can answer for them.
 const PI_USAGE: &str = include_str!("../../skills/pi-usage/SKILL.md");
-const PI_USAGE_FILES: [(&str, &str); 5] = [
+const PI_USAGE_FILES: [(&str, &str); 6] = [
     (
         "references/session.md",
         include_str!("../../skills/pi-usage/references/session.md"),
+    ),
+    (
+        "references/team.md",
+        include_str!("../../skills/pi-usage/references/team.md"),
     ),
     (
         "references/tools.md",

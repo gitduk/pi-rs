@@ -592,7 +592,7 @@ fn a_session_whose_checkout_vanished_is_dropped_and_current_follows() {
 }
 
 // The read is kept across a switch inside a repository, but a checkout it
-// has not read — one `/worktree` just made — is a new list.
+// has not read — one `/session worktree` just made — is a new list.
 #[test]
 fn a_switch_into_a_checkout_the_list_has_not_read_reads_it_again() {
     let base = tempfile::tempdir().expect("a place");
@@ -600,9 +600,9 @@ fn a_switch_into_a_checkout_the_list_has_not_read_reads_it_again() {
     // reads as another repository and would pass the test for that reason.
     let base = std::fs::canonicalize(base.path()).expect("a real path");
     let repo = base.join("pi-rs");
-    // Beside the repository, the way `core::worktree` keeps one: its `.git`
-    // names the main checkout's, which is what makes both one repository.
-    let made = base.join("pi-rs.worktrees").join("one");
+    // Under `.pi/worktrees` inside the repository, the way `core::worktree`
+    // keeps one: its `.git` names the main checkout's, making both one repo.
+    let made = repo.join(".pi").join("worktrees").join("one");
     let link = repo.join(".git").join("worktrees").join("one");
     std::fs::create_dir_all(&link).expect("a repository");
     std::fs::create_dir_all(&made).expect("the worktree made");
@@ -672,8 +672,8 @@ fn a_vanished_session_before_a_running_one_waits_for_it() {
     assert_eq!(tui.core.sessions.len(), 2);
 }
 
-// The bar answers what a session has finished, not what it's doing: a session
-// working out of sight is plain, and only an ended run wears a mark.
+// The bar shows when a background session is actively working and how its
+// finished run ended; an idle session stays plain.
 #[test]
 fn only_a_finished_session_wears_a_mark_in_the_bar() {
     let dir = tempfile::tempdir().expect("a checkout");
@@ -685,8 +685,8 @@ fn only_a_finished_session_wears_a_mark_in_the_bar() {
     let marks = |tui: &crate::tui::Tui| tui.ui.sessions.iter().map(|t| t.mark).collect::<Vec<_>>();
     assert_eq!(
         marks(&tui),
-        vec![crate::tui::Mark::Front, crate::tui::Mark::Plain],
-        "a session working out of sight is just a session"
+        vec![crate::tui::Mark::Front, crate::tui::Mark::Working],
+        "a session working out of sight wears the working mark"
     );
 
     tui.core.sessions.at_mut(1).end(true, false);

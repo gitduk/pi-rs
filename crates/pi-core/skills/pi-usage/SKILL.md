@@ -10,6 +10,8 @@ lists the flags.
 
 - A session: commands, keys, queues, `!` and `!!`:
   `skill(name: "pi-usage", file: "references/session.md")`.
+- Team collaboration: roles, `worktree`, `peers`, `tell`, and coordination discipline:
+  `skill(name: "pi-usage", file: "references/team.md")`.
 - Tools: built-ins, MCP, shell and background, scripts, questions, hooks,
   skills:
   `skill(name: "pi-usage", file: "references/tools.md")`.

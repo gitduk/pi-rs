@@ -1,7 +1,7 @@
 # Tools
 
 The built-in tools are `read`, `write`, `edit`, `glob`, `grep`, `bash`, `fetch`,
-`skill`, `subagent`, `models`, and `memory`.
+`skill`, `subagent`, `models`, `memory`, `peers`, and `tell`.
 MCP servers and scripts can add tools.
 
 ## Model catalog

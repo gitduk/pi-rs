@@ -548,16 +548,28 @@ impl Ui {
             .sessions
             .iter()
             .map(|session| {
+                let asking = session.mark == Mark::Asking;
+                let asking_style;
                 let style = match session.mark {
                     // The one you are in reads as the current thing.
                     Mark::Front => &theme.heading,
+                    Mark::Asking => {
+                        asking_style = theme.status.warn.lit();
+                        &asking_style
+                    }
+                    Mark::Working => &theme.emphasis,
                     // Settled sessions are their colour alone: a glyph would repeat
                     // what `Done`/`Failed` already say.
                     Mark::Done => &theme.status.ok,
                     Mark::Failed => &theme.status.err,
                     Mark::Plain => &theme.muted,
                 };
-                self.paint.span(style, session.name.clone())
+                let label = if asking {
+                    format!("? {}", session.name)
+                } else {
+                    session.name.clone()
+                };
+                self.paint.span(style, label)
             })
             .collect();
         let dots = self.paint.span(&theme.muted, icons::ELLIPSIS);

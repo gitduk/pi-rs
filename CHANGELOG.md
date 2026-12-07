@@ -11,6 +11,22 @@ Releases before 3.0.0 are recorded in the commit history, not here.
 
 ### Added
 
+- `/tell <target|all> <message>` lets the operator dispatch instructions directly
+  to teammates in the current repository without switching tabs; `/peers` opens
+  a human-facing overview of open tabs and repo peers; `/session stop [all]`
+  stops the active session or every running session at once.
+- Background sessions waiting on a human answer (`ask`) now mark their tab
+  (`?`, warning highlight) and peer metadata (`waiting`), and flash once in the
+  front bar when they block.
+- `tell` and `peers` now scope `@role` resolution and `master` election to the
+  calling repository (`main_root`) before falling back globally, add
+  `expect_reply: false` for one-way FYI/completion updates, and automatically
+  send a delivery-failure receipt back to a peer sender if the recipient run
+  stops or fails mid-turn.
+- `/session worktree [name ...]` opens or resumes sessions in isolated git
+  worktrees under `<repo>/.pi/worktrees/<name>`: named arguments set each session's
+  team role (`@name`, except when returning to the main checkout), while bare
+  `/session worktree` creates an unnamed `wt-<n>` worktree.
 - `/role` is written to the session file as it changes: the metadata diff
   skipped the field, so the role showed on the status line and `/resume` never
   learned it.
@@ -63,6 +79,27 @@ Releases before 3.0.0 are recorded in the commit history, not here.
 
 ### Changed
 
+- Completion menus stay unhighlighted until navigated, stepping (`ctrl+k`/`↑`,
+  `ctrl+j`/`↓`) fills the highlighted candidate directly into the editor (while
+  manual typing overwrites the filled suffix to re-filter, and `Backspace`/`Esc`
+  restores the pre-step draft), and `Enter` always submits exactly what is in
+  the editor.
+- Built-in slash subcommands no longer mix `--flag` syntax: `/model --refresh`
+  became `/model refresh`, and `/session --worktree` became `/session worktree`,
+  matching `/session close`, `/session stop`, and `/mcp restart`.
+- Team sessions now carry clearer context and status: a session's id and role
+  are noted to the model when assigned (via `--role`, `/session <name>`, or
+  `/role`), incoming `tell` notices show the sender's `@role` and preview on
+  screen without appending raw envelope JSON, `tell` is available at the `read`
+  tier so read-only reviewers can reply while subagents and one-shot runs no
+  longer receive `peers`/`tell`, the session bar distinguishes actively working
+  background tabs (`working`), and the default status line shows `@role` on
+  single-session windows when a role is set.
+- `/session coder reviewer` sets only each session's role rather than also
+  filling its title, preserving automatic session titles and avoiding repeated
+  names like `@coder coder` in `/resume`, while warning when a role is already
+  held by another live session.
+
 - The session bar numbers sessions that share one label — `coder`, `coder#2`,
   `coder#3` — instead of appending each one's title, which could repeat the
   label and leave the rows indistinguishable.
@@ -80,6 +117,12 @@ Releases before 3.0.0 are recorded in the commit history, not here.
   binds stay the same.
 
 ### Fixed
+
+- `tell` wakes idle sessions immediately instead of waiting for the one-second
+  background poll, switching tabs updates per-session terminal focus so the
+  previous tab does not stay marked focused, freshly opened sessions start with
+  `seen = 0` so they do not steal `master` before anyone speaks to them, and
+  `/role` changes no longer leak across sessions on restart.
 
 - A session's automatic title names the question rather than handing it back:
   the prompt now carries two worked examples, and a title that repeats the
@@ -100,6 +143,11 @@ Releases before 3.0.0 are recorded in the commit history, not here.
   the note the model reads, instead of quoting an empty `{}`.
 - The `pi-usage` files reference sends the model to `/edit` for where memory
   files are listed, instead of `/status`, which never listed them.
+
+### Removed
+
+- `/worktree` and `/worktree rm`: worktree creation and switching moved to
+  `/session worktree`, and worktree deletion is left to `git worktree`.
 
 ## 3.1.5 - 2026-12-02
 

@@ -15,8 +15,6 @@ fn core(session: Open, store: pi_store::session::Store, table: Arc<Table>) -> Co
         services: None,
         naming: false,
         surface: &[],
-        removals: Default::default(),
-        trees: None,
     }
 }
 

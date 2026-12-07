@@ -48,9 +48,14 @@ impl Editor {
 
     /// Replace the whole buffer, caret at the end. For accepting a completion.
     pub fn set_line(&mut self, line: &str) {
+        self.set_line_at(line, line.len());
+    }
+
+    /// Replace the whole buffer, clamping `cursor` onto a character boundary.
+    pub fn set_line_at(&mut self, line: &str, cursor: usize) {
         self.text.clear();
         self.text.push_str(line);
-        self.cursor = self.text.len();
+        self.cursor = ceil_boundary(&self.text, cursor.min(self.text.len()));
     }
 
     /// Lines recalled with Up, oldest first.

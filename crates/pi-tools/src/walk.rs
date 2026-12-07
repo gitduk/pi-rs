@@ -60,6 +60,7 @@ fn compile(
 /// only inside the workspace; an exclude set prunes whole subtrees at the walk.
 pub fn walker(ws: &Workspace, root: &Path, skip: Option<GlobSet>) -> ignore::WalkBuilder {
     let base = ws.root().to_path_buf();
+    let worktrees = base.join(".pi").join("worktrees");
     let mut b = ignore::WalkBuilder::new(root);
     let top = root.to_path_buf();
     b.hidden(false)
@@ -69,6 +70,7 @@ pub fn walker(ws: &Workspace, root: &Path, skip: Option<GlobSet>) -> ignore::Wal
         .require_git(false)
         .filter_entry(move |e| {
             e.file_name() != ".git"
+                && e.path() != worktrees
                 && skip
                     .as_ref()
                     .is_none_or(|s| !matches(s, e.path(), &top, Some(&base)))

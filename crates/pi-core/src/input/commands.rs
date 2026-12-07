@@ -10,7 +10,7 @@ use super::{Builtin, Intent};
 use pi_store::listing::{Listing, Row};
 use pi_store::session::ResumeChoice;
 
-mod arguments;
+pub mod arguments;
 pub(crate) mod context;
 pub use arguments::{Args, Input, Parameter, Sources, Subcommand, Values};
 
@@ -77,7 +77,9 @@ fn hand_on(word: &str, args: String) -> Intent {
 }
 
 const CLOSE_SESSION: &str = "close";
-const REFRESH_MODELS: &str = "--refresh";
+const STOP_SESSION: &str = "stop";
+const WORKTREE_SESSION: &str = "worktree";
+const REFRESH_MODELS: &str = "refresh";
 
 // Every built-in, once: help, completion and reading a line all come from
 // here, so a word landing in only one of them is a bug this table prevents.
@@ -101,37 +103,32 @@ pub(crate) const BUILTIN: &[Command] = &[
         |_, rest| Intent::Builtin(Builtin::Rewind(rest)),
     ),
     Command::builtin(
-        "/worktree",
-        Args::Subcommands {
-            commands: &[Subcommand {
-                word: "rm",
-                help: "remove one worktree, or all linked worktrees without a name",
-                args: Args::optional("name", Values::LinkedWorktrees),
-            }],
-            fallback: Some(Parameter {
-                name: "name",
-                required: false,
-                values: Values::Worktrees,
-            }),
-        },
-        "list this repository's worktrees, or work in one — rm removes one or all",
-        |_, rest| Intent::Builtin(Builtin::Worktree(rest)),
-    ),
-    Command::builtin(
         "/session",
         Args::Subcommands {
-            commands: &[Subcommand {
-                word: CLOSE_SESSION,
-                help: "close the current session, keeping its session on disk",
-                args: Args::None,
-            }],
+            commands: &[
+                Subcommand {
+                    word: CLOSE_SESSION,
+                    help: "close the current session, keeping its session on disk",
+                    args: Args::None,
+                },
+                Subcommand {
+                    word: STOP_SESSION,
+                    help: "stop the running turn here, or `all` running sessions",
+                    args: Args::optional("scope", Values::Fixed(|| vec!["all".into()])),
+                },
+                Subcommand {
+                    word: WORKTREE_SESSION,
+                    help: "open each session in its own git worktree (idempotent)",
+                    args: Args::optional("names", Values::Worktrees),
+                },
+            ],
             fallback: Some(Parameter {
                 name: "names",
                 required: false,
                 values: Values::Text,
             }),
         },
-        "open a session per name, each called and addressed by that name, or close the current one",
+        "open a session per name (or under `worktree`), close, or stop running sessions",
         |_, rest| {
             Intent::Builtin(match rest.as_str() {
                 CLOSE_SESSION => Builtin::CloseSession,
@@ -156,6 +153,18 @@ pub(crate) const BUILTIN: &[Command] = &[
         Args::optional("text", Values::Text),
         "say what part this session plays in a team, or drop it",
         |_, rest| Intent::Builtin(Builtin::Role(rest)),
+    ),
+    Command::builtin(
+        "/peers",
+        Args::None,
+        "show open sessions in this pi and peers in this repository",
+        |_, _| Intent::Builtin(Builtin::Peers),
+    ),
+    Command::builtin(
+        "/tell",
+        Args::required("target message", Values::Text),
+        "send a direct instruction to a teammate (@role, id, or all in this repo)",
+        |_, rest| Intent::Builtin(Builtin::Tell(rest)),
     ),
     Command::builtin(
         "/model",
@@ -383,15 +392,11 @@ pub struct EditChoice {
 pub struct Candidate {
     /// Shown in the list.
     pub show: String,
-    /// What the whole line becomes when this is accepted.
+    /// What the whole line becomes when this is filled into the editor.
     pub line: String,
     pub help: String,
-    pub accept: Acceptance,
-    /// Append a space when placing this completion in the input.
+    /// Append a space when accepting with Tab to continue into arguments.
     pub more: bool,
-    /// Taken only when picked; the line submitted as it stands runs what was
-    /// typed, which this would turn into something else.
-    pub picked_only: bool,
 }
 
 impl Candidate {
@@ -400,18 +405,9 @@ impl Candidate {
             show: label.to_owned(),
             line: format!("{head}{value}"),
             help: note.to_owned(),
-            accept: Acceptance::Run,
             more: false,
-            picked_only: false,
         }
     }
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Acceptance {
-    Run,
-    /// Complete this part of the input, then accept more arguments or a value.
-    Continue,
 }
 
 // The names among `choices` that `typed` begins and does not already finish,
@@ -573,9 +569,7 @@ fn tool_args(tool: &dyn tool::Tool, head: &str, typed: &str) -> Vec<Candidate> {
                 show: name.to_string(),
                 line: format!("{head}{key}={name}"),
                 help: String::new(),
-                accept: Acceptance::Continue,
                 more: false,
-                picked_only: true,
             })
             .collect();
     }
@@ -587,13 +581,11 @@ fn tool_args(tool: &dyn tool::Tool, head: &str, typed: &str) -> Vec<Candidate> {
         .map(|p| Candidate {
             show: format!("{}=", p.name),
             line: format!("{head}{}=", p.name),
-            accept: Acceptance::Continue,
             help: match p.required {
                 true => format!("required · {}", p.help),
                 false => format!("optional · {}", p.help),
             },
             more: false,
-            picked_only: true,
         })
         .collect()
 }
@@ -706,7 +698,6 @@ mod tests {
             ["commit", "code-review"]
         );
         assert_eq!(rows[0].line, "/skill name=commit");
-        assert!(rows.iter().all(|c| c.picked_only));
         assert!(offered("/skill name=commit", BUILTIN, &tools).is_empty());
         assert!(offered("/skill file=co", BUILTIN, &tools).is_empty());
     }
@@ -723,7 +714,7 @@ mod tests {
         let wechat = rows.iter().find(|c| c.line == "/wechat").unwrap();
         assert_eq!(wechat.show, "/wechat");
         assert_eq!(wechat.help, "[tool] Bridge this session");
-        assert!(wechat.more && wechat.picked_only);
+        assert!(wechat.more);
         for word in ["/edit", "/dotfiles"] {
             assert_eq!(rows.iter().filter(|c| c.line == word).count(), 1);
             assert!(
@@ -776,7 +767,6 @@ mod tests {
         assert_eq!(rows[0].show, "action=");
         assert_eq!(rows[0].line, "/wechat action=");
         assert!(rows[0].help.starts_with("required"));
-        assert!(rows[0].picked_only);
         let rows = offered("/wechat action=bridge te", BUILTIN, &tools);
         assert_eq!(rows.len(), 1);
         assert_eq!(rows[0].line, "/wechat action=bridge text=");

@@ -70,8 +70,8 @@ format to copy. To show the same facts in another shape, ask a script for the
 parts you want.
 
 `sessions` `flash` `model` `effort` `tier` `update` `spent` `state` `session`
-`workspace` `branch` `diff` `elapsed` `in_out` `speed` `cache` `cost` `ctx`
-`compacted` `queued`
+`role` `workspace` `branch` `diff` `elapsed` `in_out` `speed` `cache` `cost`
+`ctx` `compacted` `queued` `jobs` `services`
 
 - `workspace` shows the workspace directory's name.
 - `branch` shows the branch the workspace is on; `diff` shows the lines it has
@@ -138,9 +138,9 @@ A script item carries exactly one of `command` or `name`.
     `cost`, `ctx` as `[used, window]`, `context_window`, `speed`, `compacted`,
     `queued`, `retry` (`attempt`, `wait` in seconds), and `outcome`
     (`ok`, `stopped` or `failed`) once a run ends;
-  - `sessions` — every open session on the bar: `name` — its branch, else its
-    directory name, disambiguated by `·<name>` or `#2` when sessions share one —
-    and `mark` (`front`, `done`, `failed`, `plain`);
+  - `sessions` — every open session on the bar: `name` — its role, else its
+    branch or directory name, disambiguated by `#2` when sessions share one —
+    and `mark` (`front`, `working`, `asking`, `done`, `failed`, `plain`);
   - `jobs` — background executions: `running`, `back` (ended with results
     waiting), `stopped`, `exited`;
   - `workspace` is the workspace directory's name, omitted when the path has no name.

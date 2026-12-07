@@ -15,38 +15,38 @@ use ::execution::channel::Outcome;
 use pi_core::driver::Origin;
 #[cfg(test)]
 pub(super) use pi_core::execution::Done;
-use pi_core::execution::{self, Change, Output, Request, RunResult};
-pub(super) use pi_core::execution::{Fetched, Kind, RemovedWorktrees, Started};
+use pi_core::execution::{self, Output, Request, RunResult};
+pub(super) use pi_core::execution::{Fetched, Kind, Started, Told};
 
 // Where off-loop work reports back: one channel per kind of result.
 pub(super) struct Replies {
     pub fetched: UnboundedSender<Fetched>,
     pub started: UnboundedSender<Started>,
-    pub removed: UnboundedSender<RemovedWorktrees>,
+    pub told: UnboundedSender<Told>,
 }
 
 // The receiving halves of [`Replies`]; the loop reads them.
 pub(super) struct RepliesIn {
     pub fetched: UnboundedReceiver<Fetched>,
     pub started: UnboundedReceiver<Started>,
-    pub removed: UnboundedReceiver<RemovedWorktrees>,
+    pub told: UnboundedReceiver<Told>,
 }
 
 impl Replies {
     pub(super) fn channels() -> (Self, RepliesIn) {
         let (fetched, fetched_rx) = tokio::sync::mpsc::unbounded_channel();
         let (started, started_rx) = tokio::sync::mpsc::unbounded_channel();
-        let (removed, removed_rx) = tokio::sync::mpsc::unbounded_channel();
+        let (told, told_rx) = tokio::sync::mpsc::unbounded_channel();
         (
             Self {
                 fetched,
                 started,
-                removed,
+                told,
             },
             RepliesIn {
                 fetched: fetched_rx,
                 started: started_rx,
-                removed: removed_rx,
+                told: told_rx,
             },
         )
     }
@@ -177,7 +177,12 @@ impl Tui {
         }
         self.drivers.link(request, started.message.id().clone());
         let session = &self.core.sessions[at];
-        let view = super::view::opened(&mut self.views, session, &self.ui.paint);
+        let view = super::view::opened(
+            &mut self.views,
+            session,
+            &self.ui.paint,
+            self.ui.show_thinking,
+        );
         view.queued = session.queue().clone();
         view.surface.scrollback.bind_prompt(started.input);
         let input_chars = started
@@ -207,7 +212,12 @@ impl Tui {
         };
         let session = self.core.sessions.at_mut(at);
         self.drivers.observe_for(token, session.ctx(), &event);
-        let view = super::view::opened(&mut self.views, session, &self.ui.paint);
+        let view = super::view::opened(
+            &mut self.views,
+            session,
+            &self.ui.paint,
+            self.ui.show_thinking,
+        );
         self.ui.render_event(session, view, event);
     }
 
@@ -218,7 +228,12 @@ impl Tui {
             Event::Started(started) => {
                 if let Some(at) = self.core.position_of(started.request.session) {
                     let session = &self.core.sessions[at];
-                    let view = super::view::opened(&mut self.views, session, &self.ui.paint);
+                    let view = super::view::opened(
+                        &mut self.views,
+                        session,
+                        &self.ui.paint,
+                        self.ui.show_thinking,
+                    );
                     if let Some(LogEntry::Ask { ask, .. }) = started
                         .entries
                         .iter()
@@ -294,71 +309,25 @@ impl Tui {
         self.present(started);
     }
 
-    // Removes checkouts off the loop: a big one takes seconds on the disk,
-    // and the screen keeps drawing meanwhile.
-    pub(super) fn start_removal(
+    pub(super) fn start_tell(
         &mut self,
-        removal: pi_core::input::Removal,
+        plan: pi_core::core::tell::TellPlan,
         request: Request,
-        removed: &UnboundedSender<RemovedWorktrees>,
+        told: &UnboundedSender<Told>,
     ) {
-        let names: Vec<&str> = removal
-            .targets
-            .iter()
-            .map(|target| target.name.as_str())
-            .collect();
-        if !names.is_empty() {
-            self.ui.flash(format!("removing {}…", names.join(", ")));
-        }
-        let store = self.core.store.clone();
-        let executions = self.core.executions.clone();
-        let removed = removed.clone();
+        let told = told.clone();
         tokio::spawn(async move {
-            let done = execution::remove_worktrees(request, removal, store, executions).await;
-            let _ = removed.send(done);
+            let _ = told.send(execution::deliver_tell(request, plan).await);
         });
     }
 
-    // A removal came home: close the sessions that worked in its checkouts, say
-    // what went, and drop the cached list that still names them.
-    pub(super) fn land_removal(&mut self, done: RemovedWorktrees) {
-        let RemovedWorktrees {
-            request,
-            removal,
-            results,
-        } = done;
-        let mut said = removal.refused.clone();
-        for result in results {
-            match result {
-                Ok(gone) => {
-                    if removal.all {
-                        said.push(format!("{} removed", gone.name));
-                    }
-                    let line = self.core.settle_removal(gone);
-                    if !line.is_empty() {
-                        said.push(line);
-                    }
-                }
-                Err(why) => said.push(why),
-            }
-        }
-        for target in &removal.targets {
-            self.core.release_removal(&target.name);
-        }
-        if removal.switched {
-            self.adopt_change(Change::Session);
-        }
-        self.adopt_change(Change::Worktrees);
-        // Said on the session in front: the session the request came from may be
-        // one of the checkouts that just went.
-        self.complete(
-            Request {
-                session: self.core.session().token(),
-                ..request
-            },
-            Output::Notice(pi_core::input::notice(said)),
-            Outcome::Done,
-        );
+    pub(super) fn land_told(&mut self, told: Told) {
+        let Told { request, result } = told;
+        let (output, outcome) = match result {
+            Ok(summary) => (Output::Notice(summary), Outcome::Done),
+            Err(why) => (Output::Notice(String::new()), Outcome::Failed(why)),
+        };
+        self.complete(request, output, outcome);
     }
 
     // Asks an MCP server for a prompt's text off the loop: a slow server

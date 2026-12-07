@@ -36,6 +36,7 @@ impl Returned {
 impl Core {
     /// Restore ownership and persist state without consulting the selected session.
     pub fn settle_execution(&mut self, done: Done) -> Settlement {
+        let peer_sender = self.runtime.peer_senders.remove(&done.request.id);
         let Some(at) = self.position_of(done.request.session) else {
             return Settlement::Removed(done.completion());
         };
@@ -97,6 +98,49 @@ impl Core {
             }
             Ended::Failed(why) => {
                 tracing::warn!(target:"pi::session",request=request.id,session=request.session,%why,"execution failed")
+            }
+        }
+        if let Some((source, event)) = peer_sender
+            && self.services.is_some()
+            && !self.runtime.closing
+            && matches!(ended, Ended::Failed(_) | Ended::Stopped)
+        {
+            let my_id = self.sessions[at].id().to_string();
+            if source != my_id
+                && let Ok(handle) = tokio::runtime::Handle::try_current()
+            {
+                let who = match self.sessions[at].role() {
+                    Some(role) => format!("@{role} ({my_id})"),
+                    None => my_id.clone(),
+                };
+                let notice = match &ended {
+                    Ended::Stopped => {
+                        format!("{who} was stopped before finishing event `{event}`")
+                    }
+                    Ended::Failed(why) => {
+                        format!("{who} failed before finishing event `{event}`: {why}")
+                    }
+                    _ => unreachable!(),
+                };
+                handle.spawn(async move {
+                    if let Err(why) = crate::driver::services::tell(
+                        &source,
+                        &notice,
+                        &my_id,
+                        "delivery failure",
+                        Some(&event),
+                    )
+                    .await
+                    {
+                        tracing::warn!(
+                            target: "pi::session",
+                            %source,
+                            %event,
+                            %why,
+                            "delivery failure notice failed"
+                        );
+                    }
+                });
             }
         }
         Settlement::Returned(Returned {

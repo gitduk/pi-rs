@@ -337,8 +337,8 @@ pub(super) fn front_view<'a>(views: &'a mut Views, session: &Session) -> &'a mut
     view
 }
 
-// Drops screens for sessions that are gone. `/worktree` can remove a session
-// without telling the surface, so this reads the session list instead.
+// Drops screens for sessions that are gone. External checkout removal can
+// close a session without telling the surface, so this reads the list.
 pub(super) fn prune_views(core: &Core, views: &mut Views) -> Vec<Request> {
     let mut cancelled = Vec::new();
     views.retain(|token, view| {
@@ -416,12 +416,24 @@ pub(super) fn tail_of(session: &agent::session::Session) -> Option<EntryId> {
     session.entries().last().map(|e| e.id())
 }
 
-// The screen for an undrawn session, with the opening banner: a rebuild
-// replaces an undrawn screen, so any earlier row into it would be lost.
-pub(super) fn opened<'a>(views: &'a mut Views, session: &Session, paint: &Paint) -> &'a mut View {
+// The screen for an undrawn session — its rebuilt transcript when entries
+// exist, otherwise the opening banner — so background news never preempts history.
+pub(super) fn opened<'a>(
+    views: &'a mut Views,
+    session: &Session,
+    paint: &Paint,
+    show_thinking: bool,
+) -> &'a mut View {
     let view = view_at(views, session.token());
     if !view.drawn {
-        *view = View::opening(session.resolved(), paint);
+        *view = match session.session().filter(|s| !s.is_empty()) {
+            Some(chat) => View {
+                drawn: true,
+                surface: Surface::from(chat, paint, show_thinking, session.root()),
+                ..View::default()
+            },
+            None => View::opening(session.resolved(), paint),
+        };
     }
     view
 }

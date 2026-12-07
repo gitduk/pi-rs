@@ -508,12 +508,9 @@ impl Ui {
         };
         let picked = self.list.highlighted(&menu);
         let table = self.menu_table(&menu, picked, regions.menu.width as usize);
-        // The picked row on the input's band, the menu's width: a bar the eye
-        // finds at once, where a mark in its text alone was not enough. Only
-        // a row enter takes wears it; one session alone takes shows by its name.
-        let moved = self.list.picked.is_some();
-        let cursor = (menu.get(picked))
-            .filter(|e| e.taken_by_enter(moved))
+        // The picked row wears the input band and `menu.selected` only once
+        // the user has stepped onto it (or on a question/search picker).
+        let cursor = picked
             .and_then(|_| self.paint.band(&self.paint.theme.prompt.panel.input))
             .map(|band| band.patch(self.rat_style(&self.paint.theme.menu.selected)))
             .unwrap_or_default();
@@ -617,15 +614,14 @@ impl Ui {
                 // screen or a changed list left past the end.
                 let room = list.height as usize;
                 let padding = MENU_PADDING.min(room / 2);
+                let focus = picked.unwrap_or_else(|| self.list.anchor(&menu));
                 let top = self
                     .list
                     .top
-                    .min(picked.saturating_sub(padding))
-                    .max((picked + padding + 1).saturating_sub(room))
+                    .min(focus.saturating_sub(padding))
+                    .max((focus + padding + 1).saturating_sub(room))
                     .min(menu.len().saturating_sub(room));
-                let mut state = TableState::default()
-                    .with_offset(top)
-                    .with_selected(Some(picked));
+                let mut state = TableState::default().with_offset(top).with_selected(picked);
                 frame.render_stateful_widget(table.row_highlight_style(cursor), list, &mut state);
                 self.list.top = state.offset();
             }

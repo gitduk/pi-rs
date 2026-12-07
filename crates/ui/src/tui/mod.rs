@@ -197,9 +197,13 @@ pub struct Tui {
     hold: Hold,
     drivers: Drivers,
     file_opens: tokio::task::JoinSet<term::FileOpen>,
-    // What the session's meta says about the person's attention; compared
-    // against the screen's, so a file is rewritten only when it moves.
-    reported_focus: bool,
+    // Which session's meta last wrote focus and with what value, so switching
+    // sessions or toggling focus clears the previous session and writes only on change.
+    reported_focus: Option<(String, bool)>,
+    // Background sessions already flashed as waiting on an answer.
+    alerted_asking: std::collections::HashSet<u64>,
+    // Session ids currently reported as waiting in peer metadata.
+    reported_waiting: std::collections::HashSet<String>,
 }
 
 impl Tui {
@@ -242,12 +246,7 @@ impl Tui {
         // Every session, not just the front: a restart carries them all over.
         let mut views = Views::new();
         for session in core.sessions.all() {
-            let view = view::opened(&mut views, session, &ui.paint);
-            // A resumed session shows its transcript from the start: the whole
-            // screen is rebuildable now, so there is no reason to hide it.
-            if let Some(chat) = session.session().filter(|s| !s.is_empty()) {
-                ui.rebuild(view, chat, session.root());
-            }
+            view::opened(&mut views, session, &ui.paint, ui.show_thinking);
         }
         let (events, hold) = reader();
         let mut tui = Self {
@@ -258,7 +257,9 @@ impl Tui {
             hold,
             drivers,
             file_opens: tokio::task::JoinSet::new(),
-            reported_focus: false,
+            reported_focus: None,
+            alerted_asking: std::collections::HashSet::new(),
+            reported_waiting: std::collections::HashSet::new(),
         };
         if let Some(line) = last {
             tui.restarted(&line);
@@ -276,7 +277,12 @@ impl Tui {
     fn restarted(&mut self, line: &(String, String)) {
         let (said, note) = line;
         let session = self.core.session_mut();
-        let view = view::opened(&mut self.views, session, &self.ui.paint);
+        let view = view::opened(
+            &mut self.views,
+            session,
+            &self.ui.paint,
+            self.ui.show_thinking,
+        );
         self.ui.say_notice_kept(session, view, said);
         self.ui.say_note(session, view, note);
     }
@@ -305,22 +311,36 @@ impl Tui {
             hold: Hold::default(),
             drivers: Drivers::default(),
             file_opens: tokio::task::JoinSet::new(),
-            reported_focus: false,
+            reported_focus: None,
+            alerted_asking: std::collections::HashSet::new(),
+            reported_waiting: std::collections::HashSet::new(),
         }
     }
 
     // The session's meta carries where the person is looking and when they
-    // last spoke, which is how `peers` picks a master. Written only on change.
+    // last spoke, which is how `peers` picks a master. Written only on change,
+    // clearing the previous front session whenever the user switches tabs.
     fn report_focus(&mut self) {
-        if self.ui.focused == self.reported_focus {
+        let session = self.core.session().id();
+        let focused = self.ui.focused;
+        if self
+            .reported_focus
+            .as_ref()
+            .is_some_and(|(id, was)| id == session && *was == focused)
+        {
             return;
         }
-        self.reported_focus = self.ui.focused;
         let Some(services) = &self.core.services else {
             return;
         };
-        let session = self.core.session().id().to_string();
-        services.set_focus(&session, self.ui.focused);
+        if let Some((prev_id, true)) = &self.reported_focus
+            && prev_id != session
+        {
+            services.set_focus(prev_id, false);
+        }
+        let session = session.to_string();
+        services.set_focus(&session, focused);
+        self.reported_focus = Some((session, focused));
     }
 
     fn touch(&self) {
@@ -391,9 +411,25 @@ impl Tui {
         // recalled line instead of the one being typed.
         self.follow_recall();
         self.adopt_view();
-        // A newly opened session has no banner yet. Nothing reads the screen
-        // here — the events below ask for it again, in their own session.
-        view::opened(&mut self.views, self.core.session(), &self.ui.paint);
+        // A newly opened session has no banner yet; a resumed background one has
+        // transcript entries that were never drawn while another session stood in front.
+        let view = front_view(&mut self.views, self.core.session());
+        if !view.drawn
+            && self
+                .core
+                .session()
+                .session()
+                .is_some_and(|session| !session.is_empty())
+        {
+            self.rebuild_front();
+        } else {
+            view::opened(
+                &mut self.views,
+                self.core.session(),
+                &self.ui.paint,
+                self.ui.show_thinking,
+            );
+        }
         // Esc asked the prompt back before the screen moved on and the run ended
         // out of sight: a rewind wants the screen, so it waited for it.
         if self.core.session_mut().take_ended() == Some(true)
@@ -584,18 +620,38 @@ impl Tui {
         let current = self.core.sessions.front();
         let now = std::time::Instant::now();
         let fresh = |seen_at: std::time::Instant| now.saturating_duration_since(seen_at) < LOOKED;
+        let executions = self.drivers.background();
+        let services = self.drivers.services();
         let mut stale_branches = false;
+        let mut newly_asking: Vec<String> = Vec::new();
         let entries: Vec<(Mark, String)> = self
             .core
             .sessions
             .iter()
             .enumerate()
             .map(|(at, session)| {
-                // In front is in front, whatever it is doing: the run row above
-                // already says whether this one is working.
-                let mark = if at == current {
-                    Mark::Front
+                let token = session.token();
+                let is_asking =
+                    executions.has_questions_for(session.root(), session.ctx().session());
+                let sid = session.id();
+                let waiting_changed = if is_asking {
+                    !self.reported_waiting.contains(sid)
+                        && self.reported_waiting.insert(sid.to_string())
                 } else {
+                    self.reported_waiting.remove(sid)
+                };
+                if waiting_changed {
+                    services.set_waiting(sid, is_asking);
+                }
+                // In front is in front, whatever it is doing: the run row above
+                // already says whether this one is working or asking.
+                let mark = if at == current {
+                    self.alerted_asking.remove(&token);
+                    Mark::Front
+                } else if is_asking {
+                    Mark::Asking
+                } else {
+                    self.alerted_asking.remove(&token);
                     match session.run() {
                         // A driven session between rounds: it has not finished.
                         Run::Ended { ok: true, .. } if self.drivers.holds_for(session.ctx()) => {
@@ -603,7 +659,8 @@ impl Tui {
                         }
                         Run::Ended { ok: true, .. } => Mark::Done,
                         Run::Ended { ok: false, .. } => Mark::Failed,
-                        Run::Running { .. } | Run::Idle => Mark::Plain,
+                        Run::Running { .. } => Mark::Working,
+                        Run::Idle => Mark::Plain,
                     }
                 };
                 let root = session.root();
@@ -633,9 +690,20 @@ impl Tui {
                     Some(role) => role,
                     None => branch.unwrap_or_else(|| session_name(session)),
                 };
+                if at != current && is_asking && self.alerted_asking.insert(token) {
+                    newly_asking.push(base.clone());
+                }
                 (mark, base)
             })
             .collect();
+        if !self.alerted_asking.is_empty() {
+            self.alerted_asking
+                .retain(|t| self.core.sessions.iter().any(|s| s.token() == *t));
+        }
+        if !self.reported_waiting.is_empty() {
+            self.reported_waiting
+                .retain(|id| self.core.sessions.iter().any(|s| s.id() == id));
+        }
         if stale_branches {
             self.ui
                 .branch_seen
@@ -643,26 +711,33 @@ impl Tui {
         }
         let any_dup =
             (0..entries.len()).any(|i| entries[i + 1..].iter().any(|(_, b)| *b == entries[i].1));
-        if !any_dup {
-            self.ui.sessions = entries
+        self.ui.sessions = if !any_dup {
+            entries
                 .into_iter()
                 .map(|(mark, name)| SessionMark { mark, name })
-                .collect();
-            return;
+                .collect()
+        } else {
+            // One label can stand for several sessions: the first keeps it, the
+            // rest take a count, in session order.
+            let mut seen: std::collections::HashMap<String, usize> =
+                std::collections::HashMap::with_capacity(entries.len());
+            entries
+                .into_iter()
+                .map(|(mark, base)| {
+                    let n = seen.entry(base.clone()).or_default();
+                    *n += 1;
+                    let name = if *n == 1 { base } else { format!("{base}#{n}") };
+                    SessionMark { mark, name }
+                })
+                .collect()
+        };
+        if !newly_asking.is_empty() {
+            let verb = if newly_asking.len() == 1 { "is" } else { "are" };
+            self.notice(format!(
+                "{} {verb} waiting for an answer",
+                newly_asking.join(", ")
+            ));
         }
-        // One label can stand for several sessions: the first keeps it, the
-        // rest take a count, in session order.
-        let mut seen: std::collections::HashMap<String, usize> =
-            std::collections::HashMap::with_capacity(entries.len());
-        self.ui.sessions = entries
-            .into_iter()
-            .map(|(mark, base)| {
-                let n = seen.entry(base.clone()).or_default();
-                *n += 1;
-                let name = if *n == 1 { base } else { format!("{base}#{n}") };
-                SessionMark { mark, name }
-            })
-            .collect();
     }
 
     // Drops idle background sessions whose workspace was deleted outside pi (a
@@ -726,6 +801,7 @@ impl Tui {
             &mut self.views,
             &self.core.sessions[session],
             &self.ui.paint,
+            self.ui.show_thinking,
         );
         self.ui.say(view, what);
     }
@@ -842,6 +918,7 @@ impl Tui {
             &mut self.views,
             &self.core.sessions[session],
             &self.ui.paint,
+            self.ui.show_thinking,
         );
         self.ui.say_notice(view, text);
     }
@@ -979,12 +1056,16 @@ impl Tui {
                 self.reload_statusline();
                 self.save_shown();
             }
+            // Taken down first, or `refresh_sessions` and `sync_questions` see stale asks.
+            let answered = std::mem::take(&mut self.ui.answered);
+            if !answered.is_empty() {
+                let executions = self.drivers.background();
+                for question in answered {
+                    executions.answer(question, None);
+                }
+            }
             self.refresh_sessions();
             let executions = self.drivers.background();
-            // Taken down first, or the copy would put them back up.
-            for question in std::mem::take(&mut self.ui.answered) {
-                executions.answer(question, None);
-            }
             self.ui.sync_questions(executions.questions_for(
                 self.core.session().root(),
                 self.core.session().ctx().session(),
@@ -1067,8 +1148,8 @@ impl Tui {
                         self.land_fetched(fetched);
                         Wake::Nothing
                     }
-                    Some(removed) = inb.removed.recv() => {
-                        self.land_removal(removed);
+                    Some(told) = inb.told.recv() => {
+                        self.land_told(told);
                         Wake::Nothing
                     }
                     Some((key, said)) = self.ui.scripts.rx.as_mut().unwrap().recv() => {

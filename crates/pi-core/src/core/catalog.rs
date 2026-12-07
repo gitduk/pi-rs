@@ -605,8 +605,6 @@ max_output_tokens = 2048
             executions: None,
             services: None,
             naming: false,
-            removals: Default::default(),
-            trees: None,
             surface: &[],
         };
         core.try_reload().unwrap();

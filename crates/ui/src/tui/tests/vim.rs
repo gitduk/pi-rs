@@ -73,18 +73,18 @@ fn mv_browses_every_sibling_as_a_single_path_and_completes_the_selection() {
     assert_eq!(menu.first().unwrap().show(), "../z/");
     assert_eq!(menu.last().unwrap().show(), "../a long directory/");
     assert!(menu.iter().all(|entry| entry.help().is_empty()));
-    assert!(!menu.last().unwrap().taken_by_enter(false));
+    assert!(ui.highlighted().is_none());
 
     let area = ratatui::layout::Rect::new(0, 0, 80, 1);
     let mut buffer = ratatui::buffer::Buffer::empty(area);
-    ui.menu_table(&menu[menu.len() - 1..], 0, 80)
+    ui.menu_table(&menu[menu.len() - 1..], Some(0), 80)
         .render(area, &mut buffer);
     let row: String = (0..80).map(|x| buffer[(x, 0)].symbol()).collect();
     assert_eq!(row.trim(), "../a long directory/");
 
     ui.flush(&session, &mut view);
     assert!(ui.list.top > 0, "the first choice is near the input");
-    for _ in 1..menu.len() {
+    for _ in 0..menu.len() {
         ui.step_menu(Action::MenuPrevious);
     }
     ui.flush(&session, &mut view);
@@ -98,16 +98,23 @@ fn mv_browses_every_sibling_as_a_single_path_and_completes_the_selection() {
     assert!(matches!(intent, Asked::Own(Deed::Nothing)));
     assert_eq!(ui.editor.text(), "/mv ../z/");
 
-    // A directory name with spaces replaces the argument as a whole.
+    // A directory name with spaces replaces the argument as a whole on Tab,
+    // while Enter submits what is currently in the editor.
     ui.editor.set_line("/mv ../a long");
-    let key = crate::tui::TermEvent::Key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+    let key = crate::tui::TermEvent::Key(KeyEvent::new(KeyCode::Tab, KeyModifiers::NONE));
     let intent = ui.key(&session, &mut view, key, false);
     assert!(matches!(intent, Asked::Own(Deed::Nothing)));
     assert_eq!(ui.editor.text(), "/mv ../a long directory/");
+    let key = crate::tui::TermEvent::Key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+    let intent = ui.key(&session, &mut view, key, false);
+    assert!(matches!(
+        intent,
+        Asked::Core(Intent::Builtin(Builtin::Mv(dir))) if dir == "../a long directory/"
+    ));
 }
 
-// The @ completion rides the same menu: Session lands the path, Enter lands
-// it and stays — the prompt is not sent until the user says so.
+// Tab completes the @ token onto the line, while Enter always submits the
+// current editor buffer as typed.
 #[test]
 fn an_at_token_completes_by_session_and_stays_on_enter() {
     use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
@@ -130,14 +137,15 @@ fn an_at_token_completes_by_session_and_stays_on_enter() {
     ui.key(&session, &mut view, key(KeyCode::Tab), false);
     assert_eq!(ui.editor.text(), "in @probe_dir/");
 
-    // Enter with the list open applies the path instead of sending.
+    // Enter always sends the current editor line.
     ui.editor.set_line("look at @at_pro");
     let intent = ui.key(&session, &mut view, key(KeyCode::Enter), false);
-    assert_eq!(ui.editor.text(), "look at @at_probe.rs ");
-    assert!(matches!(intent, Asked::Own(Deed::Nothing)));
+    assert!(matches!(
+        intent,
+        Asked::Core(Intent::Prompt(text)) if text == "look at @at_pro"
+    ));
 
-    // A changed query re-anchors the highlight on the best row: the
-    // stale index sat on the worse of the two matches above.
+    // A changed query clears the highlight on completion menus.
     ui.editor.set_line("look at @at_probe");
     ui.list.picked = Some(0);
     ui.key(&session, &mut view, key(KeyCode::Tab), false);
@@ -161,7 +169,7 @@ fn path_completions_show_each_full_path_once() {
     assert!(menu.iter().all(|entry| entry.help().is_empty()));
     let area = ratatui::layout::Rect::new(0, 0, 80, 2);
     let mut buffer = ratatui::buffer::Buffer::empty(area);
-    ui.menu_table(&menu, 1, 80).render(area, &mut buffer);
+    ui.menu_table(&menu, Some(1), 80).render(area, &mut buffer);
     let rows: Vec<String> = (0..2)
         .map(|y| {
             (0..80)

@@ -1,34 +1,62 @@
 //! Parallel checkouts of one repository, and moving the session between them.
 //!
-//! A worktree lives at `<repo>.worktrees/<name>`, beside the repository, on
-//! a branch of the same name — one word names the directory, branch and arg.
-
-use super::Core;
-use crate::input::{Removal, Step, Target, refused};
-use pi_store::listing::{Listing, Row};
+//! A worktree lives at `<repo>/.pi/worktrees/<name>`, inside the repository's
+//! `.pi` directory, on a branch of the same name — one word names the
+//! directory, branch and arg.
 
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
 use anyhow::{Result, bail};
 
-/// What the directory holding the worktrees adds to the repository's name.
-const SUFFIX: &str = ".worktrees";
+/// Inside the repository's `.pi` directory; git-excluded via `.git/info/exclude`
+/// and skipped by workspace walks so sibling checkouts are never searched or
+/// committed as part of the main one.
+fn home(root: &Path) -> PathBuf {
+    root.join(".pi").join("worktrees")
+}
 
-/// Beside the repository, never inside: nested, a checkout is searched,
-/// written and `git add`ed as part of the main one.
-fn home(root: &Path) -> Result<PathBuf> {
-    let (Some(parent), Some(name)) = (root.parent(), root.file_name()) else {
-        bail!("{} has no parent to keep worktrees beside", root.display());
+/// Ensure `.pi/worktrees/` is ignored by git in `root` without touching tracked `.gitignore`.
+fn ensure_excluded(root: &Path) {
+    let Some(gitdir) = git_dir(root) else {
+        return;
     };
-    Ok(parent.join(format!("{}{SUFFIX}", name.to_string_lossy())))
+    let info = gitdir.join("info");
+    let exclude = info.join("exclude");
+    let current = match std::fs::read_to_string(&exclude) {
+        Ok(text) => text,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => String::new(),
+        Err(_) => return,
+    };
+    if current.lines().any(|line| {
+        matches!(
+            line.trim(),
+            ".pi/worktrees" | ".pi/worktrees/" | "/.pi/worktrees" | "/.pi/worktrees/"
+        )
+    }) {
+        return;
+    }
+    if let Ok(out) = git(root, &["check-ignore", "-q", ".pi/worktrees"])
+        && out.status.success()
+    {
+        return;
+    }
+    if std::fs::create_dir_all(&info).is_err() {
+        return;
+    }
+    let mut updated = current;
+    if !updated.is_empty() && !updated.ends_with('\n') {
+        updated.push('\n');
+    }
+    updated.push_str("/.pi/worktrees/\n");
+    let _ = std::fs::write(exclude, updated);
 }
 
 /// One checkout of the repository.
 #[derive(Debug, Clone)]
 pub struct Tree {
     pub path: PathBuf,
-    /// What `/worktree` takes to reach it: the path under `home`, or the
+    /// What `/session worktree` takes to reach it: the path under `home`, or the
     /// directory name for the main checkout, which lives outside it.
     pub name: String,
     /// None when the checkout is on a detached HEAD.
@@ -161,10 +189,7 @@ pub fn list(dir: &Path) -> Result<Vec<Tree>> {
 // Under `home` the name is the path below it (`feat/one`); any other
 // checkout, main or made elsewhere, answers to its directory name.
 fn name_of(path: &Path, root: &Path, main: bool) -> String {
-    if !main
-        && let Ok(home) = home(root)
-        && let Ok(rel) = path.strip_prefix(home)
-    {
+    if !main && let Ok(rel) = path.strip_prefix(home(root)) {
         return rel.display().to_string();
     }
     path.file_name()
@@ -219,10 +244,29 @@ pub fn git_dir(root: &Path) -> Option<std::path::PathBuf> {
     }
     let link = std::fs::read_to_string(&dot).ok()?;
     let named = link.trim().strip_prefix("gitdir: ")?;
-    let gitdir = root.join(named);
+    let gitdir = normalize_path(&root.join(named));
     let worktrees = gitdir.parent()?;
     let main = worktrees.parent()?;
     (worktrees.ends_with("worktrees") && main.ends_with(".git")).then_some(gitdir)
+}
+
+fn normalize_path(path: &Path) -> PathBuf {
+    use std::path::Component;
+    let mut out = PathBuf::new();
+    for comp in path.components() {
+        match comp {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                if matches!(out.components().next_back(), Some(Component::Normal(_))) {
+                    out.pop();
+                } else if !out.has_root() {
+                    out.push(comp);
+                }
+            }
+            other => out.push(other),
+        }
+    }
+    out
 }
 
 /// The main checkout of the repository holding `dir`, or `dir` outside one.
@@ -269,7 +313,8 @@ pub fn enter(dir: &Path, name: &str) -> Result<Tree> {
         Some(main) => main.path.clone(),
         None => bail!("not a git repository"),
     };
-    let path = home(&root)?.join(name);
+    ensure_excluded(&root);
+    let path = home(&root).join(name);
     let target = path.to_string_lossy().into_owned();
     // An existing branch is checked out rather than re-created: `-b` on one
     // that exists fails, and asking twice means the same feature both times.
@@ -302,425 +347,32 @@ pub fn enter(dir: &Path, name: &str) -> Result<Tree> {
     Ok(found)
 }
 
-/// One checkout a removal takes, by the name `/worktree` gives it.
-impl Target {
-    fn of(tree: &Tree) -> Self {
-        Self {
-            name: tree.name.clone(),
-            path: tree.path.clone(),
-        }
-    }
-}
-
-/// What removing a checkout took, for the caller's receipt.
-#[derive(Debug)]
-pub struct Removed {
-    /// Where the checkout was, so the caller can sweep what was recorded
-    /// under it.
-    pub path: PathBuf,
-    /// The branch deleted with it, None when the checkout was detached or the
-    /// branch was already gone.
-    pub branch: Option<String>,
-    /// A step that came up short, for the receipt — a branch the deletion
-    /// left behind and why.
-    pub note: Option<String>,
-}
-
-/// Remove the checkout `name` refers to, and its branch once merged;
-/// unmerged, the branch stays and the receipt says so.
-///
-/// A dirty checkout's refusal from git is passed through, not forced.
-pub fn remove(dir: &Path, name: &str) -> Result<Removed> {
-    let (trees, at) = named(dir, name)?;
-    let name = &trees[at].name;
-    let tree = &trees[at];
-    if tree.main {
-        bail!("`{name}` is the main checkout — it cannot be removed");
-    }
-    // From inside the checkout this session is in, removal would leave a live
-    // run standing in a directory that just went.
-    if let Some(here) = holding(&trees, dir)
-        && here.path == tree.path
-    {
-        bail!("`{name}` is where this session is — /worktree out of it first");
-    }
-    // Git answers from the repository, not from whichever checkout asked.
-    let root = trees[0].path.clone();
-    let target = tree.path.to_string_lossy().into_owned();
-    let removed = git(&root, &["worktree", "remove", &target])?;
-    if !removed.status.success() {
-        bail!("{}", stderr_of(&removed));
-    }
-    // With the checkout gone the branch it held is free — unless it has no
-    // ref (an orphan with no commit yet), which leaves nothing to delete.
-    let mut branch = None;
-    let mut note = None;
-    if let Some(on) = &tree.branch
-        && branch_exists(&root, on)?
-    {
-        let dropped = git(&root, &["branch", "-d", on])?;
-        if dropped.status.success() {
-            branch = Some(on.clone());
-        } else {
-            note = Some(format!("branch {on} was left — {}", stderr_of(&dropped)));
-        }
-    }
-    if let Err(e) = clean_home(&root, Some(&tree.path)) {
-        let cleanup = format!("worktree directory cleanup failed: {e}");
-        note = Some(match note {
-            Some(note) => format!("{note}; {cleanup}"),
-            None => cleanup,
-        });
-    }
-    Ok(Removed {
-        path: tree.path.clone(),
-        branch,
-        note,
-    })
-}
-
-/// A checkout that went, and what was recorded under it.
-#[derive(Debug)]
-pub struct Gone {
-    pub name: String,
-    pub removed: Removed,
-    /// Session records dropped with the checkout.
-    pub sessions: usize,
-    /// Execution records dropped with it.
-    pub commands: usize,
-}
-
-/// Removes the checkouts `removal` names, off the loop: git and the disk take
-/// the time, not the screen. Sessions are left to the surface that lands this.
-pub(crate) fn remove_targets(
-    removal: &Removal,
-    store: &pi_store::session::Store,
-    executions: Option<&crate::driver::background::Table>,
-) -> Vec<Result<Gone, String>> {
-    let mut out = Vec::with_capacity(removal.targets.len());
-    for target in &removal.targets {
-        match remove(&removal.from, &target.name) {
-            Ok(removed) => {
-                let sessions = store.drop_under(&removed.path);
-                let commands = executions.map_or(0, |table| table.drop_under(&removed.path));
-                out.push(Ok(Gone {
-                    name: target.name.clone(),
-                    removed,
-                    sessions,
-                    commands,
-                }));
-            }
-            Err(e) => out.push(Err(format!("{}: {e}", target.name))),
-        }
-    }
-    if let Err(e) = clean_home(&removal.main, None) {
-        out.push(Err(format!("worktree directory cleanup failed: {e}")));
-    }
-    out
-}
-
-// Remove only empty directories: nested names can leave empty parents, while
-// unregistered files in the worktree directory must stay untouched.
-fn clean_home(root: &Path, removed: Option<&Path>) -> Result<()> {
-    let home = home(root)?;
-    if let Some(removed) = removed {
-        let mut parent = removed.parent();
-        while let Some(dir) = parent.filter(|dir| *dir != home && dir.starts_with(&home)) {
-            match std::fs::remove_dir(dir) {
-                Ok(()) => {}
-                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-                Err(e) if e.kind() == std::io::ErrorKind::DirectoryNotEmpty => break,
-                Err(e) => return Err(e.into()),
-            }
-            parent = dir.parent();
-        }
-    }
-    if list(root)?.iter().all(|tree| tree.main) {
-        match std::fs::remove_dir(&home) {
-            Ok(()) => {}
-            Err(e)
-                if matches!(
-                    e.kind(),
-                    std::io::ErrorKind::NotFound | std::io::ErrorKind::DirectoryNotEmpty
-                ) => {}
-            Err(e) => return Err(e.into()),
-        }
-    }
-    Ok(())
-}
-
-// The repository's trees, and which of them `name` means for removal.
-fn named(dir: &Path, name: &str) -> Result<(Vec<Tree>, usize)> {
-    let name = vetted(name)?;
+/// First unused `wt-<n>` worktree/branch name beside the repository.
+pub(crate) fn next_name(dir: &Path) -> Result<String> {
     let trees = list(dir)?;
-    // The main checkout answers to its directory name, and a linked tree may
-    // share it; removal means a linked one, so that one wins.
-    let Some(at) = trees
-        .iter()
-        .position(|t| !t.main && t.name == name)
-        .or_else(|| trees.iter().position(|t| t.name == name))
-    else {
-        bail!("`{name}` is not one of this repository's worktrees");
+    let Some(main) = trees.first() else {
+        bail!("not a git repository");
     };
-    Ok((trees, at))
-}
-
-impl Core {
-    // The checkout a name stands for, as the last read of this repository's
-    // list had it. A path that is no longer there is not an answer: git is
-    // asked again, and so is a list the repository has moved away from.
-    fn known_tree(&self, from: &Path, name: &str) -> Option<Tree> {
-        let (repo, trees) = self.trees.as_ref()?;
-        (*repo == main_root(from)).then(|| {
-            trees
-                .iter()
-                .find(|tree| tree.name == name && tree.path.is_dir())
-                .cloned()
-        })?
-    }
-
-    // The tree git just resolved is added to a list already read, rather than
-    // read again for it: `enter` holds the rest of the list still.
-    fn remember_tree(&mut self, dir: &Path, tree: &Tree) {
-        match self.trees.as_mut() {
-            Some((repo, trees)) if *repo == main_root(dir) => {
-                trees.retain(|known| known.path != tree.path);
-                trees.push(tree.clone());
-            }
-            _ => {
-                if let Ok(trees) = list(dir) {
-                    self.trees = Some((main_root(dir), trees));
-                }
-            }
+    let worktrees_dir = home(&main.path);
+    let branches_out = checked(
+        dir,
+        &[
+            "for-each-ref",
+            "--format=%(refname:short)",
+            "refs/heads/wt-*",
+        ],
+    )?;
+    let branches: std::collections::HashSet<&str> = branches_out.lines().collect();
+    for n in 1usize.. {
+        let candidate = format!("wt-{n}");
+        if !trees.iter().any(|t| t.name == candidate)
+            && !branches.contains(candidate.as_str())
+            && !worktrees_dir.join(&candidate).exists()
+        {
+            return Ok(candidate);
         }
     }
-
-    // What a `/worktree rm` with no name takes: every linked checkout, off the
-    // loop. What cannot go now is refused here, before the disk moves.
-    pub(super) fn remove_all_worktrees(&mut self) -> Result<Step, String> {
-        let from = self.session().root().to_path_buf();
-        let trees = list(&from).map_err(|e| refused("worktree", e))?;
-        let main = trees
-            .first()
-            .ok_or_else(|| "not a git repository".to_string())?
-            .path
-            .clone();
-        let switched = holding(&trees, &from).is_some_and(|tree| !tree.main);
-        if switched {
-            let name = trees[0].name.clone();
-            self.enter_worktree(&name)?;
-        }
-        let (targets, refused) = self.planned(trees.iter().filter(|tree| !tree.main));
-        // Nothing to wait for: the answer is what could not go.
-        if targets.is_empty() && !switched {
-            return Ok(Step::Notice(crate::input::notice(refused)));
-        }
-        self.hold_removals(&targets);
-        Ok(Step::Removal(Removal {
-            from,
-            main,
-            targets,
-            refused,
-            switched,
-            all: true,
-        }))
-    }
-
-    // Each tree keeps its own transcript: paths in it are workspace-relative
-    // and locks are keyed by absolute path, so a shared one would misresolve.
-    pub(super) fn enter_worktree(&mut self, name: &str) -> Result<Step, String> {
-        let trimmed = name.trim().trim_end_matches('/');
-        if self.removals.iter().any(|target| target.name == trimmed) {
-            return Ok(Step::Notice(format!("`{trimmed}` is being removed")));
-        }
-        let from = self.session_mut().root().to_path_buf();
-        // A name the last read already holds — every `H`/`L` and `/worktree`
-        // onto a checkout that exists — needs no fork to become a path.
-        let tree = match self.known_tree(&from, trimmed) {
-            Some(tree) => tree,
-            None => {
-                let tree = enter(&from, trimmed).map_err(|e| refused("worktree", e))?;
-                self.remember_tree(&from, &tree);
-                tree
-            }
-        };
-        // Built before the comparison: both sides are then canonical, and a
-        // path git and the workspace spell differently is still one directory.
-        let ws = tool::Workspace::new(&tree.path)
-            .map_err(|e| refused("worktree", anyhow::anyhow!("{}: {e}", tree.path.display())))?;
-        if ws.root() == from {
-            return Ok(Step::Notice(format!("already in {}", tree.name)));
-        }
-        // Saved before the move, against the root it belongs to; an empty
-        // session has nothing to keep, and a run in flight saves its own.
-        self.leave("worktree")?;
-        // Already open: the session that holds it comes back whole, and only a
-        // reload note is worth saying.
-        if let Some(i) = self.session_at(ws.root()) {
-            self.sessions.show(i);
-            // A reload note is a notice: a listing would open the page.
-            return Ok(Step::Notice(self.refresh_front()));
-        }
-        self.open_session(ws, self.sessions.front())?;
-        let said = self.take_up_latest();
-        Ok(Step::Swap(crate::input::notice(said)))
-    }
-    // The checkout is checked here, then removed off the loop with whatever
-    // else `/worktree rm` names.
-    pub(super) fn remove_worktree(&mut self, name: &str) -> Result<Step, String> {
-        let from = self.session().root().to_path_buf();
-        // Resolved as `remove` resolves it, so the guard and the removal agree
-        // on which tree the name means.
-        let (trees, at) = named(&from, name).map_err(|e| refused("worktree", e))?;
-        self.check_removable(&trees[at])?;
-        let target = Target::of(&trees[at]);
-        self.hold_removals(std::slice::from_ref(&target));
-        Ok(Step::Removal(Removal {
-            from,
-            main: trees[0].path.clone(),
-            targets: vec![target],
-            refused: Vec::new(),
-            switched: false,
-            all: false,
-        }))
-    }
-
-    // What may go now, and why the rest may not.
-    fn planned<'a>(&self, trees: impl Iterator<Item = &'a Tree>) -> (Vec<Target>, Vec<String>) {
-        let mut targets = Vec::new();
-        let mut refused = Vec::new();
-        for tree in trees {
-            match self.check_removable(tree) {
-                Ok(()) => targets.push(Target::of(tree)),
-                Err(why) => refused.push(why),
-            }
-        }
-        (targets, refused)
-    }
-
-    fn check_removable(&self, tree: &Tree) -> Result<(), String> {
-        // Asking twice while the first is still going would only race the disk.
-        if let Some(target) = self.removals.iter().find(|target| target.path == tree.path) {
-            return Err(format!("`{}` is already being removed", target.name));
-        }
-        if tree.main {
-            return Err(format!(
-                "`{}` is the main checkout — it cannot be removed",
-                tree.name
-            ));
-        }
-        let front = self.sessions.front();
-        let running =
-            self.sessions.iter().enumerate().any(|(i, session)| {
-                i != front && tree.holds(session.root()) && session.is_running()
-            });
-        if running {
-            return Err(format!(
-                "`{}` is running in another session of this run — stop it first",
-                tree.name
-            ));
-        }
-        if tree.holds(self.session().root()) {
-            return Err(format!(
-                "`{}` is where this session is — /worktree out of it first",
-                tree.name
-            ));
-        }
-        Ok(())
-    }
-
-    // Names on their way out: no session may open one while the disk is moving.
-    fn hold_removals(&mut self, targets: &[Target]) {
-        self.removals.extend(targets.iter().cloned());
-    }
-
-    /// Lets a name that did not go be entered again.
-    pub fn release_removal(&mut self, name: &str) {
-        self.removals.retain(|target| target.name != name);
-    }
-
-    /// The checkout is gone: close the sessions that worked in it and say what
-    /// went besides the directory. That it went is the surface's to show.
-    pub fn settle_removal(&mut self, gone: Gone) -> String {
-        // The list it was read from no longer holds what went.
-        self.trees = None;
-        let Gone {
-            removed,
-            sessions,
-            commands,
-            ..
-        } = gone;
-        // By token, not by position: what goes first does not move the
-        // others under their names. The front session stays: `Sessions::take`
-        // refuses it, and `check_removable` refused a removal under it.
-        let gone: Vec<u64> = self
-            .sessions
-            .iter()
-            // A run still holds its transcript; the vanished checkout is
-            // taken up when it ends.
-            .filter(|session| !session.is_running())
-            .filter(|session| beneath(&removed.path, session.root()))
-            .map(|session| session.token())
-            .collect();
-        for token in gone {
-            self.remove_session(token);
-        }
-        let mut said = Vec::new();
-        if let Some(branch) = removed.branch {
-            said.push(format!("branch {branch} deleted"));
-        }
-        if let Some(note) = removed.note {
-            said.push(note);
-        }
-        if sessions > 0 {
-            said.push(format!("{sessions} session record(s) dropped"));
-        }
-        if commands > 0 {
-            said.push(format!("{commands} command(s) dropped"));
-        }
-        crate::input::notice(said)
-    }
-    // The checkouts `/worktree` can move to, the repository's own first, the
-    // one the session is in marked.
-    pub(super) fn worktree_listing(&self) -> Listing {
-        let here = self.session().root();
-        let trees = match list(here) {
-            Ok(t) => t,
-            Err(e) => return Listing::say([refused("worktree", e)]),
-        };
-        // By containment rather than equality: a run started in a subdirectory
-        // is still in that checkout, and it is the one to mark.
-        let at = holding(&trees, here).map(|t| t.path.clone());
-        let mut out: Vec<Row> = trees
-            .iter()
-            .map(|t| {
-                let mark = if at.as_ref() == Some(&t.path) {
-                    "*"
-                } else {
-                    " "
-                };
-                let name = format!("{mark} {}", t.name);
-                match t.branch_note() {
-                    Some(on) => Row::new([name, on.to_string()]),
-                    None => Row::new([name]),
-                }
-            })
-            .collect();
-        let home = trees
-            .first()
-            .and_then(|main| home(&main.path).ok())
-            .map_or_else(
-                || "beside the repository".into(),
-                |h| h.display().to_string(),
-            );
-        out.push(Row::new([format!(
-            "/worktree <name> works in one, creating it in {home}/ if it is not there"
-        )]));
-        out.push(Row::new([
-            "/worktree rm [name] removes one, or all linked worktrees without a name — checkouts, sessions, and branches once merged"
-        ]));
-        Listing::of(out)
-    }
+    unreachable!("unbounded integer range exhausted")
 }
 
 // A repository one level inside a temp dir, so the worktrees kept beside it
@@ -756,7 +408,6 @@ pub(crate) fn test_repo() -> TestRepo {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::core::tests::{Recording, a_repl};
 
     fn repo() -> TestRepo {
         test_repo()
@@ -769,7 +420,7 @@ mod tests {
         assert_eq!(tree.branch.as_deref(), Some("feature-one"));
         assert!(!tree.main);
         assert!(tree.path.join("a.txt").is_file());
-        assert_eq!(tree.path, home(dir.path()).unwrap().join("feature-one"));
+        assert_eq!(tree.path, home(dir.path()).join("feature-one"));
     }
 
     // Memory is keyed by this: a worktree answering for itself would get a
@@ -821,7 +472,7 @@ mod tests {
     fn a_nested_name_keeps_both_halves() {
         let dir = repo();
         let tree = enter(dir.path(), "feat/one").unwrap();
-        assert_eq!(tree.path, home(dir.path()).unwrap().join("feat/one"));
+        assert_eq!(tree.path, home(dir.path()).join("feat/one"));
         assert_eq!(tree.branch.as_deref(), Some("feat/one"));
         let trees = list(dir.path()).unwrap();
         assert!(trees.iter().any(|t| t.name == "feat/one"));
@@ -832,7 +483,7 @@ mod tests {
         let dir = repo();
         let inside = enter(dir.path(), "feature-one").unwrap();
         // From within a worktree the main checkout is still the first listed,
-        // which is what lets `/worktree <repo>` get back out.
+        // which is what lets `/session worktree <repo>` get back out.
         let trees = list(&inside.path).unwrap();
         assert_eq!(trees.len(), 2);
         assert_eq!(trees[0].path, dir.path().canonicalize().unwrap());
@@ -863,20 +514,18 @@ mod tests {
     }
 
     #[test]
-    fn a_worktree_lives_beside_the_repository_not_inside_it() {
+    fn a_worktree_lives_under_dot_pi_in_the_repository() {
         let dir = repo();
         let tree = enter(dir.path(), "one").unwrap();
-        assert!(
-            !tree.path.starts_with(dir.path()),
-            "{}",
-            tree.path.display()
-        );
+        assert!(tree.path.starts_with(dir.path()), "{}", tree.path.display());
         assert_eq!(
             tree.path.parent(),
-            dir.path()
-                .parent()
-                .map(|p| p.join("repo.worktrees"))
-                .as_deref()
+            Some(dir.path().join(".pi").join("worktrees").as_path())
+        );
+        let status = checked(dir.path(), &["status", "--short"]).unwrap();
+        assert!(
+            status.is_empty(),
+            "worktree should be git-ignored: {status}"
         );
     }
 
@@ -909,7 +558,7 @@ mod tests {
         let dir = repo();
         enter(dir.path(), "one").unwrap();
         checked(dir.path(), &["worktree", "add", "--detach", "elsewhere"]).unwrap();
-        std::fs::remove_dir_all(home(dir.path()).unwrap().join("one")).unwrap();
+        std::fs::remove_dir_all(home(dir.path()).join("one")).unwrap();
         checked(dir.path(), &["worktree", "prune"]).unwrap();
         checked(dir.path(), &["-C", "elsewhere", "checkout", "-q", "one"]).unwrap();
         assert!(enter(dir.path(), "one").is_err());
@@ -956,333 +605,11 @@ mod tests {
     #[test]
     fn a_directory_in_the_way_is_reported_rather_than_entered() {
         let dir = repo();
-        let squatting = home(dir.path()).unwrap().join("taken");
+        let squatting = home(dir.path()).join("taken");
         std::fs::create_dir_all(&squatting).unwrap();
         // A file inside makes it something git would have to displace; an
         // empty directory it would simply take over in place.
         std::fs::write(squatting.join("keep"), b"").unwrap();
         assert!(enter(dir.path(), "taken").is_err());
-    }
-
-    #[test]
-    fn remove_deletes_the_checkout_and_the_branch_it_was_on() {
-        let dir = repo();
-        let tree = enter(dir.path(), "one").unwrap();
-        assert!(tree.path.is_dir());
-        assert!(branch_exists(dir.path(), "one").unwrap());
-
-        let removed = remove(dir.path(), "one").unwrap();
-        assert!(!removed.path.exists());
-        assert_eq!(removed.branch.as_deref(), Some("one"));
-        assert!(!branch_exists(dir.path(), "one").unwrap());
-        // The main checkout is the only one left.
-        let trees = list(dir.path()).unwrap();
-        assert_eq!(trees.len(), 1);
-        assert!(trees[0].main);
-    }
-
-    #[test]
-    fn remove_a_nested_name_takes_that_checkout_only() {
-        let dir = repo();
-        enter(dir.path(), "feat/one").unwrap();
-        enter(dir.path(), "keep").unwrap();
-        let removed = remove(dir.path(), "feat/one").unwrap();
-        assert_eq!(removed.path, home(dir.path()).unwrap().join("feat/one"));
-        assert!(!removed.path.exists());
-        let trees = list(dir.path()).unwrap();
-        assert_eq!(trees.len(), 2, "the main checkout and the survivor");
-        assert!(trees.iter().any(|t| t.name == "keep"));
-        assert!(!trees.iter().any(|t| t.name == "feat/one"));
-    }
-
-    #[test]
-    fn an_unmerged_branch_outlives_its_checkout() {
-        // Its commits exist nowhere else: the checkout goes, the branch stays,
-        // and the receipt gives git's reason and none of its advice.
-        let dir = repo();
-        let tree = enter(dir.path(), "one").unwrap();
-        checked(&tree.path, &["commit", "-q", "--allow-empty", "-m", "work"]).unwrap();
-        let removed = remove(dir.path(), "one").unwrap();
-        assert!(!tree.path.exists());
-        assert_eq!(removed.branch, None);
-        assert!(branch_exists(dir.path(), "one").unwrap());
-        let note = removed.note.expect("the receipt says why");
-        assert!(note.contains("not fully merged"), "{note}");
-        assert!(!note.contains("branch -D"), "no advice: {note}");
-    }
-
-    #[test]
-    fn an_unborn_branch_leaves_nothing_to_delete_or_say() {
-        // An orphan checkout names a branch that has no commit, so no ref.
-        let dir = repo();
-        let path = home(dir.path()).unwrap().join("two");
-        let at = path.to_string_lossy().into_owned();
-        checked(
-            dir.path(),
-            &["worktree", "add", "--orphan", "-b", "two", &at],
-        )
-        .unwrap();
-        let removed = remove(dir.path(), "two").unwrap();
-        assert!(!path.exists());
-        assert_eq!(removed.branch, None);
-        assert_eq!(removed.note, None);
-    }
-
-    #[test]
-    fn a_checkout_with_changes_is_left_alone() {
-        let dir = repo();
-        let tree = enter(dir.path(), "one").unwrap();
-        std::fs::write(tree.path.join("dirty.txt"), "uncommitted").unwrap();
-        assert!(remove(dir.path(), "one").is_err());
-        assert!(tree.path.is_dir());
-        assert!(
-            branch_exists(dir.path(), "one").unwrap(),
-            "the branch stays with the tree"
-        );
-    }
-
-    #[test]
-    fn the_main_checkout_and_the_one_this_session_is_in_are_refused() {
-        let dir = repo();
-        let main = dir
-            .path()
-            .file_name()
-            .unwrap()
-            .to_string_lossy()
-            .to_string();
-        assert!(remove(dir.path(), &main).is_err());
-
-        let inside = enter(dir.path(), "one").unwrap();
-        assert!(remove(&inside.path, "one").is_err());
-        assert!(inside.path.is_dir());
-        // From the main checkout the same tree is removable again.
-        remove(dir.path(), "one").unwrap();
-    }
-
-    #[test]
-    fn a_detached_checkout_goes_without_a_branch() {
-        let dir = repo();
-        let target = home(dir.path()).unwrap().join("det");
-        checked(
-            dir.path(),
-            &["worktree", "add", "--detach", &target.to_string_lossy()],
-        )
-        .unwrap();
-        let removed = remove(dir.path(), "det").unwrap();
-        assert_eq!(removed.branch, None);
-        assert!(!removed.path.exists());
-        // Removing it frees the name for a fresh worktree.
-        let reborn = enter(dir.path(), "det").unwrap();
-        assert_eq!(reborn.branch.as_deref(), Some("det"));
-    }
-
-    #[test]
-    fn a_name_that_is_not_a_worktree_is_refused() {
-        let dir = repo();
-        assert!(remove(dir.path(), "nope").is_err());
-        // An invalid name is refused the same way entering refuses it.
-        assert!(remove(dir.path(), "../escape").is_err());
-    }
-
-    #[test]
-    fn a_linked_tree_sharing_the_repos_name_wins_over_the_main_checkout() {
-        // The main checkout answers to its directory name, so a linked tree
-        // that chose the same word must still be removable by it.
-        let dir = repo();
-        let main = dir
-            .path()
-            .file_name()
-            .unwrap()
-            .to_string_lossy()
-            .to_string();
-        let target = home(dir.path()).unwrap().join(&main);
-        checked(
-            dir.path(),
-            &["worktree", "add", "-b", "twin", &target.to_string_lossy()],
-        )
-        .unwrap();
-
-        let removed = remove(dir.path(), &main).unwrap();
-        assert_eq!(removed.path, target);
-        assert!(!removed.path.exists());
-        assert!(!branch_exists(dir.path(), "twin").unwrap());
-        let trees = list(dir.path()).unwrap();
-        assert_eq!(trees.len(), 1);
-        assert!(trees[0].main, "the main checkout survives");
-    }
-
-    // What the surface does with a removal: the disk off the loop, the sessions
-    // when the result lands.
-    fn run_removal(core: &mut Core, step: Step) {
-        let Step::Removal(removal) = step else {
-            panic!("a removal is its own step: {step:?}");
-        };
-        let results = remove_targets(&removal, &core.store, core.executions.as_deref());
-        for result in results {
-            match result {
-                Ok(gone) => {
-                    core.settle_removal(gone);
-                }
-                Err(why) => panic!("removal failed: {why}"),
-            }
-        }
-        for target in &removal.targets {
-            core.release_removal(&target.name);
-        }
-    }
-
-    // The plan touches no disk: a big checkout takes seconds, and the screen
-    // keeps drawing meanwhile.
-    #[test]
-    fn planning_a_removal_leaves_the_checkout_on_disk() {
-        let dir = crate::core::worktree::test_repo();
-        let mut core = a_repl(dir.path(), std::sync::Arc::new(Recording::default()), "m");
-        core.enter_worktree("fix-tools").unwrap();
-        core.sessions.show(0);
-        core.in_force();
-
-        let step = core.remove_worktree("fix-tools").unwrap();
-        assert!(matches!(step, Step::Removal(_)), "{step:?}");
-        assert!(home(dir.path()).unwrap().join("fix-tools").exists());
-        // Its name is taken until the removal lands: opening it again would
-        // race the disk.
-        let again = core.enter_worktree("fix-tools").unwrap();
-        assert!(matches!(again, Step::Notice(_)), "{again:?}");
-        assert!(home(dir.path()).unwrap().join("fix-tools").exists());
-    }
-
-    // Twice in the window between the plan and the disk: the second asks
-    // again for a checkout already on its way out.
-    #[test]
-    fn a_second_removal_of_the_same_checkout_is_refused() {
-        let dir = crate::core::worktree::test_repo();
-        let mut core = a_repl(dir.path(), std::sync::Arc::new(Recording::default()), "m");
-        core.enter_worktree("fix-tools").unwrap();
-        core.sessions.show(0);
-        core.in_force();
-
-        core.remove_worktree("fix-tools").unwrap();
-        let err = core.remove_worktree("fix-tools").unwrap_err();
-        assert!(err.contains("already being removed"), "{err}");
-    }
-
-    // A run that starts after the plan keeps its transcript and its session:
-    // the vanished checkout is taken up when the run ends.
-    #[test]
-    fn a_session_that_starts_while_the_checkout_goes_is_left_alone() {
-        let dir = crate::core::worktree::test_repo();
-        let mut core = a_repl(dir.path(), std::sync::Arc::new(Recording::default()), "m");
-        core.enter_worktree("fix-tools").unwrap();
-        core.sessions.show(0);
-        core.in_force();
-
-        let step = core.remove_worktree("fix-tools").unwrap();
-        core.sessions
-            .at_mut(1)
-            .begin(tokio_util::sync::CancellationToken::new());
-        run_removal(&mut core, step);
-        assert_eq!(core.sessions.len(), 2);
-        assert!(core.sessions[1].is_running());
-    }
-
-    #[test]
-    fn remove_worktree_closes_idle_session_in_same_run() {
-        let dir = crate::core::worktree::test_repo();
-        let transport = std::sync::Arc::new(Recording::default());
-        let mut core = a_repl(dir.path(), transport, "model-a");
-
-        core.enter_worktree("fix-tools").unwrap();
-        assert_eq!(core.sessions.len(), 2);
-        assert_eq!(core.sessions.front(), 1);
-
-        core.sessions.show(0);
-        core.in_force();
-
-        let res = core.remove_worktree("fix-tools");
-        let step = res.expect("remove_worktree refused");
-        run_removal(&mut core, step);
-        assert_eq!(core.sessions.len(), 1);
-        assert_eq!(core.sessions.front(), 0);
-        assert!(!home(dir.path()).unwrap().join("fix-tools").exists());
-    }
-
-    #[test]
-    fn remove_worktree_updates_current_index_when_earlier_session_is_closed() {
-        let dir = crate::core::worktree::test_repo();
-        let transport = std::sync::Arc::new(Recording::default());
-        let mut core = a_repl(dir.path(), transport, "model-a");
-
-        core.enter_worktree("feat-one").unwrap();
-        core.enter_worktree("feat-two").unwrap();
-        assert_eq!(core.sessions.len(), 3);
-        assert_eq!(core.sessions.front(), 2);
-
-        let step = core
-            .remove_worktree("feat-one")
-            .expect("remove_worktree refused");
-        run_removal(&mut core, step);
-        assert_eq!(core.sessions.len(), 2);
-        assert_eq!(core.sessions.front(), 1);
-        assert_eq!(
-            core.session().root(),
-            home(dir.path())
-                .unwrap()
-                .join("feat-two")
-                .canonicalize()
-                .unwrap()
-        );
-    }
-
-    #[test]
-    fn remove_worktree_refuses_when_another_session_is_running() {
-        let dir = crate::core::worktree::test_repo();
-        let transport = std::sync::Arc::new(Recording::default());
-        let mut core = a_repl(dir.path(), transport, "model-a");
-
-        core.enter_worktree("fix-tools").unwrap();
-        assert_eq!(core.sessions.len(), 2);
-
-        core.sessions
-            .at_mut(1)
-            .begin(tokio_util::sync::CancellationToken::new());
-
-        core.sessions.show(0);
-        core.in_force();
-
-        // Spelled as removal accepts it, the name still finds the running session.
-        for name in ["fix-tools", "fix-tools/"] {
-            let err = core.remove_worktree(name).unwrap_err();
-            assert!(err.contains("running in another session"), "{err}");
-        }
-        assert_eq!(core.sessions.len(), 2);
-        assert!(home(dir.path()).unwrap().join("fix-tools").exists());
-    }
-
-    #[test]
-    fn rm_with_a_name_removes_that_worktree() {
-        use crate::input::{Builtin, Intent, Step};
-        let dir = crate::core::worktree::test_repo();
-        let mut core = a_repl(dir.path(), std::sync::Arc::new(Recording::default()), "m");
-        let worktree = |core: &mut Core, arg: &str| {
-            core.dispatch(Intent::Builtin(Builtin::Worktree(arg.into())))
-        };
-
-        let step = worktree(&mut core, "");
-        assert!(matches!(step, Step::Handled(_)), "bare, it lists: {step:?}");
-
-        core.enter_worktree("rm").unwrap();
-        assert_eq!(
-            core.session().root(),
-            home(dir.path()).unwrap().join("rm").canonicalize().unwrap()
-        );
-        assert!(home(dir.path()).unwrap().join("rm").exists());
-
-        core.sessions.show(0);
-        core.in_force();
-        let step = worktree(&mut core, "rm  rm ");
-        assert!(matches!(step, Step::Removal(_)), "{step:?}");
-        run_removal(&mut core, step);
-        assert_eq!(core.sessions.len(), 1);
-        assert!(!home(dir.path()).unwrap().join("rm").exists());
     }
 }

@@ -94,7 +94,6 @@ impl Tui {
                     self.start_fetch(prompt, args, typed, request, &replies.fetched);
                 }
             }
-            Action::Removal(removal) => self.start_removal(removal, request, &replies.removed),
             Action::Edit(file) => {
                 if matches!(origin, Origin::Input(_)) {
                     let why = "this operation needs the local terminal's editor".to_string();
@@ -117,6 +116,14 @@ impl Tui {
                     Output::Notice(format!("unknown command {word}"))
                 };
                 self.complete(request, output, Outcome::Done);
+            }
+            Action::Tell(plan) => {
+                if matches!(origin, Origin::Input(_)) {
+                    let why = "a line from a script may not run `/tell`".to_string();
+                    self.complete(request, Output::Notice(String::new()), Outcome::Failed(why));
+                } else {
+                    self.start_tell(plan, request, &replies.told);
+                }
             }
             Action::Prompt { send, typed } => {
                 let images = if request.origin == Origin::Typed {
@@ -212,7 +219,6 @@ impl Tui {
                 self.ui.lists.at(self.core.session().root());
             }
             Change::Directory => self.follow_root(),
-            Change::Worktrees => self.ui.lists.forget(),
             Change::Rewound(outcome) => match outcome {
                 Rewound::Nothing => {}
                 Rewound::Kept => self.rebuild_front(),
@@ -307,7 +313,12 @@ impl Tui {
             }
             Output::Ran { shown, note } => {
                 let session = self.core.sessions.at_mut(at);
-                let view = super::view::opened(&mut self.views, session, &self.ui.paint);
+                let view = super::view::opened(
+                    &mut self.views,
+                    session,
+                    &self.ui.paint,
+                    self.ui.show_thinking,
+                );
                 self.ui.say_ran(session, view, &shown, &note);
             }
             Output::Compacted(report) => {

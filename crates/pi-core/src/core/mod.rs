@@ -40,7 +40,7 @@ pub mod worktree;
 
 use crate::core::session::Session;
 use crate::input::commands::{Command, help, with_prompts};
-use crate::input::{Builtin, Intent, Step, notice, step_for};
+use crate::input::{Builtin, Intent, Step, notice, refused, step_for};
 use pi_store::config;
 use pi_store::listing::Listing;
 use pi_store::session::Store;
@@ -102,13 +102,6 @@ pub struct Core {
     /// Words the surface answers itself, listed beside the built-ins: each
     /// comes back as [`Step::Surface`]. Every resolve is handed them.
     pub surface: &'static [Command],
-    /// Checkouts a removal has claimed until the surface lands it: no session
-    /// may open one while its directory is going.
-    pub removals: Vec<crate::input::Target>,
-    /// What `git worktree list` last said, and the repository it said it of: a
-    /// switch names a checkout the bar already shows, so the read that named it
-    /// is kept rather than forked again; a name it does not hold goes to git.
-    pub trees: Option<(std::path::PathBuf, Vec<worktree::Tree>)>,
 }
 
 impl Core {
@@ -328,7 +321,7 @@ impl Core {
         {
             return None;
         }
-        let sessions = (self.sessions.iter())
+        let sessions: Vec<_> = (self.sessions.iter())
             .map(|session| {
                 let filed = self.store.filed(session.root(), session.id());
                 (
@@ -337,10 +330,17 @@ impl Core {
                 )
             })
             .collect();
+        let front = self.sessions.front();
+        let mut flags = self.pinned.args();
+        if sessions[front].1.is_none()
+            && let Some(role) = self.session().role()
+        {
+            flags.push(format!("--role={role}"));
+        }
         Some(Restart {
             sessions,
-            front: self.sessions.front(),
-            flags: self.pinned.args(),
+            front,
+            flags,
         })
     }
 
@@ -480,9 +480,10 @@ impl Core {
                 "" => Step::Handled(Listing::say([self.session().root().display().to_string()])),
                 dir => self.move_to(dir).unwrap_or_else(Step::Notice),
             },
-            Builtin::Worktree(name) => self.worktree_step(&name),
             Builtin::Session(names) => self.session_step(&names),
             Builtin::CloseSession => self.close_session().unwrap_or_else(Step::Notice),
+            Builtin::Peers => Step::Handled(self.peers_listing()),
+            Builtin::Tell(args) => self.tell_step(&args),
             Builtin::Edit(name) => self.edit(&name),
         }
     }
@@ -514,25 +515,48 @@ impl Core {
         }
     }
 
-    // One session per name, each filed as it opens: the name is what the session is
-    // called and the role `tell` reaches it by, so a team is started in one
-    // line. Part of one name failing stops the run and says where.
-    fn session_step(&mut self, names: &str) -> Step {
-        let names: Vec<&str> = names.split_whitespace().collect();
-        if names.is_empty() {
-            if let Err(why) = self.open_named_session(None) {
-                return Step::Notice(why);
+    // One session per name, each filed as it opens: the name is the role
+    // `tell` reaches it by, so a team is started in one line. Under
+    // `worktree`, each name enters `<repo>/.pi/worktrees/<name>` with its role.
+    fn session_step(&mut self, args: &str) -> Step {
+        let mut tokens = args.split_whitespace();
+        match tokens.next() {
+            Some("close") => Step::Notice("usage: /session close".into()),
+            Some("stop") => self.stop_session_step(tokens.collect()),
+            Some("worktree") => {
+                let names: Vec<&str> = tokens.collect();
+                self.worktree_session_step(&names)
             }
-            return Step::Notice(notice(["new session".to_string()]));
+            Some(first) => {
+                let mut names = vec![first];
+                names.extend(tokens);
+                self.named_sessions_step(&names)
+            }
+            None => match self.open_named_session(None) {
+                Ok(()) => Step::Notice(notice(["new session".to_string()])),
+                Err(why) => Step::Notice(why),
+            },
         }
+    }
+
+    fn named_sessions_step(&mut self, names: &[&str]) -> Step {
+        let mut unsaved = None;
+        let mut dups = Vec::new();
         for (opened, name) in names.iter().enumerate() {
             if let Err(why) = self.open_named_session(Some(name)) {
                 return Step::Notice(notice([format!(
                     "{opened} session(s) opened before “{name}” failed: {why}"
                 )]));
             }
+            let role = self.session().role();
+            self.record_duplicate_role(role.as_deref(), &mut dups);
+            if let Err(e) = self.save()
+                && unsaved.is_none()
+            {
+                unsaved = Some(not_saved(&e));
+            }
         }
-        let said = match names.as_slice() {
+        let mut said = match names {
             [one] => format!("@{one} is up"),
             many => format!(
                 "{}: {}",
@@ -543,18 +567,187 @@ impl Core {
                     .join(" ")
             ),
         };
-        match self.save() {
-            Ok(()) => Step::Notice(notice([said])),
-            Err(e) => Step::Notice(notice([said, not_saved(&e)])),
+        append_dup_warning(&mut said, &dups);
+        match unsaved {
+            None => Step::Notice(notice([said])),
+            Some(err) => Step::Notice(notice([said, err])),
         }
     }
 
-    // One place decides what the session in front plays: `/role` and `/session`
-    // both go through here, and so does the socket the model is told about.
-    fn grant_role(&mut self, role: Option<String>) {
+    fn worktree_session_step(&mut self, names: &[&str]) -> Step {
+        let origin = self.session().root().to_path_buf();
+        if names.is_empty() {
+            let generated = match worktree::next_name(&origin) {
+                Ok(name) => name,
+                Err(e) => return Step::Notice(refused("session", e)),
+            };
+            let opened = match self.open_worktree_session(&origin, &generated, false) {
+                Ok(opened) => opened,
+                Err(why) => return Step::Notice(why),
+            };
+            let mut lines = vec![format!("new session in {}", opened.tree.name)];
+            lines.extend(opened.notes);
+            if let Err(e) = self.save() {
+                lines.push(not_saved(&e));
+            }
+            return step_with_swap(opened.opened, notice(lines));
+        }
+        let mut dups = Vec::new();
+        let mut notes = Vec::new();
+        let mut unsaved = None;
+        let mut any_opened = false;
+        let mut results = Vec::with_capacity(names.len());
+        for (i, name) in names.iter().enumerate() {
+            match self.open_worktree_session(&origin, name, true) {
+                Ok(mut res) => {
+                    any_opened |= res.opened;
+                    self.record_duplicate_role(res.role.as_deref(), &mut dups);
+                    if let Err(e) = self.save()
+                        && unsaved.is_none()
+                    {
+                        unsaved = Some(not_saved(&e));
+                    }
+                    notes.extend(
+                        std::mem::take(&mut res.notes)
+                            .into_iter()
+                            .filter(|n| !n.is_empty()),
+                    );
+                    results.push(res);
+                }
+                Err(why) => {
+                    let msg = if i == 0 {
+                        why
+                    } else {
+                        format!("{i} session(s) opened before “{name}” failed: {why}")
+                    };
+                    return step_with_swap(any_opened, msg);
+                }
+            }
+        }
+        let mut headline = match results.as_slice() {
+            [only] => {
+                if only.already_here {
+                    format!("already in {}", only.tree.name)
+                } else {
+                    match &only.role {
+                        Some(role) if *role == only.tree.name => format!("@{role} is up"),
+                        Some(role) => format!("@{role} is up in {}", only.tree.name),
+                        None => format!("in {}", only.tree.name),
+                    }
+                }
+            }
+            many => format!(
+                "{}: {}",
+                many.len(),
+                many.iter()
+                    .map(|res| match &res.role {
+                        Some(role) => format!("@{role}"),
+                        None => res.tree.name.clone(),
+                    })
+                    .collect::<Vec<_>>()
+                    .join(" ")
+            ),
+        };
+        append_dup_warning(&mut headline, &dups);
+        let mut lines = vec![headline];
+        lines.extend(notes);
+        if let Some(err) = unsaved {
+            lines.push(err);
+        }
+        step_with_swap(any_opened, notice(lines))
+    }
+
+    fn stop_session_step(&mut self, args: Vec<&str>) -> Step {
+        match args.as_slice() {
+            [] => {
+                if self.session_mut().stop(false) {
+                    Step::Notice("stopping current session".into())
+                } else {
+                    Step::Notice("current session is not running".into())
+                }
+            }
+            ["all"] => {
+                let mut stopped = 0usize;
+                for session in self.sessions.all_mut() {
+                    if session.stop(false) {
+                        stopped += 1;
+                    }
+                }
+                if stopped == 0 {
+                    Step::Notice("no session is running".into())
+                } else {
+                    Step::Notice(format!("stopping {stopped} session(s)"))
+                }
+            }
+            _ => Step::Notice("usage: /session stop [all]".into()),
+        }
+    }
+
+    fn tell_step(&self, args: &str) -> Step {
+        let trimmed = args.trim();
+        let Some((target, text)) = trimmed.split_once(char::is_whitespace) else {
+            return Step::Notice("usage: /tell <role|id|all> <message>".into());
+        };
+        let text = text.trim();
+        if text.is_empty() {
+            return Step::Notice("usage: /tell <role|id|all> <message>".into());
+        }
+        if self.services.is_none() {
+            return Step::Notice("peer messaging is not active".into());
+        }
+        let caller_id = self.session().id();
+        let caller_repo = worktree::main_root(self.session().root());
+        let (targets, mine) =
+            match tell::resolve_targets(target, Some(caller_id), &caller_repo, true) {
+                Ok(found) => found,
+                Err(why) => return Step::Notice(why),
+            };
+        let reason = match mine {
+            Some(role) => format!("from user (@{role})"),
+            None => "from user".to_string(),
+        };
+        Step::Tell(tell::TellPlan {
+            targets,
+            text: text.to_string(),
+            source: caller_id.to_string(),
+            reason,
+        })
+    }
+
+    fn record_duplicate_role(&self, role: Option<&str>, dups: &mut Vec<String>) {
+        let id = self.session().id();
+        if let Some(role) = role
+            && self.duplicate_role(id, role)
+            && !dups.iter().any(|seen| seen == role)
+        {
+            dups.push(role.to_string());
+        }
+    }
+
+    fn duplicate_role(&self, id: &str, role: &str) -> bool {
+        let repo = self
+            .sessions
+            .iter()
+            .find(|session| session.id() == id)
+            .map(|session| worktree::main_root(session.root()))
+            .unwrap_or_else(|| worktree::main_root(self.session().root()));
+        self.sessions.iter().any(|session| {
+            session.id() != id
+                && session.role().as_deref() == Some(role)
+                && worktree::main_root(session.root()) == repo
+        }) || (self.services.is_some()
+            && crate::driver::services::peers().iter().any(|peer| {
+                peer.session != id
+                    && peer.role == role
+                    && worktree::main_root(&peer.workspace) == repo
+            }))
+    }
+
+    // One place decides what the session in front plays: `/role` goes through
+    // here, and so does the socket the model is told about.
+    pub(super) fn grant_role(&mut self, role: Option<String>) {
         let id = self.session().id().to_string();
         self.session_mut().set_role(role.clone());
-        self.pinned.role = role.clone();
         if let Some(services) = &self.services {
             services.set_role(&id, role.as_deref());
         }
@@ -566,29 +759,54 @@ impl Core {
         let role = role.trim();
         let role = (!role.is_empty()).then(|| role.to_string());
         let id = self.session().id().to_string();
+        let had = self.session().role();
         self.grant_role(role.clone());
-        let said = match role {
+        let dup = role
+            .as_deref()
+            .is_some_and(|name| self.duplicate_role(&id, name));
+        if role != had {
+            let note = match &role {
+                Some(name) => {
+                    format!("This session's id is {id} and its team role is now @{name}.")
+                }
+                None => format!("This session's team role was cleared (session {id})."),
+            };
+            self.session_mut().push_note(&note);
+        }
+        let mut said = match role {
             Some(role) => format!("{id} is now “{role}”"),
             None => format!("{id} plays no role again"),
         };
+        if dup {
+            said.push_str(" (another session already holds this role — `tell` will need an id)");
+        }
         // A resume reads the role off the file, so it has to land now.
         match self.save() {
             Ok(()) => Step::Notice(said),
             Err(e) => Step::Notice(notice([said, not_saved(&e)])),
         }
     }
+}
 
-    fn worktree_step(&mut self, name: &str) -> Step {
-        let name = name.trim();
-        if name.is_empty() {
-            return Step::Handled(self.worktree_listing());
-        }
-        let step = match name.split_once(char::is_whitespace) {
-            None if name == "rm" => self.remove_all_worktrees(),
-            Some(("rm", name)) if !name.trim().is_empty() => self.remove_worktree(name.trim()),
-            _ => self.enter_worktree(name),
-        };
-        step.unwrap_or_else(Step::Notice)
+fn append_dup_warning(said: &mut String, dups: &[String]) {
+    if dups.is_empty() {
+        return;
+    }
+    let list = dups
+        .iter()
+        .map(|r| format!("@{r}"))
+        .collect::<Vec<_>>()
+        .join(", ");
+    said.push_str(&format!(
+        " ({list} shared by multiple sessions — `tell` will need an id)"
+    ));
+}
+
+fn step_with_swap(swap: bool, text: String) -> Step {
+    if swap {
+        Step::Swap(text)
+    } else {
+        Step::Notice(text)
     }
 }
 
@@ -632,8 +850,7 @@ mod tests {
         assert_eq!(line("/new"), "", "a command word needs no list");
         assert_eq!(line("/model "), "", "models are not one of the two");
         assert_eq!(line("/resume "), "sessions");
-        assert_eq!(line("/worktree "), "worktrees");
-        assert_eq!(line("/worktree rm "), "worktrees");
+        assert_eq!(line("/session worktree "), "worktrees");
         assert_eq!(line("/edit "), "editable");
 
         // And what the call asks for is what it completes against.
@@ -890,7 +1107,7 @@ mod tests {
             Intent::Builtin(Builtin::Status),
             Intent::Builtin(Builtin::Help),
             Intent::Builtin(Builtin::ListModels),
-            Intent::Builtin(Builtin::Worktree("tree".into())),
+            Intent::Builtin(Builtin::Session("worktree tree".into())),
             Intent::Builtin(Builtin::Edit("AGENTS.md".into())),
             Intent::Tool {
                 name: "wechat".into(),
@@ -1060,8 +1277,6 @@ mod tests {
             executions: None,
             services: None,
             naming: false,
-            removals: Default::default(),
-            trees: None,
             surface: &[],
         }
     }

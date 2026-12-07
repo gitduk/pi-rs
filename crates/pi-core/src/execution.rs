@@ -55,7 +55,6 @@ pub enum Change {
     None,
     Session,
     Directory,
-    Worktrees,
     Rewound(Rewound),
 }
 
@@ -81,13 +80,11 @@ pub enum Action {
         typed: String,
     },
     Edit(crate::core::resolve::Editable),
-    // Checkouts to remove: git and the disk take the time, so the surface
-    // runs them off the loop and brings the result back.
-    Removal(crate::input::Removal),
     Surface {
         word: String,
         args: String,
     },
+    Tell(crate::core::tell::TellPlan),
     Quit,
 }
 
@@ -119,8 +116,8 @@ pub fn dispatch(core: &mut Core, intent: Intent) -> Action {
             };
         }
         Step::Edit(file) => return Action::Edit(file),
-        Step::Removal(removal) => return Action::Removal(removal),
         Step::Surface { word, args } => return Action::Surface { word, args },
+        Step::Tell(plan) => return Action::Tell(plan),
         Step::Quit => return Action::Quit,
     };
     Action::Complete { change, output }
@@ -550,38 +547,62 @@ pub async fn tool(
     }
 }
 
-/// A removal's outcome, for the surface to settle against the sessions.
-pub struct RemovedWorktrees {
-    pub request: Request,
-    pub removal: crate::input::Removal,
-    pub results: Vec<Result<crate::core::worktree::Gone, String>>,
-}
-
-/// Removes checkouts off the loop: git and the disk run where the screen does
-/// not wait, and the sessions close when the surface takes the result.
-pub async fn remove_worktrees(
-    request: Request,
-    removal: crate::input::Removal,
-    store: pi_store::session::Store,
-    executions: Option<std::sync::Arc<crate::driver::background::Table>>,
-) -> RemovedWorktrees {
-    let run = removal.clone();
-    let results = tokio::task::spawn_blocking(move || {
-        crate::core::worktree::remove_targets(&run, &store, executions.as_deref())
-    })
-    .await
-    .unwrap_or_else(|_| vec![Err("the removal crashed".to_string())]);
-    RemovedWorktrees {
-        request,
-        removal,
-        results,
-    }
-}
-
 pub struct Fetched {
     pub request: Request,
     pub typed: String,
     pub text: Result<String, String>,
+}
+
+pub struct Told {
+    pub request: Request,
+    pub result: Result<String, String>,
+}
+
+pub async fn deliver_tell(request: Request, plan: crate::core::tell::TellPlan) -> Told {
+    let mut jobs = tokio::task::JoinSet::new();
+    let count = plan.targets.len();
+    for (idx, target) in plan.targets.into_iter().enumerate() {
+        let text = plan.text.clone();
+        let source = plan.source.clone();
+        let reason = plan.reason.clone();
+        jobs.spawn(async move {
+            let label = match &target.role {
+                Some(role) => format!("@{role}"),
+                None => target.session.clone(),
+            };
+            let res = crate::driver::services::tell(&target.session, &text, &source, &reason, None)
+                .await
+                .map(|_| ());
+            (idx, label, res)
+        });
+    }
+    let mut outcomes: Vec<Option<(String, Result<(), String>)>> = vec![None; count];
+    while let Some(joined) = jobs.join_next().await {
+        if let Ok((idx, label, res)) = joined {
+            outcomes[idx] = Some((label, res));
+        }
+    }
+    let mut sent = Vec::new();
+    let mut failed = Vec::new();
+    for entry in outcomes.into_iter().flatten() {
+        let (label, res) = entry;
+        match res {
+            Ok(_) => sent.push(label),
+            Err(why) => failed.push(format!("{label}: {why}")),
+        }
+    }
+    let result = if failed.is_empty() {
+        Ok(format!("sent to {}", sent.join(", ")))
+    } else if sent.is_empty() {
+        Err(failed.join("; "))
+    } else {
+        Err(format!(
+            "sent to {}; failed: {}",
+            sent.join(", "),
+            failed.join("; ")
+        ))
+    };
+    Told { request, result }
 }
 
 pub async fn fetch(request: Request, prompt: mcp::Prompt, args: String, typed: String) -> Fetched {

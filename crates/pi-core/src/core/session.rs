@@ -30,6 +30,15 @@ use crate::input::{Rewound, Step, refused};
 use pi_store::session::{self, Store, Stored};
 use pi_store::settings::Settings;
 
+/// What [`Core::open_worktree_session`] landed on.
+pub(super) struct WorktreeOpened {
+    pub tree: super::worktree::Tree,
+    pub role: Option<String>,
+    pub opened: bool,
+    pub already_here: bool,
+    pub notes: Vec<String>,
+}
+
 /// Where this session's run stands.
 ///
 /// One value rather than a flag beside an outcome: a session is idle, or running,
@@ -384,11 +393,10 @@ pub fn arm(
     // runs on the registry it came from, and only the session's copy carries the tool.
     offer_builtin(Arc::make_mut(&mut brief), Arc::new(subagent), &mut said);
     if executions.is_some() {
-        offer_builtin(
-            Arc::make_mut(&mut brief),
-            Arc::new(super::ask::AskUser(ask.clone())),
-            &mut said,
-        );
+        let patch = Arc::make_mut(&mut brief);
+        offer_builtin(patch, Arc::new(super::ask::AskUser(ask.clone())), &mut said);
+        offer_builtin(patch, Arc::new(super::peers::Peers), &mut said);
+        offer_builtin(patch, Arc::new(super::tell::Tell), &mut said);
     }
 
     // A surface's row, but the layout it takes is a file: a headless run may
@@ -1204,9 +1212,13 @@ impl Core {
     // Fresh, unnamed session; the old transcript stays on disk. Says nothing:
     // the rebuilt screen is already empty and the id is the surface's business.
     pub(super) fn fresh_session(&mut self) {
+        let role = self.session().role();
+        self.fresh_session_with_role(role);
+    }
+
+    fn fresh_session_with_role(&mut self, role: Option<String>) {
         let id = session::new_id();
         let claim = self.store.claim(self.session().root(), &id).ok();
-        let role = self.session().role();
         self.becomes(SessionState::new(
             id,
             session::now(),
@@ -1441,20 +1453,84 @@ impl Core {
         crate::input::notice(notes)
     }
 
-    /// Open a session in the current workspace on a fresh session. A name is both
-    /// what the session is called and the role `tell` reaches it by; why it is
-    /// being opened is the caller's. Filing is the caller's too, so a run of
-    /// sessions lands in one save.
+    /// Open a session in the current workspace on a fresh session. A name is
+    /// the role `tell` reaches it by; why it is being opened is the caller's.
     pub(super) fn open_named_session(&mut self, name: Option<&str>) -> Result<(), String> {
         self.leave("session")?;
         let ws = self.session().workspace().clone();
         self.open_session(ws, self.sessions.front())?;
-        self.fresh_session();
-        if let Some(name) = name.map(str::trim).filter(|name| !name.is_empty()) {
-            self.session_mut().set_title(Some(name.to_string()));
-            self.grant_role(Some(name.to_string()));
+        let role = name
+            .map(str::trim)
+            .filter(|name| !name.is_empty())
+            .map(str::to_string);
+        self.fresh_session_with_role(role.clone());
+        if let Some(role) = role {
+            self.push_role_note(&role);
         }
         Ok(())
+    }
+
+    /// Enter (or create) `name`'s worktree relative to `origin` and switch to
+    /// or open a session in it. When `set_role` is true and the checkout is a
+    /// linked worktree whose active session has no role yet, assign `@tree.name`.
+    pub(super) fn open_worktree_session(
+        &mut self,
+        origin: &std::path::Path,
+        name: &str,
+        set_role: bool,
+    ) -> Result<WorktreeOpened, String> {
+        let tree = super::worktree::enter(origin, name)
+            .map_err(|e| crate::input::refused("session", e))?;
+        let ws = tool::Workspace::new(&tree.path).map_err(|e| {
+            crate::input::refused("session", anyhow::anyhow!("{}: {e}", tree.path.display()))
+        })?;
+        let already_here = ws.root() == self.session().root();
+        let (opened, notes) = if already_here {
+            (false, Vec::new())
+        } else {
+            self.leave("session")?;
+            if let Some(i) = self.session_at(ws.root()) {
+                self.sessions.show(i);
+                let reload = self.refresh_front();
+                let notes = (!reload.is_empty()).then_some(reload).into_iter().collect();
+                (false, notes)
+            } else {
+                self.open_session(ws, self.sessions.front())?;
+                (true, self.take_up_latest())
+            }
+        };
+        let role = self.assign_worktree_role(&tree, set_role);
+        Ok(WorktreeOpened {
+            tree,
+            role,
+            opened,
+            already_here,
+            notes,
+        })
+    }
+
+    fn assign_worktree_role(
+        &mut self,
+        tree: &super::worktree::Tree,
+        set_role: bool,
+    ) -> Option<String> {
+        if !set_role || tree.main {
+            return self.session().role();
+        }
+        if let Some(existing) = self.session().role() {
+            return Some(existing);
+        }
+        let role = tree.name.clone();
+        self.grant_role(Some(role.clone()));
+        self.push_role_note(&role);
+        Some(role)
+    }
+
+    fn push_role_note(&mut self, role: &str) {
+        let id = self.session().id().to_string();
+        self.session_mut().push_note(&format!(
+            "This session's id is {id} and its team role is @{role}."
+        ));
     }
 
     /// Close the active session, preserving its saved session on disk.

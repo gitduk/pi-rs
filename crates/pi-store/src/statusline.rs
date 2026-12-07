@@ -104,6 +104,22 @@ impl Default for Layout {
                 place: Place::Bottom,
                 left: vec![
                     Item::Field(Field::Sessions),
+                    Item::Group(Group {
+                        group: vec![Item::Condition(Condition {
+                            field: Field::Sessions,
+                            keeps: Kept::Silent,
+                            items: vec![
+                                Item::Text(Text {
+                                    text: "@".into(),
+                                    style: Look::Tone(Tone::Heading),
+                                }),
+                                Item::Styled(Styled {
+                                    field: Field::Role,
+                                    style: Look::Tone(Tone::Heading),
+                                }),
+                            ],
+                        })],
+                    }),
                     Item::Field(Field::Model),
                     Item::Styled(Styled {
                         field: Field::Spent,

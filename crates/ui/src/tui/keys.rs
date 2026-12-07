@@ -10,7 +10,6 @@ use crossterm::event::{
 };
 use pi_core::core::session::Session;
 use pi_core::input::Builtin;
-use pi_core::input::commands::Acceptance;
 use pi_core::input::{self, Intent};
 use pi_store::keys::{Action, Key, Layers, Mode, Mods, Press, Surface};
 use std::time::Instant;
@@ -123,6 +122,7 @@ impl Ui {
             // Windows reports both press and release; acting on both would
             // double every keystroke.
             TermEvent::Key(k) if k.kind != KeyEventKind::Release => {
+                self.focused = true;
                 self.selection = None;
                 k
             }
@@ -271,9 +271,16 @@ impl Ui {
         key: crossterm::event::KeyEvent,
         action: Option<Action>,
     ) -> Asked {
+        if matches!(action, Some(Action::DeleteCharBack))
+            && let Some((origin, cursor)) = self.list.take_preview(self.editor.text())
+        {
+            self.editor.set_line_at(&origin, cursor);
+            return Asked::Own(Deed::Nothing);
+        }
         if let Some(action) = action
             && (self.editor.edit(action) || self.vim_edit(action) || self.move_view(view, action))
         {
+            self.list.clear_preview();
             return Asked::Own(Deed::Nothing);
         }
         match action {
@@ -345,55 +352,26 @@ impl Ui {
         Asked::Own(Deed::Nothing)
     }
 
-    // Enter: the highlighted completion first, since it may continue the
-    // input rather than submit it; else the line goes.
+    // Enter: submit whatever is in the editor (except an active question picker,
+    // which sends the marked/highlighted choice).
     fn enter(&mut self, view: &mut View) -> Asked {
         self.list.seeded = None;
         // What is sent is answered on the transcript, not the page.
         self.close_overlay(view);
-        let moved = self.list.picked.is_some();
-        match self.highlighted().filter(|e| e.taken_by_enter(moved)) {
-            // What was marked, or with nothing marked the highlighted one.
-            Some(MenuEntry::Pick { at, .. }) => {
-                let picks: Vec<usize> = match self.list.marked.is_empty() {
-                    true => vec![at],
-                    false => self.list.marked.iter().copied().collect(),
-                };
-                self.answer(&picks, None)
-            }
-            Some(MenuEntry::Completion(c)) => match c.accept {
-                Acceptance::Continue => {
-                    self.apply_completion(c);
-                    Asked::Own(Deed::Nothing)
-                }
-                Acceptance::Run => {
-                    self.editor.take();
-                    self.run_line(c.line)
-                }
-            },
-            Some(MenuEntry::File {
-                start,
-                end,
-                lead,
-                path,
-                dir,
-                ..
-            }) => {
-                // Enter on a path applies it and stays: the prompt
-                // is not done until the user says so.
-                self.apply_file(start, end, lead, &path, dir);
-                Asked::Own(Deed::Nothing)
-            }
-            Some(MenuEntry::Hit { .. }) | None => {
-                let typed = self.editor.take();
-                // Words matching none of a question's options answer it.
-                let own =
-                    !self.questions.is_empty() && !typed.trim().is_empty() && input::plain(&typed);
-                match own {
-                    true => self.answer(&[], Some(typed)),
-                    false => self.run_line(typed),
-                }
-            }
+        if let Some(MenuEntry::Pick { at, .. }) = self.highlighted() {
+            let picks: Vec<usize> = match self.list.marked.is_empty() {
+                true => vec![at],
+                false => self.list.marked.iter().copied().collect(),
+            };
+            return self.answer(&picks, None);
+        }
+        self.commit_completion();
+        let typed = self.editor.take();
+        // Words matching none of a question's options answer it.
+        let own = !self.questions.is_empty() && !typed.trim().is_empty() && input::plain(&typed);
+        match own {
+            true => self.answer(&[], Some(typed)),
+            false => self.run_line(typed),
         }
     }
 
@@ -512,29 +490,62 @@ impl Ui {
         // Accepting an item may close the menu. Its key must not start a
         // pair that the next press completes outside the menu.
         self.disarm();
-        match self.highlighted() {
-            Some(MenuEntry::Completion(c)) => self.apply_completion(c),
-            Some(MenuEntry::File {
+        let menu = self.menu();
+        let pick = self
+            .list
+            .highlighted(&menu)
+            .or_else(|| (!menu.is_empty()).then(|| self.list.anchor(&menu)));
+        let Some(entry) = pick.and_then(|at| menu.get(at)).cloned() else {
+            return;
+        };
+        if self.list.picked.is_some() {
+            if matches!(entry, MenuEntry::Hit { .. }) {
+                self.search_enter(view);
+                return;
+            }
+            if let Some(add_space) = match &entry {
+                MenuEntry::Completion(c) => Some(c.more),
+                MenuEntry::File { dir, .. } => Some(!*dir),
+                MenuEntry::Hit { .. } | MenuEntry::Pick { .. } => None,
+            } {
+                self.commit_completion();
+                if add_space
+                    && self
+                        .editor
+                        .text()
+                        .get(self.editor.cursor()..)
+                        .is_some_and(|rest| !rest.starts_with(' '))
+                {
+                    self.editor.insert(' ');
+                }
+                return;
+            }
+        }
+        match entry {
+            MenuEntry::Completion(c) => self.apply_completion(c),
+            MenuEntry::File {
                 start,
                 end,
                 lead,
                 path,
                 dir,
                 ..
-            }) => self.apply_file(start, end, lead, &path, dir),
-            Some(MenuEntry::Hit { .. }) => self.search_enter(view),
+            } => self.apply_file(start, end, lead, &path, dir),
+            MenuEntry::Hit { .. } => self.search_enter(view),
             // Onto the line, to send as it is or changed.
-            Some(MenuEntry::Pick { at, .. }) => {
+            MenuEntry::Pick { at, .. } => {
                 let option = self.questions.first().and_then(|q| q.options.get(at));
                 if let Some(option) = option.cloned() {
                     self.editor.set_line(&option);
                 }
             }
-            None => {}
         }
     }
 
     fn menu_dismiss(&mut self) {
+        if let Some((origin, cursor)) = self.list.take_preview(self.editor.text()) {
+            self.editor.set_line_at(&origin, cursor);
+        }
         if self.list.seeded.take().as_deref() == Some(self.editor.text()) {
             self.editor.clear();
         }
@@ -548,7 +559,15 @@ impl Ui {
         if let Some(c) = bare_letter(key)
             && self.vim.is_none_or(|m| m == Mode::Insert)
         {
-            self.editor.insert(c);
+            if !c.is_whitespace()
+                && let Some((origin, cursor)) = self.list.take_preview(self.editor.text())
+            {
+                self.editor.set_line_at(&origin, cursor);
+                self.editor.insert(c);
+            } else {
+                self.list.clear_preview();
+                self.editor.insert(c);
+            }
             if let Some(last) = &mut self.last_press {
                 last.typed = true;
             }

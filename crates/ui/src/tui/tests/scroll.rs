@@ -824,11 +824,9 @@ fn a_menu_entry_shows_no_escape_tail() {
         show: "\x1b[31mred\x1b[0m".into(),
         line: "red".into(),
         help: "\x1b[1mbold\x1b[0m".into(),
-        accept: pi_core::input::commands::Acceptance::Run,
         more: false,
-        picked_only: false,
     });
-    let table = ui.menu_table(&[entry], 0, 40);
+    let table = ui.menu_table(&[entry], Some(0), 40);
     let area = ratatui::layout::Rect::new(0, 0, 40, 1);
     let mut buf = ratatui::buffer::Buffer::empty(area);
     table.render(area, &mut buf);
@@ -1242,7 +1240,7 @@ fn the_rewind_list_follows_prompts_without_changing_the_transcript() {
                 );
             };
         assert_visible(&ui, &view, ids[4]);
-        for id in ids[..4].iter().rev() {
+        for id in ids.iter().rev() {
             ui.key(
                 &open,
                 &mut view,

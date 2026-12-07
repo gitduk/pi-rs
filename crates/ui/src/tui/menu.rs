@@ -22,9 +22,13 @@ impl Ui {
 
     pub(super) fn assistance(&mut self) -> Assistance {
         if self.search_typing() {
+            self.list.clear_preview();
             return Assistance::new(self.search_menu(), None);
         }
-        let (line, cursor) = self.list_line();
+        let (line, cursor) = match self.list.browsing(self.editor.text()) {
+            Some((origin, cursor)) => (origin, cursor),
+            None => self.list_line(),
+        };
         let text = line.as_str();
         self.list.follow(text);
         let input = Input::new(
@@ -68,7 +72,6 @@ impl Ui {
                 Path::At => ("@", query),
                 Path::Home | Path::Directory => ("", token),
             };
-            let browse = query.is_empty() || query.ends_with('/');
             let (_, _, items) = self.at_menu.as_ref().expect("set above");
             if matches!(items.as_slice(), [file] if !file.dir && file.path == typed) {
                 return Assistance::new(Vec::new(), hint);
@@ -87,7 +90,6 @@ impl Ui {
                     lead,
                     path: f.path.clone(),
                     dir: f.dir,
-                    picked_only: browse,
                 })
                 .collect();
             return Assistance::new(menu, hint);
@@ -184,14 +186,17 @@ impl Ui {
         self.leave_normal();
     }
 
-    // The highlighted row, clamped: a list can change under the same line.
+    // The highlighted row, or `None` when no text completion is selected yet.
     pub(super) fn highlighted(&mut self) -> Option<MenuEntry> {
         let mut menu = self.menu();
-        if menu.is_empty() {
-            return None;
-        }
-        let at = self.list.highlighted(&menu);
+        let at = self.list.highlighted(&menu)?;
         Some(menu.swap_remove(at))
+    }
+
+    // Commit any active completion preview, keeping the text in the editor.
+    pub(super) fn commit_completion(&mut self) {
+        self.list.clear_preview();
+        self.list.picked = None;
     }
 
     // Splice the accepted path over the token the list grew from. A
@@ -204,11 +209,7 @@ impl Ui {
         path: &str,
         dir: bool,
     ) {
-        let token = if dir {
-            format!("{lead}{path}/")
-        } else {
-            format!("{lead}{path} ")
-        };
+        let token = file_token(lead, path, dir, true);
         self.editor.splice(start, end, &token);
     }
 
@@ -219,12 +220,11 @@ impl Ui {
         }
     }
 
-    // Every row muted but `picked`: the mark, `menu.selected` on its name (a
-    // found line's stays plain), and the list's band.
+    // Every row muted, with `picked` highlighted once moved onto.
     pub(super) fn menu_table(
         &self,
         menu: &[MenuEntry],
-        picked: usize,
+        picked: Option<usize>,
         width: usize,
     ) -> Table<'static> {
         let shown: Vec<String> = menu
@@ -256,8 +256,11 @@ impl Ui {
                 let line = super::search::marked(Line::raw(text), query, None, look, look);
                 return Row::new([Cell::from(line)]).style(muted);
             }
-            let name =
-                Cell::from(shown[at].clone()).style(if at == picked { chosen } else { muted });
+            let name = Cell::from(shown[at].clone()).style(if Some(at) == picked {
+                chosen
+            } else {
+                muted
+            });
             let help = Cell::from(pi_store::text::screen_line(entry.help())).style(muted);
             Row::new([name, help])
         });
@@ -279,15 +282,68 @@ impl Ui {
 
     pub(super) fn step_menu(&mut self, action: Action) {
         let menu = self.menu();
-        self.list.step(action == Action::MenuNext, &menu);
-        // A search's list moves the view with it.
-        self.search_follow();
+        if menu.is_empty() {
+            return;
+        }
+        let down = action == Action::MenuNext;
+        if matches!(
+            menu.first(),
+            Some(MenuEntry::Pick { .. } | MenuEntry::Hit { .. })
+        ) {
+            self.list.step_picker(down, &menu);
+            // A search's list moves the view with it.
+            self.search_follow();
+            return;
+        }
+        let (origin, origin_cursor) = match self.list.preview.take() {
+            Some(p) if self.editor.text() == p.applied => (p.origin, p.origin_cursor),
+            _ => (self.editor.text().to_string(), self.editor.cursor()),
+        };
+        self.list.step_completion(down, &menu);
+        match self.list.picked {
+            None => {
+                self.editor.set_line_at(&origin, origin_cursor);
+            }
+            Some(at) => match &menu[at] {
+                MenuEntry::Completion(c) => {
+                    let applied = c.line.clone();
+                    self.editor.set_line(&applied);
+                    self.list.preview = Some(Preview {
+                        origin,
+                        origin_cursor,
+                        applied,
+                    });
+                }
+                MenuEntry::File {
+                    start,
+                    end,
+                    lead,
+                    path,
+                    dir,
+                    ..
+                } => {
+                    let token = file_token(lead, path, *dir, false);
+                    self.editor.set_line_at(&origin, origin_cursor);
+                    self.editor.splice(*start, *end, &token);
+                    let applied = self.editor.text().to_string();
+                    self.list.preview = Some(Preview {
+                        origin,
+                        origin_cursor,
+                        applied,
+                    });
+                }
+                MenuEntry::Hit { .. } | MenuEntry::Pick { .. } => {}
+            },
+        }
     }
 
     // Follow the selected prompt once per change, leaving subsequent
     // scrolling free to read its surroundings.
     pub(super) fn rewind_follow(&mut self, view: &View, menu: &[MenuEntry]) -> Option<Place> {
-        let picked = self.list.highlighted(menu);
+        let picked = self
+            .list
+            .highlighted(menu)
+            .unwrap_or_else(|| self.list.anchor(menu));
         let id = match menu.get(picked) {
             Some(MenuEntry::Completion(c)) => c
                 .line
@@ -349,14 +405,25 @@ pub(super) enum Path {
     Directory,
 }
 
+// Active completion browsing snapshot while stepping through candidates:
+// `origin` keeps the menu anchored while the selected candidate is filled into
+// the editor, and `fill_start..fill_end` marks the quick-filled suffix that
+// manual typing can overwrite.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) struct Preview {
+    pub origin: String,
+    pub origin_cursor: usize,
+    pub applied: String,
+}
+
 // Where the list over the line stands: its highlight and window, kept
 // against the line it grew from, and what was done to it there.
 #[derive(Default)]
 pub(super) struct List {
     // The prompt the view last followed while its completion was selected.
     followed: Option<agent::session::EntryId>,
-    // Which row is highlighted. `None` anchors a fresh list on its bottom
-    // row, and says nobody moved to one.
+    // Which row is highlighted. `None` leaves completion candidates unhighlighted
+    // until the user moves onto one.
     pub(super) picked: Option<usize>,
     // The first shown row, kept across frames: rebuilt from zero, the window
     // would pin the highlight to its bottom edge.
@@ -368,8 +435,20 @@ pub(super) struct List {
     dismissed_at: Option<String>,
     // A line a key put there, which dismissing its list takes back untouched.
     pub(super) seeded: Option<String>,
+    // Completion preview currently placed into the editor via `MenuNext`/`MenuPrevious`.
+    pub(super) preview: Option<Preview>,
     // A question's options marked so far, where several may be.
     pub(super) marked: BTreeSet<usize>,
+}
+
+fn file_token(lead: &str, path: &str, dir: bool, trailing_space: bool) -> String {
+    if dir {
+        format!("{lead}{path}/")
+    } else if trailing_space {
+        format!("{lead}{path} ")
+    } else {
+        format!("{lead}{path}")
+    }
 }
 
 impl List {
@@ -377,10 +456,40 @@ impl List {
         self.dismissed_at = Some(line.to_string());
     }
 
-    // A fresh list: the highlight back on the bottom row, in sight.
+    pub(super) fn clear_preview(&mut self) {
+        if self.preview.take().is_some() {
+            self.picked = None;
+        }
+    }
+
+    // If `current` still matches the previewed line, stay anchored on `origin`;
+    // otherwise drop stale preview state.
+    pub(super) fn browsing(&mut self, current: &str) -> Option<(String, usize)> {
+        if let Some(p) = &self.preview {
+            if current == p.applied {
+                return Some((p.origin.clone(), p.origin_cursor));
+            }
+            self.preview = None;
+        }
+        None
+    }
+
+    // Undo an active preview back to what the user typed before stepping.
+    pub(super) fn take_preview(&mut self, current: &str) -> Option<(String, usize)> {
+        let p = self.preview.take()?;
+        self.picked = None;
+        if current == p.applied {
+            Some((p.origin, p.origin_cursor))
+        } else {
+            None
+        }
+    }
+
+    // A fresh list: nothing highlighted on completions.
     pub(super) fn restart(&mut self) {
         (self.picked, self.top) = (None, 0);
         self.followed = None;
+        self.preview = None;
     }
 
     // Kept against `line`: another one starts the list over.
@@ -391,30 +500,51 @@ impl List {
         }
     }
 
-    // The highlighted row of `menu`, clamped: a list can change under the
-    // same line. Nobody having moved, it is the row the list reads from:
-    // the bottom, nearest the line, for one that grows away from it; the
-    // top for a question, whose options read downward from the first.
-    pub(super) fn highlighted(&self, menu: &[MenuEntry]) -> usize {
+    // The row to keep visible in the menu viewport when `picked` is `None`:
+    // the bottom, nearest the line, for completions/search; top for questions.
+    pub(super) fn anchor(&self, menu: &[MenuEntry]) -> usize {
         let last = menu.len().saturating_sub(1);
-        let fresh = match menu.first() {
+        match menu.first() {
             Some(MenuEntry::Pick { .. }) => 0,
             _ => last,
-        };
-        self.picked.unwrap_or(fresh).min(last)
+        }
     }
 
-    // From where the list reads now, not an end of its own choosing; past
-    // an end it comes back on the other.
-    fn step(&mut self, down: bool, menu: &[MenuEntry]) {
+    // Highlighted row, if any. Question pickers highlight their first/selected
+    // option; completion lists stay unhighlighted until stepped into.
+    pub(super) fn highlighted(&self, menu: &[MenuEntry]) -> Option<usize> {
+        let last = menu.len().saturating_sub(1);
+        if menu.is_empty() {
+            return None;
+        }
+        match menu.first() {
+            Some(MenuEntry::Pick { .. }) => Some(self.picked.unwrap_or(0).min(last)),
+            Some(MenuEntry::Hit { .. }) => Some(self.picked.unwrap_or(last).min(last)),
+            _ => self.picked.map(|at| at.min(last)),
+        }
+    }
+
+    fn step_picker(&mut self, down: bool, menu: &[MenuEntry]) {
         let n = menu.len().saturating_sub(1);
-        let at = self.highlighted(menu);
+        let at = self.highlighted(menu).unwrap_or(0);
         self.picked = Some(match down {
             true if at >= n => 0,
             true => at + 1,
             false if at == 0 => n,
             false => at - 1,
         });
+    }
+
+    fn step_completion(&mut self, down: bool, menu: &[MenuEntry]) {
+        let last = menu.len().saturating_sub(1);
+        self.picked = match (down, self.picked) {
+            (true, None) => Some(0),
+            (true, Some(at)) if at >= last => None,
+            (true, Some(at)) => Some(at + 1),
+            (false, None) => Some(last),
+            (false, Some(0)) => None,
+            (false, Some(at)) => Some(at - 1),
+        };
     }
 
     // Where several may be picked, the option at `at` in or out.
@@ -430,8 +560,7 @@ impl List {
 #[derive(Clone)]
 pub(super) enum MenuEntry {
     Completion(Candidate),
-    // A path: accepting splices `lead` and `path` over the token it grew
-    // from — Enter applies it and stays, where a command submits.
+    // A path: Tab splices `lead` and `path` over the token it grew from.
     File {
         start: usize,
         end: usize,
@@ -439,8 +568,6 @@ pub(super) enum MenuEntry {
         lead: &'static str,
         path: String,
         dir: bool,
-        // As a `Candidate`'s: Enter takes it only once moved to.
-        picked_only: bool,
     },
     // A hit: the row it is on, and which of that row's matches it is.
     Hit {
@@ -460,17 +587,6 @@ impl MenuEntry {
             MenuEntry::Completion(c) => &c.show,
             MenuEntry::File { show, .. } => show,
             MenuEntry::Hit { show, .. } | MenuEntry::Pick { show, .. } => show,
-        }
-    }
-
-    // Whether enter takes this row when it is the highlighted one, `moved`
-    // to or not: one that would turn what was typed into something else
-    // waits to be moved to, and until then enter sends the line.
-    pub(super) fn taken_by_enter(&self, moved: bool) -> bool {
-        match self {
-            MenuEntry::Completion(c) => !c.picked_only || moved,
-            MenuEntry::File { picked_only, .. } => !picked_only || moved,
-            MenuEntry::Hit { .. } | MenuEntry::Pick { .. } => true,
         }
     }
 

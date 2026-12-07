@@ -104,7 +104,12 @@ async fn an_echoed_prompt_gets_its_rewind_position_when_sent() {
         )),
     })
     .await;
-    crate::tui::view::opened(&mut tui.views, tui.core.session(), &tui.ui.paint);
+    crate::tui::view::opened(
+        &mut tui.views,
+        tui.core.session(),
+        &tui.ui.paint,
+        tui.ui.show_thinking,
+    );
     tui.echo("a prompt\nwith two lines");
     tui.start_turn(crate::tui::clipboard::prompt(
         "a prompt\nwith two lines".into(),
@@ -220,7 +225,7 @@ async fn the_rewind_of_a_session_with_no_transcript_says_so() {
     assert!(tui.ui.editor.is_empty(), "there is nothing to go back to");
 }
 
-// `/new` and `/worktree` to an open checkout both answer empty; a
+// `/new` and switching to an open checkout both answer empty; a
 // dismiss-for-nothing overlay is worse than silence.
 #[tokio::test]
 async fn an_empty_command_page_is_not_opened() {
@@ -579,9 +584,12 @@ fn edit_completes_home_relative_files_as_command_arguments() {
     assert!(menu[1].help().starts_with("[USER]"));
 
     ui.editor.set_line("/edit ~/");
+    let key = |code| crate::tui::TermEvent::Key(KeyEvent::new(code, KeyModifiers::NONE));
+    let asked = ui.key(&session, &mut view, key(KeyCode::Tab), false);
+    assert!(matches!(asked, Asked::Own(Deed::Nothing)));
+    assert_eq!(ui.editor.text(), format!("/edit {name}"));
 
-    let enter = crate::tui::TermEvent::Key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
-    let asked = ui.key(&session, &mut view, enter, false);
+    let asked = ui.key(&session, &mut view, key(KeyCode::Enter), false);
     assert!(matches!(asked, Asked::Core(Intent::Builtin(Builtin::Edit(file))) if file == name));
 }
 
@@ -595,16 +603,17 @@ fn accepting_a_subcommand_or_tool_key_continues_into_its_arguments() {
     ui.lists.checkouts.set(Vec::new()).unwrap();
     let (_dir, session) = a_running_session();
     let mut view = View::default();
-    for (prefix, completed) in [
-        ("/mcp r", "/mcp restart "),
-        ("/worktree r", "/worktree rm "),
-        ("/read p", "/read path="),
+    let tab = || crate::tui::TermEvent::Key(KeyEvent::new(KeyCode::Tab, KeyModifiers::NONE));
+    for (prefix, filled, completed) in [
+        ("/mcp r", "/mcp restart", "/mcp restart "),
+        ("/session w", "/session worktree", "/session worktree "),
+        ("/read p", "/read path=", "/read path="),
     ] {
         ui.editor.set_line(prefix);
         assert_eq!(ui.menu().len(), 1);
         ui.step_menu(Action::MenuPrevious);
-        let enter = crate::tui::TermEvent::Key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
-        let asked = ui.key(&session, &mut view, enter, false);
+        assert_eq!(ui.editor.text(), filled);
+        let asked = ui.key(&session, &mut view, tab(), false);
         assert!(
             matches!(asked, Asked::Own(Deed::Nothing)),
             "{prefix}: {asked:?}"
@@ -612,6 +621,16 @@ fn accepting_a_subcommand_or_tool_key_continues_into_its_arguments() {
         assert_eq!(ui.editor.text(), completed);
         assert!(ui.submitted.is_none());
     }
+
+    // Quick-filled subcommands are replaced when the user starts typing instead.
+    ui.editor.set_line("/session ");
+    ui.step_menu(Action::MenuPrevious);
+    assert_eq!(ui.editor.text(), "/session close");
+    ui.key(&session, &mut view, typed('s'), false);
+    assert_eq!(ui.editor.text(), "/session s");
+    assert_eq!(ui.menu().len(), 1);
+    assert_eq!(ui.menu()[0].show(), "stop");
+    assert!(ui.highlighted().is_none());
 }
 
 #[test]

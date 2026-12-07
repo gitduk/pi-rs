@@ -16,12 +16,14 @@ pub struct Runtime {
     events: VecDeque<Event>,
     completed: Option<Done>,
     fallback: Arc<Table>,
-    closing: bool,
+    pub(super) closing: bool,
     next_session: usize,
     // A title written off the run, waiting for the loop to file it: the
     // session's row has one writer, and this is where it writes.
     titles: tokio::sync::mpsc::UnboundedSender<crate::core::title::Titled>,
     titled: tokio::sync::mpsc::UnboundedReceiver<crate::core::title::Titled>,
+    // Peer `(source_session, event_id)` to notify if an execution started by `tell` fails/stops.
+    pub(super) peer_senders: HashMap<u64, (String, String)>,
 }
 
 impl Default for Runtime {
@@ -37,6 +39,7 @@ impl Default for Runtime {
             next_session: 0,
             titles,
             titled,
+            peer_senders: HashMap::default(),
         }
     }
 }
@@ -149,6 +152,9 @@ impl Core {
         if asked_by_person && previous == 0 {
             self.start_title(at, input.prompt().shown_text().to_owned());
         }
+        let peer_sender = matches!(request.origin, crate::driver::Origin::Message(_))
+            .then(|| crate::execution::messages::peer_reply_target(input.message()))
+            .flatten();
         let mut entries = self.sessions[at]
             .session()
             .map(|session| session.entries()[previous..].to_vec())
@@ -165,6 +171,9 @@ impl Core {
         )?;
         let message = opened.run.message();
         entries.extend(opened.entries);
+        if let Some(peer_sender) = peer_sender {
+            self.runtime.peer_senders.insert(request.id, peer_sender);
+        }
         self.runtime.spawn(
             Owner {
                 request,

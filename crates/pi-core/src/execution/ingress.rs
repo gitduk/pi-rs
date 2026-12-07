@@ -7,6 +7,8 @@ use crate::driver::Origin;
 use ::execution::channel::Receipt;
 use message::WireMessage;
 use std::path::PathBuf;
+use std::sync::Arc;
+use tokio::sync::Notify;
 
 #[derive(Debug, thiserror::Error)]
 pub(crate) enum SubmitError {
@@ -23,6 +25,7 @@ pub(crate) struct Ingress {
     pub queue: Queue,
     pub session: u64,
     accepting: std::sync::Mutex<bool>,
+    wake: Option<Arc<Notify>>,
 }
 
 impl Ingress {
@@ -33,7 +36,13 @@ impl Ingress {
             messages,
             queue,
             accepting: std::sync::Mutex::new(true),
+            wake: None,
         }
+    }
+
+    pub fn with_wake(mut self, wake: Arc<Notify>) -> Self {
+        self.wake = Some(wake);
+        self
     }
 
     pub fn close(&self) {
@@ -69,6 +78,9 @@ impl Ingress {
                     line: None,
                     note: String::new(),
                 });
+                if let Some(wake) = &self.wake {
+                    wake.notify_one();
+                }
                 (request, None)
             }
             Admission::Existing { request, response } => (request, response),

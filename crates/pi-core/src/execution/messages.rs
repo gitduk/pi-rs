@@ -2,6 +2,7 @@
 
 mod admission;
 mod observe;
+pub(crate) use admission::peer_reply_target;
 pub use admission::{Admission, AdmittedInput};
 pub use observe::{Cursor, Observation, Observed};
 

@@ -52,7 +52,7 @@ A model id that contains `/` keeps it:
 
 ## When a list is read
 
-Run `/model --refresh` to replace the saved catalog with lists for the
+Run `/model refresh` to replace the saved catalog with lists for the
 currently configured providers. If a request fails, pi keeps the last
 successful list for that connection. Lists are saved in the `models` field
 of `~/.pi/.pi.json`, or `$PI_HOME/.pi/.pi.json` when `PI_HOME` is set, and

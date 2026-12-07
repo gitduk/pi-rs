@@ -2,8 +2,8 @@
 //! candidates and placeholders all read the same declaration.
 
 use super::{
-    Acceptance, Candidate, Choice, Command, EditChoice, offer, params, session_facts, slash_tools,
-    tool_args, tool_help,
+    Candidate, Choice, Command, EditChoice, offer, params, session_facts, slash_tools, tool_args,
+    tool_help,
 };
 use pi_store::session::ResumeChoice;
 use std::sync::Arc;
@@ -17,7 +17,6 @@ pub enum Values {
     Models,
     Sessions,
     Worktrees,
-    LinkedWorktrees,
     Editable,
     Said,
     Servers,
@@ -40,7 +39,6 @@ impl Parameter {
             | Values::Models
             | Values::Sessions
             | Values::Worktrees
-            | Values::LinkedWorktrees
             | Values::Editable
             | Values::Said
             | Values::Servers
@@ -270,9 +268,7 @@ impl<'a> Input<'a> {
                         show: c.word.to_string(),
                         line: c.word.to_string(),
                         help: c.help.to_string(),
-                        accept: Acceptance::Run,
                         more: !c.args.is_empty(),
-                        picked_only: false,
                     })
                     .collect();
                 if let Some(tools) = self.tools {
@@ -283,9 +279,7 @@ impl<'a> Input<'a> {
                                 show: format!("/{}", t.name()),
                                 line: format!("/{}", t.name()),
                                 help: tool_help(t.as_ref()),
-                                accept: Acceptance::Run,
                                 more: params(&t.schema()).next().is_some(),
-                                picked_only: true,
                             }),
                     );
                 }
@@ -308,25 +302,22 @@ impl<'a> Input<'a> {
                     Args::None => Vec::new(),
                     Args::Value(p) => values(p.values, head, typed, sources, self.tools),
                     Args::Subcommands { commands, fallback } => {
-                        // Keep ordinary values first to preserve their default rank.
-                        // Subcommands require an explicit choice.
+                        // Keep ordinary values first to preserve their default rank;
+                        // once a subcommand word is typed in full, hide it.
                         let mut offered = fallback.map_or_else(Vec::new, |p| {
                             values(p.values, head, typed, sources, self.tools)
                         });
-                        offered.extend(commands.iter().filter(|c| c.word.starts_with(typed)).map(
-                            |c| Candidate {
-                                show: c.word.into(),
-                                line: format!("{head}{}", c.word),
-                                help: c.help.into(),
-                                accept: if c.args.is_empty() {
-                                    Acceptance::Run
-                                } else {
-                                    Acceptance::Continue
-                                },
-                                more: !c.args.is_empty(),
-                                picked_only: true,
-                            },
-                        ));
+                        offered.extend(
+                            commands
+                                .iter()
+                                .filter(|c| c.word.starts_with(typed) && c.word != typed)
+                                .map(|c| Candidate {
+                                    show: c.word.into(),
+                                    line: format!("{head}{}", c.word),
+                                    help: c.help.into(),
+                                    more: !c.args.is_empty(),
+                                }),
+                        );
                         offered
                     }
                 }
@@ -354,11 +345,7 @@ fn values(
                 .collect();
             offer(&choices, head, typed)
         }
-        Values::Models
-        | Values::Worktrees
-        | Values::LinkedWorktrees
-        | Values::Servers
-        | Values::Context
+        Values::Models | Values::Worktrees | Values::Servers | Values::Context
             if typed.contains(char::is_whitespace) =>
         {
             Vec::new()
@@ -381,22 +368,16 @@ fn values(
             choices.into_iter().map(|c| c.candidate(head)).collect()
         }
         Values::Worktrees => offer(sources.worktrees.map_or(&[], |f| f()), head, typed),
-        Values::LinkedWorktrees => {
-            let trees: &[Choice] = sources.worktrees.map_or(&[], |f| f());
-            explicit_choices(trees.get(1..).unwrap_or_default(), head, typed)
-        }
         Values::Editable => edit_choices(sources.editable.map_or(&[], |f| f()), head, typed),
         Values::Context => {
             let choices: Vec<_> = super::context::items(sources.prompt_blocks, tools)
                 .into_iter()
                 .map(|item| item.choice)
                 .collect();
-            explicit_choices(&choices, head, typed)
+            offer(&choices, head, typed)
         }
 
-        Values::Servers => {
-            explicit_choices(&sources.servers.map_or_else(Vec::new, |f| f()), head, typed)
-        }
+        Values::Servers => offer(&sources.servers.map_or_else(Vec::new, |f| f()), head, typed),
         Values::Said => {
             let named = sources.said.iter().any(|s| s.name == typed);
             sources
@@ -414,9 +395,7 @@ fn values(
                     show: s.note.clone(),
                     line: format!("{head}{}", s.name),
                     help: String::new(),
-                    accept: Acceptance::Run,
                     more: false,
-                    picked_only: false,
                 })
                 .collect()
         }
@@ -439,26 +418,12 @@ fn values(
                 .map(|(s, help)| Candidate {
                     show: s.label(),
                     line: format!("{head}{}", s.id),
-                    accept: Acceptance::Run,
                     help,
                     more: false,
-                    picked_only: false,
                 })
                 .collect()
         }
     }
-}
-
-// An empty name can mean listing or operating on the whole set. An unchosen
-// suggestion must not silently narrow that operation to the first item.
-fn explicit_choices(choices: &[Choice], head: &str, typed: &str) -> Vec<Candidate> {
-    let mut offered = offer(choices, head, typed);
-    if typed.is_empty() || choices.iter().any(|choice| choice.name == typed) {
-        for candidate in &mut offered {
-            candidate.picked_only = true;
-        }
-    }
-    offered
 }
 
 fn edit_choices(files: &[EditChoice], head: &str, typed: &str) -> Vec<Candidate> {
@@ -575,13 +540,10 @@ mod tests {
         let rows = resolve("/mcp ");
         assert_eq!(rows.len(), 1);
         assert_eq!(rows[0].line, "/mcp restart");
-        assert!(rows[0].more && rows[0].picked_only);
-        assert_eq!(rows[0].accept, Acceptance::Continue);
+        assert!(rows[0].more);
         assert_eq!(calls.get(), 0);
-        assert!(
-            resolve("/mcp restart ")[0].picked_only,
-            "an empty name still means all servers"
-        );
+        assert!(resolve("/mcp restart").is_empty());
+        assert_eq!(resolve("/mcp restart ")[0].line, "/mcp restart alpha");
         assert_eq!(resolve("/mcp restart a")[0].line, "/mcp restart alpha");
         assert_eq!(calls.get(), 2);
         assert!(resolve("/mcp restart alpha extra").is_empty());
@@ -589,7 +551,7 @@ mod tests {
         for (line, hint) in [
             ("/mcp ", "[restart [name]]"),
             ("/mcp restart ", "[name]"),
-            ("/worktree rm ", "[name]"),
+            ("/session worktree ", "[names]"),
         ] {
             assert_eq!(
                 Input::new(line, line.len(), BUILTIN, None)

@@ -158,8 +158,6 @@ pub(super) fn surface(dir: &std::path::Path) -> crate::tui::Tui {
         executions: None,
         services: None,
         naming: false,
-        removals: Default::default(),
-        trees: None,
         surface: crate::tui::WORDS,
     };
     crate::tui::Tui::on_test_screen(core)

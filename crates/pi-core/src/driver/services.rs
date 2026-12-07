@@ -108,9 +108,12 @@ pub struct Peer {
     /// Whether the terminal last said this session has the person's attention.
     #[serde(default)]
     pub focused: bool,
-    /// Unix seconds when the person last spoke here; `started` until they do.
+    /// Unix seconds when the person last spoke here; `0` until they do.
     #[serde(default)]
     pub seen: u64,
+    /// Whether this session is currently waiting on a human answer (`ask`).
+    #[serde(default)]
+    pub waiting: bool,
 }
 
 /// Where each session puts its socket and its peer meta: the one place a
@@ -358,6 +361,11 @@ impl Services {
         self.remark(session, |peer| peer.focused = focused);
     }
 
+    /// Record whether this session is waiting on a human answer.
+    pub fn set_waiting(&self, session: &str, waiting: bool) {
+        self.remark(session, |peer| peer.waiting = waiting);
+    }
+
     /// Record that the person just spoke here.
     pub fn touch(&self, session: &str) {
         let at = agent::session::now();
@@ -472,9 +480,10 @@ impl Services {
             started,
             role: role.unwrap_or_default(),
             // Until the terminal says otherwise: a session that never reports
-            // focus is still reachable, just never the master.
+            // focus or receives human input is still reachable, never the master.
             focused: false,
-            seen: started,
+            seen: 0,
+            waiting: false,
         };
         match serde_json::to_vec(&peer) {
             Ok(bytes) => {
