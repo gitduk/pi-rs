@@ -25,19 +25,25 @@ pub fn read(tools: &Path) -> Vec<(String, String)> {
 
 // The whole file, every time: it is small, and an edit has to reach the next
 // call without a restart.
-fn values(path: &Path) -> Vec<(String, String)> {
+pub(crate) fn values(path: &Path) -> Vec<(String, String)> {
     std::fs::read_to_string(path)
         .map(|text| parse(&text))
         .unwrap_or_default()
 }
 
+/// What `name` is set to in `pairs`, the last say winning; none when unset.
+pub(crate) fn lookup(pairs: &[(String, String)], name: &str) -> Option<String> {
+    pairs
+        .iter()
+        .rev()
+        .find_map(|(key, value)| (key == name).then(|| value.clone()))
+}
+
 /// What `name` is set to in the env file at `path`, the last say winning;
 /// none when it is not set.
+#[cfg(test)]
 pub(crate) fn value(path: &Path, name: &str) -> Option<String> {
-    values(path)
-        .into_iter()
-        .rev()
-        .find_map(|(key, value)| (key == name).then_some(value))
+    lookup(&values(path), name)
 }
 
 // Literal values: no expansion, no escapes, nothing run. A line that is not

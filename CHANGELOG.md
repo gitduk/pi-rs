@@ -121,6 +121,9 @@ Releases before 3.0.0 are recorded in the commit history, not here.
 
 ### Fixed
 
+- A settings file full of `$NAME` keys reads `$PI_HOME/.env` once per pass
+  rather than once per key, so an array of credentials no longer reparses it
+  once per credential.
 - `tell` wakes idle sessions immediately instead of waiting for the one-second
   background poll, switching tabs updates per-session terminal focus so the
   previous tab does not stay marked focused, freshly opened sessions start with

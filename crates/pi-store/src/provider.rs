@@ -253,14 +253,12 @@ impl Provider {
     /// The credentials, with the same environment expansion as model keys: a
     /// variable that is unset drops its entry.
     pub fn keys(&self) -> Vec<String> {
-        self.written()
-            .filter_map(crate::config::expand_key)
-            .collect()
+        crate::config::expand_keys(self.written()).collect()
     }
 
     /// The first credential that resolves, for a caller that asks the host once.
     pub fn key(&self) -> Option<String> {
-        self.written().find_map(crate::config::expand_key)
+        crate::config::expand_keys(self.written()).next()
     }
 
     /// The headers as sent, read the same way: one whose variable is unset is
@@ -647,6 +645,14 @@ mod tests {
             found["b"]["pricing"].get("cache_read_per_mtok").is_none(),
             "an unmapped rate stays out"
         );
+    }
+
+    #[test]
+    fn key_array_skips_unset_env_entries_for_key_and_keys() {
+        let p = provider("api_key = [\"$PI_TEST_KEY_UNSET\", \"$PATH\", \"literal-key\"]\n");
+        let path = std::env::var("PATH").expect("PATH set in test env");
+        assert_eq!(p.key().as_deref(), Some(path.as_str()));
+        assert_eq!(p.keys(), vec![path, "literal-key".to_string()]);
     }
 
     #[test]

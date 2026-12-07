@@ -222,8 +222,9 @@ impl McpServer {
 }
 
 pub(crate) fn expanded(map: &BTreeMap<String, String>) -> Vec<(String, String)> {
+    let mut env = EnvCache::default();
     map.iter()
-        .filter_map(|(k, v)| Some((k.clone(), expand_key(v)?)))
+        .filter_map(|(k, v)| Some((k.clone(), env.resolve(v)?)))
         .collect()
 }
 
@@ -580,20 +581,46 @@ impl Config {
     }
 }
 
-/// `$NAME` reads that environment variable, else what `$PI_HOME/.env` sets;
-/// one set to nothing counts as unset. Anything else is the key itself.
-/// The one spelling of the credential contract, for every key in the file.
-pub(crate) fn expand_key(raw: &str) -> Option<String> {
-    expand_key_from(crate::envfile::home_file().as_deref(), raw)
+#[derive(Default)]
+struct EnvCache {
+    pairs: Option<Vec<(String, String)>>,
 }
 
-/// [`expand_key`] with `file` standing in for `$PI_HOME/.env`.
+impl EnvCache {
+    fn resolve(&mut self, raw: &str) -> Option<String> {
+        expand_key_with(raw, |name| {
+            let pairs = self.pairs.get_or_insert_with(|| {
+                crate::envfile::home_file()
+                    .map(|path| crate::envfile::values(&path))
+                    .unwrap_or_default()
+            });
+            crate::envfile::lookup(pairs, name)
+        })
+    }
+}
+
+/// `$NAME` reads that environment variable, else what `$PI_HOME/.env` sets;
+/// one set to nothing counts as unset. Anything else is the key itself.
+/// Reads `$PI_HOME/.env` lazily at most once across all items.
+pub(crate) fn expand_keys<'a>(
+    raws: impl IntoIterator<Item = &'a str>,
+) -> impl Iterator<Item = String> {
+    let mut env = EnvCache::default();
+    raws.into_iter().filter_map(move |raw| env.resolve(raw))
+}
+
+/// [`expand_keys`] for tests with `file` standing in for `$PI_HOME/.env`.
+#[cfg(test)]
 fn expand_key_from(file: Option<&Path>, raw: &str) -> Option<String> {
+    expand_key_with(raw, |name| crate::envfile::value(file?, name))
+}
+
+fn expand_key_with(raw: &str, from_file: impl FnOnce(&str) -> Option<String>) -> Option<String> {
     match raw.strip_prefix('$') {
         None => Some(raw.to_string()),
         Some(name) => std::env::var(name)
             .ok()
-            .or_else(|| crate::envfile::value(file?, name))
+            .or_else(|| from_file(name))
             .filter(|value| !value.is_empty()),
     }
 }
