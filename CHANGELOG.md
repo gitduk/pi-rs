@@ -11,6 +11,9 @@ Releases before 3.0.0 are recorded in the commit history, not here.
 
 ### Added
 
+- `provider.<name>.api_key` takes one key or an array of them: an array goes
+  out one key per request, in turn, so several accounts on one provider share
+  the load and a retry lands on the next key.
 - `/tell <target|all> <message>` lets the operator dispatch instructions directly
   to teammates in the current repository without switching tabs; `/peers` opens
   a human-facing overview of open tabs and repo peers; `/session stop [all]`

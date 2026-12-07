@@ -55,6 +55,57 @@ impl PricePaths {
     }
 }
 
+/// A connection's credential: one key, or several used in turn.
+#[derive(Clone, Debug, PartialEq, Serialize)]
+#[serde(untagged)]
+pub enum Credentials {
+    One(String),
+    Many(Vec<String>),
+}
+
+// Hand-written: `untagged` reports only a variant mismatch.
+impl<'de> Deserialize<'de> for Credentials {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        deserializer.deserialize_any(Keys)
+    }
+}
+
+struct Keys;
+
+impl<'de> serde::de::Visitor<'de> for Keys {
+    type Value = Credentials;
+
+    fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("a string or an array of strings")
+    }
+
+    fn visit_str<E: serde::de::Error>(self, key: &str) -> Result<Credentials, E> {
+        Ok(Credentials::One(key.to_owned()))
+    }
+
+    fn visit_string<E: serde::de::Error>(self, key: String) -> Result<Credentials, E> {
+        Ok(Credentials::One(key))
+    }
+
+    fn visit_seq<A: serde::de::SeqAccess<'de>>(self, mut seq: A) -> Result<Credentials, A::Error> {
+        let mut keys = Vec::new();
+        while let Some(key) = seq.next_element()? {
+            keys.push(key);
+        }
+        Ok(Credentials::Many(keys))
+    }
+}
+
+impl Credentials {
+    /// Each key as written, `$NAME` unread.
+    fn iter(&self) -> std::slice::Iter<'_, String> {
+        match self {
+            Self::One(key) => std::slice::from_ref(key).iter(),
+            Self::Many(keys) => keys.iter(),
+        }
+    }
+}
+
 /// A connection and a small field mapping, shared by all models on that host.
 #[derive(Clone, PartialEq, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
@@ -62,7 +113,7 @@ pub struct Provider {
     pub base_url: String,
     pub format: FormatArg,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub api_key: Option<String>,
+    pub api_key: Option<Credentials>,
     #[serde(default)]
     pub cache_control: CacheControl,
     /// An explicit catalog URL, when it is not at the connection's models path.
@@ -191,9 +242,25 @@ impl Provider {
         }
     }
 
-    /// The credential, with the same environment expansion as model keys.
+    /// Each credential as written, `$NAME` unread.
+    pub(crate) fn written(&self) -> impl Iterator<Item = &str> {
+        self.api_key
+            .iter()
+            .flat_map(Credentials::iter)
+            .map(String::as_str)
+    }
+
+    /// The credentials, with the same environment expansion as model keys: a
+    /// variable that is unset drops its entry.
+    pub fn keys(&self) -> Vec<String> {
+        self.written()
+            .filter_map(crate::config::expand_key)
+            .collect()
+    }
+
+    /// The first credential that resolves, for a caller that asks the host once.
     pub fn key(&self) -> Option<String> {
-        self.api_key.as_deref().and_then(crate::config::expand_key)
+        self.written().find_map(crate::config::expand_key)
     }
 
     /// The headers as sent, read the same way: one whose variable is unset is
@@ -206,6 +273,11 @@ impl Provider {
     pub fn check(&self, name: &str) -> Result<()> {
         if name.is_empty() || name.contains('/') {
             bail!("provider names must be nonempty and contain no `/`: {name:?}");
+        }
+        if let Some(Credentials::Many(keys)) = &self.api_key
+            && keys.is_empty()
+        {
+            bail!("provider.{name}.api_key: an array of keys cannot be empty");
         }
         for (field, path) in [
             ("models_path", Some(self.models_path.as_str())),

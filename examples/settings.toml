@@ -12,6 +12,8 @@
 # selection name is provider/model-id; requests carry only the model ID.
 # Project overrides live in .pi/settings.toml. Changing a provider's base_url
 # or models_url clears an inherited key; set api_key explicitly for that target.
+# `api_key` takes one key or an array of them (`["$KEY_A", "$KEY_B"]`); an array
+# goes out one key per request, in turn, so several accounts share the load.
 #
 # To change more than these keys, ask pi: the built-in `pi-setup` skill reads
 # this file as its field reference.

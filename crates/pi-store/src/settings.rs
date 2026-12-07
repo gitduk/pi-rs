@@ -169,15 +169,12 @@ api_key = "original-key"
             "[provider.local]\nmodels_url = \"https://other.example/models\"\n",
         ] {
             let config = with_provider_patch(patch).config().unwrap();
-            assert_eq!(config.key_for("local/m"), None, "patch: {patch}");
+            assert!(config.keys_for("local/m").is_empty(), "patch: {patch}");
         }
         let config = with_provider_patch(
             "[provider.local]\nbase_url = \"https://other.example/v1\"\napi_key = \"replacement-key\"\n",
         ).config().unwrap();
-        assert_eq!(
-            config.key_for("local/m").as_deref(),
-            Some("replacement-key")
-        );
+        assert_eq!(config.keys_for("local/m"), ["replacement-key"]);
     }
 
     #[test]
@@ -243,7 +240,7 @@ authorization = "Bearer original"
         )
         .config()
         .unwrap();
-        assert_eq!(config.key_for("local/m").as_deref(), Some("original-key"));
+        assert_eq!(config.keys_for("local/m"), ["original-key"]);
         assert_eq!(config.provider["local"].models_path, "models");
         assert_eq!(config.provider["local"].context_window, "limit.context");
     }
@@ -267,7 +264,7 @@ authorization = "Bearer original"
             "http://127.0.0.1:3425/v1"
         );
         assert_eq!(config.provider["local"].models_path, "models");
-        assert_eq!(config.key_for("local/m").as_deref(), Some("user-key"));
+        assert_eq!(config.keys_for("local/m"), ["user-key"]);
 
         std::fs::write(&user, "").unwrap();
         let incomplete = Settings::load(Some(user.to_str().unwrap()), dir.path()).unwrap();

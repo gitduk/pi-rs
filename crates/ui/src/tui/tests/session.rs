@@ -1067,10 +1067,7 @@ fn a_key_only_reload_replaces_the_running_connection() {
         &before,
         &tui.core.session().agent().model
     ));
-    assert_eq!(
-        tui.core.config().key_for("local/m").as_deref(),
-        Some("new-test-key")
-    );
+    assert_eq!(tui.core.config().keys_for("local/m"), ["new-test-key"]);
 }
 
 // A reload follows the running model's entry: a changed one moves the session

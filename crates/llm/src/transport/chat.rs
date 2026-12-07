@@ -13,7 +13,7 @@ use serde_json::{Value, json};
 use std::collections::BTreeSet;
 use std::sync::Mutex;
 
-use super::{Call, FAILED, Forced, Shared, Transport, forced, max_output_tokens};
+use super::{Call, Credentials, FAILED, Forced, Shared, Transport, forced, max_output_tokens};
 use crate::error::{LlmError, Result};
 use crate::message::{
     AssistantContent, Image, Message, Replay, ToolResult, ToolResultContent, UserContent,
@@ -24,16 +24,16 @@ use crate::stream::{BlockKind, StopReason, StreamEvent, Usage};
 
 pub struct ChatCompletions {
     http: reqwest::Client,
-    api_key: Option<String>,
+    keys: Credentials,
     gaps: Shared,
     without_thinking: Mutex<BTreeSet<(String, String)>>,
 }
 
 impl ChatCompletions {
-    pub fn new(api_key: Option<String>, http: reqwest::Client) -> Self {
+    pub fn new(keys: Vec<String>, http: reqwest::Client) -> Self {
         Self {
             http,
-            api_key,
+            keys: Credentials::new(keys),
             gaps: Shared::new("chat"),
             without_thinking: Mutex::default(),
         }
@@ -442,6 +442,7 @@ impl Transport for ChatCompletions {
         req: &Request,
     ) -> Result<BoxStream<'static, Result<StreamEvent>>> {
         check_format(spec)?;
+        let credential = self.keys.take();
         let mut body = build_body(spec, req);
         let key = (spec.base_url.clone(), spec.model.clone());
         if self
@@ -454,14 +455,14 @@ impl Transport for ChatCompletions {
         }
         let url = format!("{}/chat/completions", spec.base_url.trim_end_matches('/'));
         let response = Call::to(&self.http, "chat", url.clone(), spec, req)
-            .bearer(&self.api_key)
+            .bearer(credential)
             .send(&body)
             .await;
         let resp = match response {
             Err(error) if body.get("thinking").is_some() && rejects_thinking(&error) => {
                 without_effort(&mut body);
                 let response = Call::to(&self.http, "chat", url, spec, req)
-                    .bearer(&self.api_key)
+                    .bearer(credential)
                     .send(&body)
                     .await?;
                 self.without_thinking

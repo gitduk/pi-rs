@@ -3,7 +3,7 @@ use futures::stream::BoxStream;
 use serde_json::{Value, json};
 
 use super::Transport;
-use super::{Gaps, Shared};
+use super::{Credentials, Gaps, Shared};
 use crate::error::{LlmError, Result};
 use crate::message::{
     AssistantContent, Image, Message, Reasoning, Replay, ToolResult, ToolResultContent, UserContent,
@@ -17,17 +17,17 @@ pub const API_VERSION: &str = "2023-06-01";
 
 pub struct Anthropic {
     http: reqwest::Client,
-    api_key: Option<String>,
+    keys: Credentials,
     // Session-lived, not per-request: what a host gets wrong it gets wrong
     // every turn, and the reader needs to hear it once.
     gaps: Shared,
 }
 
 impl Anthropic {
-    pub fn new(api_key: Option<String>, http: reqwest::Client) -> Self {
+    pub fn new(keys: Vec<String>, http: reqwest::Client) -> Self {
         Self {
             http,
-            api_key,
+            keys: Credentials::new(keys),
             gaps: Shared::new("anthropic"),
         }
     }
@@ -381,7 +381,7 @@ impl Transport for Anthropic {
         let url = format!("{}/v1/messages", spec.base_url.trim_end_matches('/'));
         let mut call = super::Call::to(&self.http, "anthropic", url, spec, req)
             .header("anthropic-version", API_VERSION);
-        if let Some(key) = &self.api_key {
+        if let Some(key) = self.keys.take() {
             call = call.header("x-api-key", key);
         }
         let resp = call.send(&body).await?;
