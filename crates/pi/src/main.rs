@@ -317,13 +317,16 @@ async fn start(args: Arc<Args>, interactive: bool) -> Result<Start> {
     // one the agent runs on are the same value, subagent tool and all.
     let resolved = open::arm(&mut ag, Arc::new(resolved), archive, retry, None);
     if !interactive && !args.quiet {
-        for note in dialled.assumed.iter().chain(&resolved.notes) {
-            let note: String = note
-                .lines()
-                .map(pi_store::text::screen_line)
-                .collect::<Vec<_>>()
-                .join("\n");
-            eprintln!("\x1b[{}m{note}\x1b[0m", config.theme.muted.codes());
+        // When `once` will ask the providers about an unknown model, wait for
+        // that answer before speaking about assumed defaults.
+        let deferred = !config.knows(&ag.spec().model);
+        let notes = (!deferred)
+            .then_some(dialled.assumed.as_ref())
+            .flatten()
+            .into_iter()
+            .chain(&resolved.notes);
+        for note in notes {
+            print_muted(config.theme.muted.codes(), note);
         }
     }
 
@@ -406,6 +409,15 @@ fn sweep(store: &session::Store, keep: Option<std::time::Duration>, spare: Optio
 }
 
 // No model named anywhere: where to name one.
+fn print_muted(codes: &str, text: &str) {
+    let clean: String = text
+        .lines()
+        .map(pi_store::text::screen_line)
+        .collect::<Vec<_>>()
+        .join("\n");
+    eprintln!("\x1b[{codes}m{clean}\x1b[0m");
+}
+
 fn no_model(args: &Args) -> anyhow::Error {
     let path = args
         .config
@@ -493,6 +505,8 @@ async fn interactive(start: Start, updated_from: Option<String>) -> Result<Ended
     // only a live connection can take up.
     let role_notes = core.apply_role_model();
     core.note_resolved(role_notes);
+    // A role's preset can name the model, so the question is asked after it.
+    core.discover_unknown_model();
     core::update::watch();
     core::update::check(env!("CARGO_PKG_REPOSITORY"));
     let out = tui::Tui::new(core, drivers, updated(updated_from.as_deref()))?
@@ -590,13 +604,22 @@ async fn once(start: Start, prompt: String) -> Result<Ended> {
         surface: words,
     };
     core.restore_messages()?;
+    let muted = config.theme.muted.codes();
     for note in core.apply_role_model() {
-        eprintln!("\x1b[{}m{note}\x1b[0m", config.theme.muted.codes());
+        print_muted(muted, &note);
+    }
+    // A model no file and no saved list describes: ask the providers, and
+    // take the answer now, since this run has only the one turn.
+    core.discover_unknown_model();
+    for note in core.settle_models().await {
+        if !args.quiet {
+            print_muted(muted, &note);
+        }
     }
     if let Some(note) = core.arm_foreground_shell()
         && !args.quiet
     {
-        eprintln!("\x1b[{}m{note}\x1b[0m", config.theme.muted.codes());
+        print_muted(muted, &note);
     }
 
     // Only the one-shot path prints what a run emits.

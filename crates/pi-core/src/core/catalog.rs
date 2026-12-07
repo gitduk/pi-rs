@@ -17,6 +17,9 @@ use crate::args::Pinned;
 
 // Bound a refresh and the time a tool waits for its result.
 pub(super) const TIMEOUT: Duration = Duration::from_secs(5);
+// How long a start waiting on a list waits in all: the request, plus the local
+// write that follows it.
+const SETTLE: Duration = TIMEOUT.saturating_add(Duration::from_secs(1));
 
 /// A snapshot of the discovered model facts applied to a resolved configuration.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -382,20 +385,26 @@ impl Catalog {
         self.sources = sources;
     }
 
-    fn finish_pending(&mut self) -> Option<Refresh> {
-        match self.pending.as_mut()?.result.try_recv() {
-            Ok(results) => {
-                self.pending = None;
-                Some(self.accept(results))
-            }
-            Err(oneshot::error::TryRecvError::Empty) => None,
-            Err(oneshot::error::TryRecvError::Closed) => {
-                self.pending = None;
-                Some(Refresh {
-                    changed: false,
-                    notes: vec!["model discovery ended without a result".into()],
-                })
-            }
+    fn resolve_saving(&mut self, result: Option<Result<(), String>>) -> Option<Refresh> {
+        self.saving = None;
+        let error = match result {
+            Some(res) => res.err(),
+            None => Some("the write ended without a result".into()),
+        };
+        error.map(|error| Refresh {
+            changed: false,
+            notes: vec![format!("model catalog cache could not be saved — {error}")],
+        })
+    }
+
+    fn resolve_pending(&mut self, result: Option<Results>) -> Refresh {
+        self.pending = None;
+        match result {
+            Some(results) => self.accept(results),
+            None => Refresh {
+                changed: false,
+                notes: vec!["model discovery ended without a result".into()],
+            },
         }
     }
 
@@ -408,20 +417,29 @@ impl Catalog {
     fn poll(&mut self, pinned: &Pinned, config: &Config) -> Option<Refresh> {
         self.configure(pinned, config);
         if let Some(saving) = &mut self.saving {
-            let error = match saving.try_recv() {
-                Ok(result) => result.err(),
-                Err(oneshot::error::TryRecvError::Empty) => return None,
-                Err(oneshot::error::TryRecvError::Closed) => {
-                    Some("the write ended without a result".into())
-                }
+            return match saving.try_recv() {
+                Ok(result) => self.resolve_saving(Some(result)),
+                Err(oneshot::error::TryRecvError::Empty) => None,
+                Err(oneshot::error::TryRecvError::Closed) => self.resolve_saving(None),
             };
-            self.saving = None;
-            return error.map(|error| Refresh {
-                changed: false,
-                notes: vec![format!("model catalog cache could not be saved — {error}")],
-            });
         }
-        self.finish_pending()
+        let pending = self.pending.as_mut()?;
+        match pending.result.try_recv() {
+            Ok(results) => Some(self.resolve_pending(Some(results))),
+            Err(oneshot::error::TryRecvError::Empty) => None,
+            Err(oneshot::error::TryRecvError::Closed) => Some(self.resolve_pending(None)),
+        }
+    }
+
+    async fn wait_next(&mut self, pinned: &Pinned, config: &Config) -> Option<Refresh> {
+        self.configure(pinned, config);
+        if let Some(saving) = &mut self.saving {
+            let result = saving.await.ok();
+            return self.resolve_saving(result);
+        }
+        let pending = self.pending.as_mut()?;
+        let result = (&mut pending.result).await.ok();
+        Some(self.resolve_pending(result))
     }
 }
 
@@ -431,10 +449,68 @@ impl Core {
         self.catalog.awaiting_models()
     }
 
+    /// Ask the providers about a model no file and no saved list describes.
+    ///
+    /// Without this the run keeps the built-in window until someone types
+    /// `/model refresh`, which a session that started before the endpoint
+    /// published its facts never does. The request is bounded and off the
+    /// startup path: the facts land through [`Core::refresh_models`].
+    pub fn discover_unknown_model(&mut self) {
+        if self.config().knows(&self.session().agent().spec().model) {
+            return;
+        }
+        let config = self.config().clone();
+        self.catalog.refresh(&self.pinned, &config);
+        self.catalog.publish_status(self.session().resolved());
+    }
+
+    /// Take what [`Core::discover_unknown_model`] asked for before the first
+    /// turn: a one-shot run has no second turn to correct the window in.
+    ///
+    /// Bounded — the request by [`TIMEOUT`], the saved list by a second more —
+    /// so a provider that never answers costs a start nothing it can notice.
+    pub async fn settle_models(&mut self) -> Vec<String> {
+        let mut said = Vec::new();
+        let mut covered_assumed = false;
+        let timed_out = tokio::time::timeout(SETTLE, async {
+            while self.awaiting_models() {
+                let config = self.config().clone();
+                let refresh = self.catalog.wait_next(&self.pinned, &config).await;
+                let handled = refresh
+                    .as_ref()
+                    .is_some_and(|r| r.changed || !r.notes.is_empty());
+                if let Some(notes) = self.apply_refresh(refresh) {
+                    said.extend(notes);
+                }
+                covered_assumed |= handled;
+            }
+        })
+        .await
+        .is_err();
+        if timed_out {
+            self.catalog.pending = None;
+            self.catalog.saving = None;
+            self.catalog.publish_status(self.session().resolved());
+        }
+        if !covered_assumed && !self.config().knows(&self.session().agent().spec().model) {
+            said.extend(crate::core::dial::assumed(
+                &self.pinned,
+                self.config(),
+                self.session().agent().spec(),
+            ));
+        }
+        said
+    }
+
     /// Poll discovery without blocking a caller; new facts rebuild the active agent.
     pub fn refresh_models(&mut self) -> Option<Vec<String>> {
         let config = self.config().clone();
-        let Some(refresh) = self.catalog.poll(&self.pinned, &config) else {
+        let refresh = self.catalog.poll(&self.pinned, &config);
+        self.apply_refresh(refresh)
+    }
+
+    fn apply_refresh(&mut self, refresh: Option<Refresh>) -> Option<Vec<String>> {
+        let Some(refresh) = refresh else {
             self.catalog.publish_status(self.session().resolved());
             return None;
         };
@@ -990,5 +1066,48 @@ format = "chat"
             notes.len() >= 2 && notes.iter().any(|n| n.contains("local")),
             "the failure itself is said too: {notes:?}"
         );
+    }
+
+    #[tokio::test]
+    async fn discover_unknown_model_skips_known_and_settles_unknown() {
+        let known_dir = tempfile::tempdir().unwrap();
+        let known_file = known_dir.path().join("settings.toml");
+        let (url, requests) = server(vec![(
+            200,
+            json!({"data": [{"id": "m", "context_window": 200000}]}),
+        )]);
+        std::fs::write(
+            &known_file,
+            format!(
+                "[provider.local]\nbase_url = \"{url}\"\nformat = \"chat\"\n\
+                 [models.\"local/m\"]\ncontext_window = 64000\n"
+            ),
+        )
+        .unwrap();
+        let mut known_core = two_sessions(known_dir.path(), &known_file, false).await;
+        known_core.discover_unknown_model();
+        assert!(!known_core.awaiting_models());
+        assert!(known_core.settle_models().await.is_empty());
+        assert!(requests.try_recv().is_err());
+
+        let unknown_dir = tempfile::tempdir().unwrap();
+        let unknown_file = unknown_dir.path().join("settings.toml");
+        std::fs::write(
+            &unknown_file,
+            format!("[provider.local]\nbase_url = \"{url}\"\nformat = \"chat\"\n"),
+        )
+        .unwrap();
+        let mut unknown_core = two_sessions(unknown_dir.path(), &unknown_file, false).await;
+        assert_eq!(unknown_core.session().agent().spec().context_window, 128000);
+        unknown_core.discover_unknown_model();
+        assert!(unknown_core.awaiting_models());
+        let notes = unknown_core.settle_models().await;
+        assert!(!unknown_core.awaiting_models());
+        assert!(
+            notes.iter().any(|n| n.contains("models refreshed")),
+            "{notes:?}"
+        );
+        assert_eq!(unknown_core.session().agent().spec().context_window, 200000);
+        assert!(requests.recv_timeout(Duration::from_secs(1)).is_ok());
     }
 }

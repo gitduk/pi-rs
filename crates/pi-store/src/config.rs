@@ -492,6 +492,13 @@ impl Config {
             .unwrap_or_default()
     }
 
+    /// Whether a file entry or a saved catalog describes `name` at all: the
+    /// question a run asks before it settles for the built-in numbers.
+    pub fn knows(&self, name: &str) -> bool {
+        self.locate(name)
+            .is_ok_and(|(identity, _)| self.models.contains_key(&identity))
+    }
+
     pub fn names(&self) -> Vec<String> {
         self.models.keys().cloned().collect()
     }

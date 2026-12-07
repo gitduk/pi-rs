@@ -53,9 +53,11 @@ A model id that contains `/` keeps it:
 ## When a list is read
 
 Run `/model refresh` to replace the saved catalog with lists for the
-currently configured providers. If a request fails, pi keeps the last
-successful list for that connection. Lists are saved in the `models` field
-of `~/.pi/.pi.json`, or `$PI_HOME/.pi/.pi.json` when `PI_HOME` is set, and
-appear in `/model` after restarting with the same connection and credentials.
-If a provider-only configuration has no matching saved list, pass
-`--model <name>/<id>` or set `model` in settings.
+currently configured providers. A start reads them too, once, when neither
+the files nor the saved catalog describe the model it was told to run: the
+built-in window would otherwise stand for the whole session. If a request
+fails, pi keeps the last successful list for that connection. Lists are
+saved in the `models` field of `~/.pi/.pi.json`, or `$PI_HOME/.pi/.pi.json`
+when `PI_HOME` is set, and appear in `/model` after restarting with the same
+connection and credentials. If a provider-only configuration has no matching
+saved list, pass `--model <name>/<id>` or set `model` in settings.

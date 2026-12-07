@@ -209,7 +209,7 @@ fn a_one_shot_prompt_prints_the_reply_and_files_nothing() {
 }
 
 #[test]
-fn a_provider_only_config_requires_a_model_and_never_discovers_at_startup() {
+fn a_provider_only_config_requires_a_model_and_asks_about_an_unknown_one() {
     let pi = Pi::new();
     let (url, requests) = recording_endpoint("model reply");
     std::fs::write(
@@ -232,13 +232,18 @@ api_key = "test-credential"
     let out = pi.run(&["-m", "local/unlisted", "hi"]);
     assert!(out.status.success(), "{}", said(&out));
     assert!(String::from_utf8_lossy(&out.stdout).contains("model reply"));
+    // Nothing describes this model, so its list is read once before the turn.
+    let (get, _) = requests
+        .recv_timeout(std::time::Duration::from_secs(1))
+        .unwrap();
+    assert!(get.starts_with("GET /models "), "{get}");
     let (post, body) = requests
         .recv_timeout(std::time::Duration::from_secs(1))
         .unwrap();
     assert!(post.starts_with("POST /chat/completions "), "{post}");
     let body: serde_json::Value = serde_json::from_slice(&body).unwrap();
     assert_eq!(body["model"], "unlisted");
-    assert!(requests.try_recv().is_err(), "only the completion is sent");
+    assert!(requests.try_recv().is_err(), "one list and one completion");
     assert_eq!(pi.filed(), Vec::<PathBuf>::new());
 }
 
@@ -274,10 +279,15 @@ format = "chat"
         &[("OPENAI_API_KEY", "implicit-environment-key")],
     );
     assert!(out.status.success(), "{}", said(&out));
-    let (request, _) = requests
-        .recv_timeout(std::time::Duration::from_secs(1))
-        .unwrap();
-    assert!(request.starts_with("POST "), "{request}");
+    // The list is read first, for the same reason; only the completion is judged.
+    let request = std::iter::from_fn(|| {
+        requests
+            .recv_timeout(std::time::Duration::from_secs(1))
+            .ok()
+    })
+    .map(|(request, _)| request)
+    .find(|request| request.starts_with("POST "))
+    .expect("the completion is sent");
     assert!(
         !request.to_ascii_lowercase().contains("authorization:"),
         "the replacement connection received a credential: {request}"

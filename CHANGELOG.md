@@ -148,6 +148,10 @@ Releases before 3.0.0 are recorded in the commit history, not here.
 - A session's automatic title names the question rather than handing it back:
   the prompt now carries two worked examples, and a title that repeats the
   question is asked for once more and dropped if it comes back unchanged.
+- A model that neither the settings file nor the saved catalog describes asks
+  the providers for their list once at startup, instead of running the whole
+  session on the built-in 128K window: an interactive session takes the answer
+  when it lands, and a one-shot waits for it before its first turn.
 - Resizing the window no longer blanks the whole screen: a frame laid out for
   the size the last event reported was skipped when the terminal had already
   changed, and a skipped frame is written as a blank one.
