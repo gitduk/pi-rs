@@ -1,4 +1,5 @@
 use std::collections::BTreeSet;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
 use async_trait::async_trait;
@@ -41,6 +42,32 @@ pub(crate) fn extra_headers(
 // The one thing the OpenAI-shaped wires cannot say: a tool result there has no
 // `is_error`, so a failure not marked in its text reads to the model as a result.
 const FAILED: &str = "[tool error]";
+
+/// The connection's credentials, handed out one per call: several keys share
+/// the load, and a retried call goes out with the next.
+#[derive(Default)]
+pub(crate) struct Credentials {
+    keys: Vec<String>,
+    next: AtomicUsize,
+}
+
+impl Credentials {
+    pub(crate) fn new(keys: Vec<String>) -> Self {
+        Self {
+            keys,
+            next: AtomicUsize::new(0),
+        }
+    }
+
+    /// The credential this request carries; `None` when the host takes none.
+    pub(crate) fn take(&self) -> Option<&str> {
+        if self.keys.is_empty() {
+            return None;
+        }
+        let at = self.next.fetch_add(1, Ordering::Relaxed) % self.keys.len();
+        Some(self.keys[at].as_str())
+    }
+}
 
 /// One exchange, from the request going out to the response coming back.
 ///
@@ -133,7 +160,7 @@ impl<'a> Call<'a> {
     }
 
     /// The credential most hosts take, as `Authorization: Bearer`.
-    pub(crate) fn bearer(mut self, key: &Option<String>) -> Self {
+    pub(crate) fn bearer(mut self, key: Option<&str>) -> Self {
         if let Some(key) = key {
             self.call = self.call.bearer_auth(key);
         }
@@ -457,6 +484,17 @@ impl Gaps {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn credentials_go_out_one_per_request_and_wrap() {
+        let keys = Credentials::new(vec!["a".into(), "b".into()]);
+        let seen: Vec<_> = (0..5).map(|_| keys.take()).collect();
+        assert_eq!(
+            seen,
+            [Some("a"), Some("b"), Some("a"), Some("b"), Some("a")]
+        );
+        assert_eq!(Credentials::default().take(), None);
+    }
 
     #[test]
     fn a_frame_that_will_not_parse_ends_the_turn() {

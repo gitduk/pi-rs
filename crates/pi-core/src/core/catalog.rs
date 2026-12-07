@@ -37,6 +37,7 @@ impl Source {
             .provider
             .iter()
             .map(|(name, provider)| {
+                // Discovery asks once, so it takes the first; the chat wires rotate.
                 let key = provider.key();
                 let mut provider = provider.clone();
                 let headers = provider.headers();

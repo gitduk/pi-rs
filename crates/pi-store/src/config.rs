@@ -396,8 +396,8 @@ impl Config {
     // A `$NAME` that names nothing is a typo now and a missing key much later,
     // pointing at the endpoint rather than at the file.
     fn check_key(&self) -> Result<()> {
-        let keys = self.provider.values().map(|p| p.api_key.as_deref());
-        for name in keys.flatten().filter_map(|k| k.strip_prefix('$')) {
+        let keys = self.provider.values().flat_map(Provider::written);
+        for name in keys.filter_map(|k| k.strip_prefix('$')) {
             if name.is_empty() || !name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_') {
                 bail!(
                     "api_key `${name}` does not name an environment variable. \
@@ -519,15 +519,21 @@ impl Config {
         Some(first_suffix.unwrap_or(name))
     }
 
-    /// The selected provider's credential as written, before environment expansion.
-    pub fn written_key(&self, model: &str) -> Option<&str> {
-        self.locate(model).ok()?.1.api_key.as_deref()
+    /// The selected provider's credentials as written, before environment
+    /// expansion.
+    pub fn written_keys(&self, model: &str) -> Vec<&str> {
+        self.locate(model)
+            .map(|(_, provider)| provider.written().collect())
+            .unwrap_or_default()
     }
 
-    /// [`Config::written_key`], `$NAME` read: the credential to send, or None
+    /// [`Config::written_keys`], `$NAME` read: the credentials to send, or none
     /// when the endpoint wants none. The shape is checked at load.
-    pub fn key_for(&self, model: &str) -> Option<String> {
-        self.written_key(model).and_then(expand_key)
+    pub fn keys_for(&self, model: &str) -> Vec<String> {
+        self.locate(model)
+            .ok()
+            .map(|(_, provider)| provider.keys())
+            .unwrap_or_default()
     }
 
     /// Flag > the files > the built-in default.
@@ -768,13 +774,12 @@ pub fn reaching(tree: &toml::Value) -> Vec<(String, String)> {
 fn shown(key: &str, value: &toml::Value) -> String {
     use toml::Value as V;
     match value {
-        V::String(s) if key == "api_key" && !s.starts_with('$') => "(hidden)".into(),
-        V::String(s) => s.clone(),
+        V::String(s) => shown_key(key, s),
         V::Table(t) => t.keys().cloned().collect::<Vec<_>>().join(", "),
         V::Array(items) => items
             .iter()
             .map(|item| match item {
-                V::String(s) => s.clone(),
+                V::String(s) => shown_key(key, s),
                 other => other
                     .get("command")
                     .and_then(V::as_str)
@@ -783,6 +788,15 @@ fn shown(key: &str, value: &toml::Value) -> String {
             .collect::<Vec<_>>()
             .join(", "),
         other => other.to_string(),
+    }
+}
+
+// A literal key never reaches the screen; a `$NAME` names where it is read.
+fn shown_key(key: &str, value: &str) -> String {
+    if key == "api_key" && !value.starts_with('$') {
+        "(hidden)".into()
+    } else {
+        value.to_string()
     }
 }
 
@@ -934,6 +948,7 @@ mod tests {
         let body = "keep_days = 1\ntier = \"read\"\n\
                     [mcp.docs]\ncommand = \"x\"\n\
                     [provider.home]\nbase_url = \"https://elsewhere\"\nformat = \"chat\"\napi_key = \"sk-literal\"\n\
+                    [provider.two]\nbase_url = \"https://second\"\nformat = \"chat\"\napi_key = [\"sk-second\", \"$SECOND_KEY\"]\n\
                     [models.\"home/model\"]\ncontext_window = 1000\n";
         std::fs::write(dir.path().join(".pi/settings.toml"), body).unwrap();
         let (_, tree) = load_project(dir.path()).unwrap().unwrap();
@@ -945,6 +960,8 @@ mod tests {
                 said("keep_days", "1"),
                 said("provider.home.base_url", "https://elsewhere"),
                 said("provider.home.api_key", "(hidden)"),
+                said("provider.two.base_url", "https://second"),
+                said("provider.two.api_key", "(hidden), $SECOND_KEY"),
             ],
             "tier and the numbers stay within the checkout"
         );
@@ -1000,8 +1017,8 @@ context_window = 200000
         assert_eq!(second.wire_model(), "auto/shared");
         assert_ne!(first.base_url, second.base_url);
         assert_eq!(first.context_window, 200000);
-        assert_eq!(c.key_for(&first.model).as_deref(), Some("first-key"));
-        assert_eq!(c.key_for(&second.model).as_deref(), Some("second-key"));
+        assert_eq!(c.keys_for(&first.model), ["first-key"]);
+        assert_eq!(c.keys_for(&second.model), ["second-key"]);
         assert!(
             c.find("shared").is_err(),
             "several providers require an identity"
@@ -1034,7 +1051,7 @@ format = "chat"
         let spec = c.find("new-model").unwrap();
         assert_eq!(spec.model, "local/new-model");
         assert_eq!(spec.wire_model(), "new-model");
-        assert!(c.key_for("new-model").is_none());
+        assert!(c.keys_for("new-model").is_empty());
         assert!(
             c.find("removed/new-model").is_err(),
             "a removed provider is not a model ID"
@@ -1086,14 +1103,14 @@ api_key = "local-key"
 "#,
         )
         .unwrap();
-        assert_eq!(c.key_for("home/model").as_deref(), Some("file-key"));
-        assert_eq!(c.key_for("home/unlisted").as_deref(), Some("file-key"));
+        assert_eq!(c.keys_for("home/model"), ["file-key"]);
+        assert_eq!(c.keys_for("home/unlisted"), ["file-key"]);
         assert_eq!(
-            c.key_for("gpt/model"),
-            None,
+            c.keys_for("gpt/model"),
+            Vec::<String>::new(),
             "another provider's key stays with its host"
         );
-        assert_eq!(c.key_for("local/model").as_deref(), Some("local-key"));
+        assert_eq!(c.keys_for("local/model"), ["local-key"]);
 
         let gpt = c.find("gpt/model").unwrap();
         assert_eq!(gpt.base_url, "https://api.openai.com/v1");
@@ -1108,6 +1125,31 @@ api_key = "local-key"
         assert_eq!(
             c.find("home/model").unwrap().base_url,
             "https://api.anthropic.com"
+        );
+    }
+
+    // One key or several: an array is kept in order, and each entry is checked
+    // for a `$NAME` the same way a lone key is.
+    #[test]
+    fn several_keys_on_one_provider_are_kept_in_order() {
+        let c = parse(
+            "[provider.local]\nbase_url = \":3425/v1\"\nformat = \"chat\"\napi_key = [\"first\", \"second\"]\n",
+        )
+        .unwrap();
+        assert_eq!(c.keys_for("local/m"), ["first", "second"]);
+        for bad in [
+            "[provider.local]\nbase_url = \":3425/v1\"\nformat = \"chat\"\napi_key = [\"ok\", \"$not a name\"]\n",
+            "[provider.local]\nbase_url = \":3425/v1\"\nformat = \"chat\"\napi_key = []\n",
+        ] {
+            assert!(parse(bad).is_err(), "accepted: {bad}");
+        }
+        let wrong =
+            parse("[provider.local]\nbase_url = \":3425/v1\"\nformat = \"chat\"\napi_key = 42\n")
+                .unwrap_err()
+                .to_string();
+        assert!(
+            wrong.contains("a string or an array of strings"),
+            "a wrong shape names both accepted forms: {wrong}"
         );
     }
 

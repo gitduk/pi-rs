@@ -3,7 +3,7 @@ use futures::stream::BoxStream;
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
 
-use super::{Call, Forced, Transport, forced, max_output_tokens};
+use super::{Call, Credentials, Forced, Transport, forced, max_output_tokens};
 use super::{FAILED, Gaps, Shared};
 use crate::error::{LlmError, Result};
 use crate::message::{
@@ -16,17 +16,17 @@ use crate::stream::{BlockKind, InvalidToolArgs, StopReason, StreamEvent, Usage};
 
 pub struct OpenAi {
     http: reqwest::Client,
-    api_key: Option<String>,
+    keys: Credentials,
     // Session-lived, not per-request: what a host gets wrong it gets wrong
     // every turn, and the reader needs to hear it once.
     gaps: Shared,
 }
 
 impl OpenAi {
-    pub fn new(api_key: Option<String>, http: reqwest::Client) -> Self {
+    pub fn new(keys: Vec<String>, http: reqwest::Client) -> Self {
         Self {
             http,
-            api_key,
+            keys: Credentials::new(keys),
             gaps: Shared::new("openai"),
         }
     }
@@ -514,7 +514,7 @@ impl Transport for OpenAi {
         let body = build_body(spec, req);
         let url = format!("{}/responses", spec.base_url.trim_end_matches('/'));
         let resp = Call::to(&self.http, "openai", url, spec, req)
-            .bearer(&self.api_key)
+            .bearer(self.keys.take())
             .send(&body)
             .await?;
 

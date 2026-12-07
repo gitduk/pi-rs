@@ -24,12 +24,12 @@ pub fn footprints() -> Option<Vec<Footprint>> {
     MASK.current().map(|mask| mask.footprints())
 }
 
-fn transport_for(spec: &ModelSpec, configured: Option<String>) -> Result<Arc<dyn Transport>> {
+fn transport_for(spec: &ModelSpec, keys: Vec<String>) -> Result<Arc<dyn Transport>> {
     let http = super::net::client().context("no HTTP client for this machine")?;
     let wire: Arc<dyn Transport> = match spec.format {
-        Format::Anthropic { .. } => Arc::new(Anthropic::new(configured, http)),
-        Format::OpenAi => Arc::new(OpenAi::new(configured, http)),
-        Format::Chat => Arc::new(ChatCompletions::new(configured, http)),
+        Format::Anthropic { .. } => Arc::new(Anthropic::new(keys, http)),
+        Format::OpenAi => Arc::new(OpenAi::new(keys, http)),
+        Format::Chat => Arc::new(ChatCompletions::new(keys, http)),
     };
     Ok(Arc::new(Masked::new(wire, Arc::clone(&MASK))))
 }
@@ -91,10 +91,11 @@ pub fn dial(
     // Every fact nobody stated is a guess. Naming them lets the user correct
     // the one that matters instead of debugging a 400 later.
     let assumed = assumed(pinned, config, &spec);
-    let key = config.key_for(model);
+    let keys = config.keys_for(model);
     let warning = config
-        .written_key(model)
-        .filter(|k| !k.starts_with('$'))
+        .written_keys(model)
+        .into_iter()
+        .find(|k| !k.starts_with('$'))
         .and_then(|_| {
             pinned
                 .config
@@ -103,7 +104,7 @@ pub fn dial(
                 .or_else(config::global_path)
         })
         .and_then(|path| config::warn_if_exposed(&path));
-    let transport = transport_for(&spec, key)?;
+    let transport = transport_for(&spec, keys)?;
     Ok(Dialled {
         spec,
         transport,

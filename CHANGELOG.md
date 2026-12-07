@@ -11,6 +11,9 @@ Releases before 3.0.0 are recorded in the commit history, not here.
 
 ### Added
 
+- `provider.<name>.api_key` takes one key or an array of them: an array goes
+  out one key per request, in turn, so several accounts on one provider share
+  the load and a retry lands on the next key.
 - `/role` is written to the session file as it changes: the metadata diff
   skipped the field, so the role showed on the status line and `/resume` never
   learned it.
