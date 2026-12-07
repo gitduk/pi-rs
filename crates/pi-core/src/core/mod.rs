@@ -517,7 +517,8 @@ impl Core {
 
     // One session per name, each filed as it opens: the name is the role
     // `tell` reaches it by, so a team is started in one line. Under
-    // `worktree`, each name enters `<repo>/.pi/worktrees/<name>` with its role.
+    // `worktree`, each name enters `<repo>/.pi/worktrees/<name>` without
+    // setting a role unless prefixed with `@` (`@coder`).
     fn session_step(&mut self, args: &str) -> Step {
         let mut tokens = args.split_whitespace();
         match tokens.next() {
@@ -597,8 +598,10 @@ impl Core {
         let mut unsaved = None;
         let mut any_opened = false;
         let mut results = Vec::with_capacity(names.len());
-        for (i, name) in names.iter().enumerate() {
-            match self.open_worktree_session(&origin, name, true) {
+        for (i, raw) in names.iter().enumerate() {
+            let outcome = parse_worktree_target(raw)
+                .and_then(|(name, set_role)| self.open_worktree_session(&origin, name, set_role));
+            match outcome {
                 Ok(mut res) => {
                     any_opened |= res.opened;
                     self.record_duplicate_role(res.role.as_deref(), &mut dups);
@@ -618,7 +621,7 @@ impl Core {
                     let msg = if i == 0 {
                         why
                     } else {
-                        format!("{i} session(s) opened before “{name}” failed: {why}")
+                        format!("{i} session(s) opened before “{raw}” failed: {why}")
                     };
                     return step_with_swap(any_opened, msg);
                 }
@@ -786,6 +789,25 @@ impl Core {
             Err(e) => Step::Notice(notice([said, not_saved(&e)])),
         }
     }
+}
+
+fn parse_worktree_target(raw: &str) -> Result<(&str, bool), String> {
+    let Some(role) = raw.strip_prefix('@') else {
+        return Ok((raw, false));
+    };
+    if role.is_empty() {
+        return Err(refused(
+            "session",
+            anyhow::anyhow!("a role after `@` cannot be empty"),
+        ));
+    }
+    if role.contains('/') {
+        return Err(refused(
+            "session",
+            anyhow::anyhow!("`{raw}`: role names cannot contain `/`"),
+        ));
+    }
+    Ok((role, true))
 }
 
 fn append_dup_warning(said: &mut String, dups: &[String]) {

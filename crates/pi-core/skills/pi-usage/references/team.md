@@ -7,7 +7,7 @@ Multiple `pi` sessions can collaborate across tabs or separate terminals using r
 - Open named teammates on shared code read-only (`reviewer`) in the same workspace:
   `/session reviewer`
 - Open parallel coding teammates in isolated git worktrees under `<repo>/.pi/worktrees/<name>`:
-  `/session worktree coder1 coder2`
+  `/session worktree @coder1 @coder2` (omit `@` to open a plain branch worktree such as `fix/bug` without setting a role)
 - Use `/peers` for a quick overview of tabs and same-repository sessions (`working`, `asking`, `done`, `failed`, `idle`).
 - Use `/tell <role|id|all> <message>` to send an instruction to a teammate or everyone in the repository without switching tabs.
 - Use `/session stop [all]` to stop the current session or every running session in this `pi`.

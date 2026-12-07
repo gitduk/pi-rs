@@ -27,9 +27,10 @@ Releases before 3.0.0 are recorded in the commit history, not here.
   send a delivery-failure receipt back to a peer sender if the recipient run
   stops or fails mid-turn.
 - `/session worktree [name ...]` opens or resumes sessions in isolated git
-  worktrees under `<repo>/.pi/worktrees/<name>`: named arguments set each session's
-  team role (`@name`, except when returning to the main checkout), while bare
-  `/session worktree` creates an unnamed `wt-<n>` worktree.
+  worktrees under `<repo>/.pi/worktrees/<name>`: bare `/session worktree`
+  creates an unnamed `wt-<n>` worktree, plain names (e.g. `fix/bug`) open a
+  worktree without setting a team role, and `@name` sets the session's team
+  role to `@name` (except when returning to the main checkout).
 - `/role` is written to the session file as it changes: the metadata diff
   skipped the field, so the role showed on the status line and `/resume` never
   learned it.

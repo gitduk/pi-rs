@@ -118,7 +118,7 @@ pub(crate) const BUILTIN: &[Command] = &[
                 },
                 Subcommand {
                     word: WORKTREE_SESSION,
-                    help: "open each session in its own git worktree (idempotent)",
+                    help: "open each session in its own git worktree (prefix @ for a role)",
                     args: Args::optional("names", Values::Worktrees),
                 },
             ],
