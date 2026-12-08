@@ -83,8 +83,21 @@ impl Core {
             Kind::Turn | Kind::Bash { .. } | Kind::BashBackground { .. } => true,
             Kind::Compact(report) => report.is_some(),
         };
+        let turn = matches!(kind, Kind::Turn);
+        if turn {
+            self.record_team_turn(at, &ended);
+            // A stop is the person saying "not now": the chain ends here, or
+            // the director picks the same member straight back up. Nothing else
+            // wakes a member: where a name sits in the text is not a rule.
+            if !matches!(ended, Ended::Stopped) {
+                self.ask_director(None);
+            }
+        }
         if persist && !matches!(recovery, Recovery::Failed(_)) {
             self.save_session_behind(at);
+            if self.naming && turn {
+                self.save_team_behind();
+            }
         }
         match &ended {
             Ended::Done => {
@@ -101,47 +114,10 @@ impl Core {
             }
         }
         if let Some((source, event)) = peer_sender
-            && self.services.is_some()
             && !self.runtime.closing
             && matches!(ended, Ended::Failed(_) | Ended::Stopped)
         {
-            let my_id = self.sessions[at].id().to_string();
-            if source != my_id
-                && let Ok(handle) = tokio::runtime::Handle::try_current()
-            {
-                let who = match self.sessions[at].role() {
-                    Some(role) => format!("@{role} ({my_id})"),
-                    None => my_id.clone(),
-                };
-                let notice = match &ended {
-                    Ended::Stopped => {
-                        format!("{who} was stopped before finishing event `{event}`")
-                    }
-                    Ended::Failed(why) => {
-                        format!("{who} failed before finishing event `{event}`: {why}")
-                    }
-                    _ => unreachable!(),
-                };
-                handle.spawn(async move {
-                    if let Err(why) = crate::driver::services::tell(
-                        &source,
-                        &notice,
-                        &my_id,
-                        "delivery failure",
-                        Some(&event),
-                    )
-                    .await
-                    {
-                        tracing::warn!(
-                            target: "pi::session",
-                            %source,
-                            %event,
-                            %why,
-                            "delivery failure notice failed"
-                        );
-                    }
-                });
-            }
+            self.notice_delivery_failure(at, &source, &event, &ended);
         }
         Settlement::Returned(Returned {
             session: at,
@@ -153,5 +129,60 @@ impl Core {
             returned,
             recovery,
         })
+    }
+
+    /// Tell the peer that handed this turn off that it never finished.
+    fn notice_delivery_failure(&mut self, at: usize, source: &str, event: &str, ended: &Ended) {
+        if self.services.is_none() {
+            return;
+        }
+        let my_id = self.sessions[at].id().to_string();
+        if source == my_id {
+            return;
+        }
+        let who = match self.sessions[at].role() {
+            Some(role) => format!("@{role} ({my_id})"),
+            None => my_id.clone(),
+        };
+        let notice = match ended {
+            Ended::Stopped => format!("{who} was stopped before finishing event `{event}`"),
+            Ended::Failed(why) => format!("{who} failed before finishing event `{event}`: {why}"),
+            _ => unreachable!(),
+        };
+        if let Some(source_at) = self.sessions.iter().position(|s| s.id() == source) {
+            if let Err(why) = self.notify_local_peer_failure(source_at, &my_id, event, notice) {
+                tracing::warn!(
+                    target: "pi::session",
+                    %source,
+                    %event,
+                    %why,
+                    "local delivery failure notice failed"
+                );
+            }
+            return;
+        }
+        let Ok(handle) = tokio::runtime::Handle::try_current() else {
+            return;
+        };
+        let (source, event) = (source.to_string(), event.to_string());
+        handle.spawn(async move {
+            if let Err(why) = crate::driver::services::tell(
+                &source,
+                &notice,
+                &my_id,
+                "delivery failure",
+                Some(&event),
+            )
+            .await
+            {
+                tracing::warn!(
+                    target: "pi::session",
+                    %source,
+                    %event,
+                    %why,
+                    "delivery failure notice failed"
+                );
+            }
+        });
     }
 }

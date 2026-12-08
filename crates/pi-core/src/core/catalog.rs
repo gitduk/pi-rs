@@ -683,6 +683,8 @@ max_output_tokens = 2048
             services: None,
             naming: false,
             surface: &[],
+            team: Default::default(),
+            direction: Default::default(),
         };
         core.try_reload().unwrap();
         core.sessions.show(1);

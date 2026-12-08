@@ -1783,3 +1783,69 @@ fn a_line_draws_the_models_name_and_the_input_keeps_its_identity() {
         "/status names it whole"
     );
 }
+
+#[test]
+fn group_chat_team_completes_mentions_renders_concurrent_live_dock_and_focuses() {
+    use pi_core::core::team::{TeamKind, TeamSender};
+
+    let dir = tempfile::tempdir().expect("checkout");
+    let mut tui = surface(dir.path());
+    tui.ui.agents = vec![pi_core::input::commands::Choice {
+        name: "coder".into(),
+        note: "Writes code".into(),
+    }];
+
+    // Inline @ completion works mid-sentence.
+    tui.ui.editor.set_line("请 @co");
+    let menu = tui.ui.menu();
+    assert!(
+        menu.iter().any(|e| matches!(
+            e,
+            crate::tui::menu::MenuEntry::Mention { name, .. } if name == "coder"
+        )),
+        "expected @coder completion"
+    );
+    tui.ui.apply_mention(4, 7, "coder");
+    assert_eq!(tui.ui.editor.text(), "请 @coder ");
+
+    // Concurrent members produce isolated live dock lines and settled cards.
+    let mut coder = running_session_as(dir.path(), "coder-1");
+    coder.set_role(Some("coder".into()));
+    let coder_token = coder.token();
+    tui.core.sessions.push(coder);
+
+    tui.core.team.push(
+        TeamSender::User,
+        Some("@coder".into()),
+        TeamKind::Message,
+        "implement auth".into(),
+        None,
+    );
+    tui.draw_agent(
+        coder_token,
+        agent::Event::TextDelta("working on login".into()),
+    );
+
+    tui.team_view.sync(&tui.core, &tui.views, &tui.ui, 80);
+    assert!(tui.team_view.active);
+    let live_text: String = tui
+        .team_view
+        .live
+        .iter()
+        .map(crate::tui::screen::plain)
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(live_text.contains("@coder"), "{live_text}");
+    assert!(live_text.contains("writing…"), "{live_text}");
+
+    // `/focus @coder` zooms in and `/team` returns to group-chat view.
+    let out = tui.focus_surface_command("@coder");
+    assert!(matches!(out, pi_core::execution::Output::Notice(msg) if msg.contains("@coder")));
+    assert!(tui.ui.zoomed);
+    tui.team_view.sync(&tui.core, &tui.views, &tui.ui, 80);
+    assert!(!tui.team_view.active);
+
+    let back = tui.focus_surface_command("");
+    assert!(matches!(back, pi_core::execution::Output::Notice(msg) if msg.contains("group-chat")));
+    assert!(!tui.ui.zoomed);
+}

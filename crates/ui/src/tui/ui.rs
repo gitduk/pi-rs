@@ -186,6 +186,16 @@ pub(super) struct Ui {
     pub(super) tools: Option<Arc<agent::Briefing>>,
     pub(super) prompt_blocks: Vec<pi_core::input::commands::Choice>,
     pub(super) agents: Vec<pi_core::input::commands::Choice>,
+    // Active local `@role` members in the team for inline `@` completion.
+    pub(super) active_roles: Vec<pi_core::input::commands::Choice>,
+    // Whether the user explicitly zoomed into a single member's raw transcript.
+    pub(super) zoomed: bool,
+    // Concurrent per-member live dock lines when rendering the unified team view.
+    pub(super) team_live: Vec<ratatui::text::Line<'static>>,
+    // Question id -> owner label (`@coder`, `pi`) for cross-member inline prompts.
+    pub(super) question_owners: std::collections::HashMap<u64, String>,
+    // Total spend across all sessions in the team while multi-member view is active.
+    pub(super) team_cost: Option<f64>,
     // The execution a click opened under its row.
     pub(super) background_open: Option<OpenCommand>,
     // Whose own line each live tool row the last frame drew is, from the top.
@@ -324,6 +334,11 @@ impl Ui {
             tools: None,
             prompt_blocks: Vec::new(),
             agents: Vec::new(),
+            active_roles: Vec::new(),
+            zoomed: false,
+            team_live: Vec::new(),
+            question_owners: std::collections::HashMap::new(),
+            team_cost: None,
             background_open: None,
             tool_rows: Vec::new(),
             command_rows: Vec::new(),

@@ -189,7 +189,7 @@ impl Ui {
             let hovered = self.hovered_scrollback.filter(|h| h.0 == idx).map(|h| h.1);
             row.update_live(hovered, self.spinner, flight, thought);
         }
-        let (live, live_targets, tool_ids) = self.live(view, row_holds, now);
+        let (live, live_targets, tool_ids) = self.live_block(view, row_holds, now);
         self.tool_rows = tool_ids;
 
         let hovered_command = self.pointer.and_then(|(_, row)| {
@@ -219,7 +219,7 @@ impl Ui {
             }
         }
         remember_first_ask(view, session);
-        let facts = Facts::of(
+        let mut facts = Facts::of(
             session,
             view,
             self.git.clone(),
@@ -227,6 +227,11 @@ impl Ui {
             &self.every_command,
             self.services.clone(),
         );
+        if let Some(cost) = self.team_cost
+            && let Some(s) = &mut facts.session
+        {
+            s.spent.cost = cost;
+        }
         let dir = self.lists.store.session_dir(session.root(), session.id());
         let (over_rows, bar_rows) = self.statusline_lines(&facts, width, &dir);
         let over_lines: Vec<_> = over_rows.iter().map(|row| row.line.clone()).collect();
@@ -419,10 +424,10 @@ impl Ui {
                     // The covered row is also unread content.
                     below += 1;
                 }
-                let room = page.rule.y.saturating_sub(page.surface.y) as usize;
-                output_at = Some(room);
-                background.truncate(room);
-                background.resize(room, (Line::default(), Target::Gap, 0));
+                let team = page.rule.y.saturating_sub(page.surface.y) as usize;
+                output_at = Some(team);
+                background.truncate(team);
+                background.resize(team, (Line::default(), Target::Gap, 0));
                 if page.rule.height > 0 {
                     background.push((Line::default(), Target::Rule, 0));
                 }
@@ -628,15 +633,15 @@ impl Ui {
                 let list = regions.menu;
                 // Kept full: ratatui won't pull back an offset that a taller
                 // screen or a changed list left past the end.
-                let room = list.height as usize;
-                let padding = MENU_PADDING.min(room / 2);
+                let team = list.height as usize;
+                let padding = MENU_PADDING.min(team / 2);
                 let focus = picked.unwrap_or_else(|| self.list.anchor(&menu));
                 let top = self
                     .list
                     .top
                     .min(focus.saturating_sub(padding))
-                    .max((focus + padding + 1).saturating_sub(room))
-                    .min(menu.len().saturating_sub(room));
+                    .max((focus + padding + 1).saturating_sub(team))
+                    .min(menu.len().saturating_sub(team));
                 let mut state = TableState::default().with_offset(top).with_selected(picked);
                 frame.render_stateful_widget(table.row_highlight_style(cursor), list, &mut state);
                 self.list.top = state.offset();
@@ -1028,6 +1033,22 @@ impl Ui {
         })
     }
 
+    // The rows under the transcript: the team's own dock while it is up, else
+    // this view's calls and stream.
+    fn live_block(
+        &self,
+        view: &View,
+        row_holds: bool,
+        now: std::time::Instant,
+    ) -> (Vec<Line<'static>>, Vec<Target>, Vec<Option<String>>) {
+        if self.team_live.is_empty() {
+            return self.live(view, row_holds, now);
+        }
+        let targets = (0..self.team_live.len()).map(Target::Live).collect();
+        let ids = vec![None; self.team_live.len()];
+        (self.team_live.clone(), targets, ids)
+    }
+
     pub(super) fn live(
         &self,
         view: &View,
@@ -1163,6 +1184,11 @@ impl Ui {
             .filter(|k| !k.is_empty())
             .collect::<Vec<_>>()
             .join("/");
+        let owner = self
+            .question_owners
+            .get(&question.id)
+            .map(|who| format!("{who}{}", icons::PART_SEP))
+            .unwrap_or_default();
         let asker = match &question.from {
             Asker::Background { name, .. } => format!("{name}{}", icons::PART_SEP),
             Asker::Tool { .. } => String::new(),
@@ -1172,8 +1198,8 @@ impl Ui {
             Part { at, of } if of > 1 => format!("{}/{of}{}", at + 1, icons::PART_SEP),
             _ => String::new(),
         };
-        let said = format!("{asker}{part}{}", question.text);
-        let mut room = width.saturating_sub(pi_store::text::width(&said));
+        let said = format!("{owner}{asker}{part}{}", question.text);
+        let mut team = width.saturating_sub(pi_store::text::width(&said));
         let hint: String = [
             (key(Action::MenuMark), "mark"),
             (key(Action::MenuAccept), "take"),
@@ -1185,12 +1211,13 @@ impl Ui {
         .filter(|(k, _)| !k.is_empty())
         .map(|(k, what)| format!("{}{k} {what}", icons::PART_SEP))
         .take_while(|part| {
-            let fits = pi_store::text::width(part) <= room;
-            room = room.saturating_sub(pi_store::text::width(part));
+            let fits = pi_store::text::width(part) <= team;
+            team = team.saturating_sub(pi_store::text::width(part));
             fits
         })
         .collect();
         Line::from(vec![
+            self.paint.span(&theme.status.warn, owner),
             self.paint.span(&theme.muted, asker),
             self.paint.span(&theme.muted, part),
             self.paint.span(&theme.emphasis, question.text.clone()),

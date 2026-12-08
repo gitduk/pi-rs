@@ -24,11 +24,15 @@ pub struct Runtime {
     titled: tokio::sync::mpsc::UnboundedReceiver<crate::core::title::Titled>,
     // Peer `(source_session, event_id)` to notify if an execution started by `tell` fails/stops.
     pub(super) peer_senders: HashMap<u64, (String, String)>,
+    team_tx: tokio::sync::mpsc::UnboundedSender<crate::core::team::TeamRequest>,
+    team_rx: tokio::sync::mpsc::UnboundedReceiver<crate::core::team::TeamRequest>,
+    pub(crate) team_bridge_enabled: bool,
 }
 
 impl Default for Runtime {
     fn default() -> Self {
         let (titles, titled) = tokio::sync::mpsc::unbounded_channel();
+        let (team_tx, team_rx) = tokio::sync::mpsc::unbounded_channel();
         Self {
             tasks: JoinSet::default(),
             owners: HashMap::default(),
@@ -40,6 +44,9 @@ impl Default for Runtime {
             titles,
             titled,
             peer_senders: HashMap::default(),
+            team_tx,
+            team_rx,
+            team_bridge_enabled: false,
         }
     }
 }
@@ -79,6 +86,11 @@ impl Runtime {
     /// Where a title written off the run is handed back to the loop.
     pub(crate) fn titles(&self) -> tokio::sync::mpsc::UnboundedSender<crate::core::title::Titled> {
         self.titles.clone()
+    }
+
+    pub(crate) fn team_bridge(&self) -> Option<crate::core::team::TeamBridge> {
+        self.team_bridge_enabled
+            .then(|| crate::core::team::TeamBridge(self.team_tx.clone()))
     }
 
     fn spawn(&mut self, owner: Owner, future: impl Future<Output = Done> + Send + 'static) {
@@ -393,6 +405,9 @@ impl Core {
                 return event;
             }
             let table = self.execution_table();
+            while let Ok(req) = self.runtime.team_rx.try_recv() {
+                self.handle_team_request(req);
+            }
             for scope in table.take_interrupts() {
                 if let Some(session) = self.interrupt_session(&scope) {
                     self.runtime.events.push_back(Event::Stopping { session });
@@ -422,6 +437,10 @@ impl Core {
                 }) => return self.record_agent(session,event),
                 Some(titled) = self.runtime.titled.recv() => {
                     self.land_title(titled);
+                    return Event::Activity;
+                }
+                Some(req) = self.runtime.team_rx.recv() => {
+                    self.handle_team_request(req);
                     return Event::Activity;
                 }
                 () = table.changed().notified() => return Event::Activity,

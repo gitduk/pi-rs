@@ -1,6 +1,7 @@
 //! The rows above and under the input line: the layout at
 //! `~/.pi/statusline.json`, whose scripts the frame never waits on.
 
+use std::borrow::Cow;
 use std::time::Instant;
 use tokio::io::{AsyncBufReadExt, AsyncReadExt};
 
@@ -16,10 +17,11 @@ use pi_core::core::session::Session as OpenSession;
 use pi_store::args::TierArg;
 use pi_store::icons;
 use pi_store::statusline::{self, Field, Item, Look, Tone};
+use pi_store::theme::{Attr, Color, Style};
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
 
 const MUTED: Look = Look::Tone(Tone::Muted);
-// Room between the two sides of a row.
+// Team between the two sides of a row.
 const GAP: usize = 2;
 
 /// What a statusline row reads off the session in front, and what its scripts are
@@ -459,10 +461,10 @@ fn state_of(work: Option<&Work>, view: &View) -> String {
 }
 
 // A part of a row before the row is fitted: the checkouts take whatever
-// room the rest leaves, so they are drawn last.
+// team the rest leaves, so they are drawn last.
 enum Piece {
     Spans(Vec<Span<'static>>),
-    Sessions,
+    Sessions(Box<statusline::SessionStatus>),
     Jobs(Vec<Span<'static>>),
 }
 
@@ -525,14 +527,14 @@ impl Ui {
         self.services = statuses;
     }
 
-    pub(super) fn sessions_strip(&self, strip: usize) -> Vec<Span<'static>> {
-        self.sessions_strip_with_hits(strip).0
-    }
-
     // The open sessions, one entry each in `refresh_sessions` order. Too narrow, the
     // front one stays and each dropped end keeps its `…`. Also returns local
     // column ranges per visible session and for the strip as a whole.
-    fn sessions_strip_with_hits(&self, strip: usize) -> (Vec<Span<'static>>, SessionHit) {
+    pub(super) fn sessions_strip_with_hits(
+        &self,
+        strip: usize,
+        status: &statusline::SessionStatus,
+    ) -> (Vec<Span<'static>>, SessionHit) {
         let empty_hit = SessionHit {
             place: statusline::Place::Bottom,
             row: 0,
@@ -549,27 +551,41 @@ impl Ui {
             .iter()
             .map(|session| {
                 let asking = session.mark == Mark::Asking;
-                let asking_style;
-                let style = match session.mark {
-                    // The one you are in reads as the current thing.
-                    Mark::Front => &theme.heading,
-                    Mark::Asking => {
-                        asking_style = theme.status.warn.lit();
-                        &asking_style
-                    }
-                    Mark::Working => &theme.emphasis,
-                    // Settled sessions are their colour alone: a glyph would repeat
-                    // what `Done`/`Failed` already say.
-                    Mark::Done => &theme.status.ok,
-                    Mark::Failed => &theme.status.err,
-                    Mark::Plain => &theme.muted,
+                let chosen = match session.mark {
+                    Mark::Front => status.front.as_ref(),
+                    Mark::Asking => status.asking.as_ref(),
+                    Mark::Working => status.working.as_ref(),
+                    Mark::Done => status.done.as_ref(),
+                    Mark::Failed => status.failed.as_ref(),
+                    Mark::Plain => status.plain.as_ref(),
+                };
+                // What the layout says this state looks like, else the row's
+                // own choice below.
+                let style: Cow<'_, Style> = match chosen {
+                    Some(look) => self.tone(look),
+                    None => match session.mark {
+                        // The one you are in reads as the current thing.
+                        Mark::Front => Cow::Borrowed(&theme.heading),
+                        Mark::Asking => Cow::Owned(theme.status.warn.lit()),
+                        // Running out of sight is italic alone: the run is news
+                        // only when it lands.
+                        Mark::Working => {
+                            Cow::Owned(Style::color(Color::Basic(39)).adding(Attr::Italic))
+                        }
+                        // Settled sessions are their colour alone: a glyph would
+                        // repeat what `Done`/`Failed` already say. The run landing
+                        // is the news, in the emphasis the theme gives news.
+                        Mark::Done => Cow::Borrowed(&theme.emphasis),
+                        Mark::Failed => Cow::Borrowed(&theme.status.err),
+                        Mark::Plain => Cow::Borrowed(&theme.muted),
+                    },
                 };
                 let label = if asking {
                     format!("? {}", session.name)
                 } else {
                     session.name.clone()
                 };
-                self.paint.span(style, label)
+                self.paint.span(style.as_ref(), label)
             })
             .collect();
         let dots = self.paint.span(&theme.muted, icons::ELLIPSIS);
@@ -808,9 +824,11 @@ impl Ui {
         let mut pieces = Vec::new();
         for item in items {
             match item {
-                Item::Field(Field::Sessions) => pieces.extend(self.sessions_piece()),
+                Item::Field(Field::Sessions) => {
+                    pieces.extend(self.sessions_piece(&statusline::SessionStatus::default()))
+                }
                 Item::Styled(s) if s.field == Field::Sessions => {
-                    pieces.extend(self.sessions_piece())
+                    pieces.extend(self.sessions_piece(&s.status))
                 }
                 Item::Field(Field::Jobs) => {
                     pieces.extend(self.spans(item, facts, session).map(Piece::Jobs))
@@ -845,16 +863,18 @@ impl Ui {
     // off the same facts the field draws from.
     fn silent(&self, field: Field, facts: &Facts, session: &std::path::Path) -> bool {
         match field {
-            Field::Sessions => self.sessions_piece().is_none(),
+            Field::Sessions => self
+                .sessions_piece(&statusline::SessionStatus::default())
+                .is_none(),
             field => self.spans(&Item::Field(field), facts, session).is_none(),
         }
     }
 
     // A lone session draws nothing: `workspace` and `branch` already name it,
     // and a strip of one says no more than they do.
-    fn sessions_piece(&self) -> Option<Piece> {
+    fn sessions_piece(&self, status: &statusline::SessionStatus) -> Option<Piece> {
         let front = self.sessions.iter().any(|t| t.mark == Mark::Front);
-        (front && self.sessions.len() > 1).then_some(Piece::Sessions)
+        (front && self.sessions.len() > 1).then(|| Piece::Sessions(Box::new(status.clone())))
     }
 
     // One item other than the checkouts, a group or a condition: None when it
@@ -1026,7 +1046,7 @@ impl Ui {
             .iter()
             .map(|p| match p {
                 Piece::Spans(s) | Piece::Jobs(s) => spans_width(s),
-                Piece::Sessions => 0,
+                Piece::Sessions(_) => 0,
             })
             .sum();
         spans + seps
@@ -1034,25 +1054,29 @@ impl Ui {
 
     // The width a side takes with every checkout shown.
     fn natural(&self, pieces: &[Piece], sep: &[Span<'static>]) -> usize {
-        let sessions = if pieces.iter().any(|p| matches!(p, Piece::Sessions)) {
-            spans_width(&self.sessions_strip(usize::MAX))
-        } else {
-            0
-        };
+        let sessions = pieces
+            .iter()
+            .find_map(|p| match p {
+                Piece::Sessions(status) => Some(status),
+                Piece::Spans(_) | Piece::Jobs(_) => None,
+            })
+            .map_or(0, |status| {
+                spans_width(&self.sessions_strip_with_hits(usize::MAX, status).0)
+            });
         self.fixed(pieces, sep) + sessions
     }
 
     fn join(
         &self,
         pieces: Vec<Piece>,
-        room: usize,
+        team: usize,
         sep: &[Span<'static>],
     ) -> (
         Vec<Span<'static>>,
         Vec<SessionHit>,
         Vec<std::ops::Range<usize>>,
     ) {
-        let strip = room.saturating_sub(self.fixed(&pieces, sep));
+        let strip = team.saturating_sub(self.fixed(&pieces, sep));
         let mut spans = Vec::new();
         let mut sessions = Vec::new();
         let mut jobs = Vec::new();
@@ -1066,15 +1090,15 @@ impl Ui {
                     let base = spans_width(&spans);
                     let w = spans_width(&s);
                     let mut range = 0..w;
-                    if shift_range(&mut range, base, room) {
+                    if shift_range(&mut range, base, team) {
                         jobs.push(range);
                     }
                     spans.extend(s);
                 }
-                Piece::Sessions => {
+                Piece::Sessions(status) => {
                     let base = spans_width(&spans);
-                    let (session_spans, mut hit) = self.sessions_strip_with_hits(strip);
-                    hit.shift(base, room);
+                    let (session_spans, mut hit) = self.sessions_strip_with_hits(strip, &status);
+                    hit.shift(base, team);
                     if !hit.strip.is_empty() {
                         sessions.push(hit);
                     }
@@ -1082,23 +1106,23 @@ impl Ui {
                 }
             }
         }
-        if spans_width(&spans) <= room {
+        if spans_width(&spans) <= team {
             return (spans, sessions, jobs);
         }
         let ellipsis = self.paint.span(&self.paint.theme.muted, icons::ELLIPSIS);
-        match room {
+        match team {
             0 => return (Vec::new(), Vec::new(), Vec::new()),
             1 => return (vec![ellipsis], Vec::new(), Vec::new()),
             _ => {}
         }
-        let cut_limit = room.saturating_sub(ellipsis.width());
+        let cut_limit = team.saturating_sub(ellipsis.width());
         sessions.retain_mut(|hit| {
             hit.shift(0, cut_limit);
             !hit.strip.is_empty()
         });
         jobs.retain_mut(|range| shift_range(range, 0, cut_limit));
         (
-            screen::cut(&Line::from(spans), room, Some(ellipsis)).spans,
+            screen::cut(&Line::from(spans), team, Some(ellipsis)).spans,
             sessions,
             jobs,
         )
@@ -1214,7 +1238,7 @@ const ANSWER_CAP: u64 = 4096;
 const SCRIPT_RUNS: usize = 4;
 
 /// What a script is told about where it runs: the session the row draws for,
-/// the room that row has, and the facts it cannot read for itself.
+/// the team that row has, and the facts it cannot read for itself.
 struct ScriptEnv {
     session: std::path::PathBuf,
     width: usize,

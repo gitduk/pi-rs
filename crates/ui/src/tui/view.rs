@@ -211,6 +211,9 @@ pub struct Stream {
     // The answer as last drawn: a frame with nothing new to draw, a spinner
     // tick, draws it again from here rather than from the markdown.
     drawn: std::cell::RefCell<Option<Drawn>>,
+    // Whether reasoning streamed since the answer's last part: the next part
+    // joins the one above rather than opening a new block.
+    pub(super) interlude: bool,
 }
 
 // The lines an answer drew, and what they were drawn from.

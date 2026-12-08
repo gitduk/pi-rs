@@ -944,3 +944,51 @@ fn a_long_argument_takes_no_rows_of_its_own() {
         assert!(!under.contains(hidden), "{rows:?}");
     }
 }
+
+// Reasoning interrupting an answer mid-turn does not split it in two: the
+// part after the thinking joins the part above, the thinking after them.
+#[test]
+fn an_answer_reasoning_interrupted_stays_one_answer() {
+    let mut ui = test_ui(80, 24);
+    let (_dir, mut session) = a_running_session();
+    let mut view = View::default();
+    for event in [
+        agent::Event::TextDelta("first part".into()),
+        agent::Event::ReasoningDelta("why\n".into()),
+        agent::Event::TextDelta("second part".into()),
+        agent::Event::Done {
+            turns: 1,
+            usage: llm::stream::Usage::default(),
+            ctx: None,
+            compactions: 0,
+        },
+    ] {
+        ui.on_event(&mut session, &mut view, event);
+    }
+    let rows: Vec<&crate::tui::row::Row> = view.surface.scrollback.iter().collect();
+    let thinking: Vec<usize> = rows
+        .iter()
+        .enumerate()
+        .filter(|(_, r)| r.is_reasoning_only())
+        .map(|(at, _)| at)
+        .collect();
+    assert_eq!(thinking.len(), 1, "one thinking group: {thinking:?}");
+    let at = thinking[0];
+    assert_eq!(at, rows.len() - 1, "the thinking sits after the answer");
+    assert!(
+        rows[..at].iter().all(|r| r.is_answer()),
+        "the parts join, nothing else between"
+    );
+    let paint = Paint::new(false);
+    let text: String = rows[..at]
+        .iter()
+        .filter_map(|r| {
+            let (line, _) = r.line(0, &paint, 80);
+            let said = plain(&line);
+            (!said.is_empty()).then_some(said)
+        })
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(text.contains("first part"), "{text}");
+    assert!(text.contains("second part"), "{text}");
+}

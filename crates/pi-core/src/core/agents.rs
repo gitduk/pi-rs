@@ -6,7 +6,7 @@ use std::path::{Path, PathBuf};
 use llm::request::Effort;
 use pi_store::args::{EffortArg, TierArg};
 use serde::Deserialize;
-use subagent::Preset;
+use subagent::{Preset, WorkspaceMode};
 use tool::limit::{MAX_BYTES, MAX_TEXT, over_limit};
 use tool::stamp::Stamp;
 
@@ -25,6 +25,13 @@ enum ModelField {
     Many(Vec<String>),
 }
 
+#[derive(Clone, Copy, Deserialize)]
+#[serde(rename_all = "lowercase")]
+enum WorkspaceArg {
+    Shared,
+    Worktree,
+}
+
 #[derive(Default, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Header {
@@ -36,6 +43,7 @@ struct Header {
     tools: Option<Vec<String>>,
     #[serde(default)]
     skills: Vec<String>,
+    workspace: Option<WorkspaceArg>,
 }
 
 /// Discover agent presets under `.pi/agents/*.md` and `~/.pi/agents/*.md`.
@@ -176,6 +184,10 @@ fn read_one(path: &Path, len: u64) -> Result<Preset, String> {
         .map(|list| trim_list(list, "tool", &shown))
         .transpose()?;
     let skills = trim_list(header.skills, "skill", &shown)?;
+    let workspace = match header.workspace {
+        Some(WorkspaceArg::Worktree) => WorkspaceMode::Worktree,
+        _ => WorkspaceMode::Shared,
+    };
 
     Ok(Preset {
         name,
@@ -185,6 +197,7 @@ fn read_one(path: &Path, len: u64) -> Result<Preset, String> {
         tier: header.tier.map(tool::Tier::from),
         tools,
         skills,
+        workspace,
         prompt: body.to_string(),
     })
 }

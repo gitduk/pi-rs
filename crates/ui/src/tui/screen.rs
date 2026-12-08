@@ -74,7 +74,7 @@ impl Piece for Ready<'_> {
 /// The clamp below brings it back to the oldest rows the area can hold.
 pub const TOP: usize = usize::MAX;
 
-/// `room` rows from `lines`, `scroll` back from the bottom — measured in
+/// `team` rows from `lines`, `scroll` back from the bottom — measured in
 /// wrapped rows, not lines, or the newest rows fall off screen. With `top`,
 /// the window opens that many rows down from the line the test says is it
 /// instead (or on the next line, if it is gone), however much changed
@@ -82,14 +82,14 @@ pub const TOP: usize = usize::MAX;
 /// which row of its line it is; also the scroll that drew them.
 pub fn window_tagged<T: Clone, P: Piece, F: Fn(&T) -> Ordering>(
     lines: impl DoubleEndedIterator<Item = (P, T)>,
-    room: usize,
+    team: usize,
     mut scroll: usize,
     mut top: Option<(F, isize)>,
     most: usize,
 ) -> (Vec<(Line<'static>, T, usize)>, usize) {
     scroll = scroll.min(most);
     // A scroll of `TOP` must reach the clamp below, not overflow on the way.
-    let mut want = room.saturating_add(scroll);
+    let mut want = team.saturating_add(scroll);
     // Backwards on the counts alone: a line the window will not show costs its
     // height here, not the text it would take to build.
     let mut pending: Vec<(P, T)> = Vec::new();
@@ -98,7 +98,7 @@ pub fn window_tagged<T: Clone, P: Piece, F: Fn(&T) -> Ordering>(
     let mut after = None;
     // The scroll that puts the row `below` rows up from the bottom on top.
     let settle = |below: Option<usize>, scroll: usize| {
-        below.map_or(scroll, |b| b.saturating_sub(room).min(most))
+        below.map_or(scroll, |b| b.saturating_sub(team).min(most))
     };
     for item in lines.rev() {
         if top.is_none() && have >= want {
@@ -117,7 +117,7 @@ pub fn window_tagged<T: Clone, P: Piece, F: Fn(&T) -> Ordering>(
         });
         if let Some(below) = found {
             scroll = settle(below, scroll);
-            want = room.saturating_add(scroll);
+            want = team.saturating_add(scroll);
             top = None;
         }
         have += height;
@@ -127,11 +127,11 @@ pub fn window_tagged<T: Clone, P: Piece, F: Fn(&T) -> Ordering>(
     if top.is_some() {
         scroll = settle(after, scroll);
     }
-    let scroll = scroll.min(have.saturating_sub(room));
+    let scroll = scroll.min(have.saturating_sub(team));
     let mut back: Vec<(Line<'static>, T, usize)> = Vec::new();
     let mut skip = scroll;
     for (line, tag) in pending {
-        if back.len() >= room {
+        if back.len() >= team {
             break;
         }
         // A line still fully held back is skipped by its count alone; the
@@ -144,8 +144,8 @@ pub fn window_tagged<T: Clone, P: Piece, F: Fn(&T) -> Ordering>(
             }
         }
         // Newest row first (the walk's direction): held-back rows drop off
-        // the front, remaining room caps the back.
-        let left = room - back.len();
+        // the front, remaining team caps the back.
+        let left = team - back.len();
         back.extend(
             line.pieces()
                 .into_iter()
@@ -179,7 +179,7 @@ pub(crate) fn plain(line: &Line<'_>) -> String {
 pub fn window<'a>(
     lines: impl DoubleEndedIterator<Item = Line<'a>>,
     width: usize,
-    room: usize,
+    team: usize,
     scroll: usize,
 ) -> (Vec<Line<'static>>, usize) {
     let lines = lines.map(move |line| {
@@ -193,7 +193,7 @@ pub fn window<'a>(
         )
     });
     let none = None::<(fn(&()) -> Ordering, isize)>;
-    let (rows, scroll) = window_tagged(lines, room, scroll, none, usize::MAX);
+    let (rows, scroll) = window_tagged(lines, team, scroll, none, usize::MAX);
     (rows.into_iter().map(|(r, (), _)| r).collect(), scroll)
 }
 
@@ -597,9 +597,9 @@ mod tests {
     }
 
     // The window's rows, plain, for a history of `lines` at width `width`.
-    fn shown(lines: &[&str], width: usize, room: usize, scroll: usize) -> Vec<String> {
+    fn shown(lines: &[&str], width: usize, team: usize, scroll: usize) -> Vec<String> {
         let owned: Vec<Line<'static>> = lines.iter().map(|l| Line::from(l.to_string())).collect();
-        let (rows, _) = window(owned.iter().cloned(), width, room, scroll);
+        let (rows, _) = window(owned.iter().cloned(), width, team, scroll);
         rows.into_iter().map(|l| plain(&l)).collect()
     }
 

@@ -74,12 +74,12 @@ pub fn clip_line(line: &Line<'_>, width: usize) -> Line<'static> {
     line_of(&kept)
 }
 
-/// `line` cut to `room` columns, `mark` ending it in place of the columns cut
+/// `line` cut to `team` columns, `mark` ending it in place of the columns cut
 /// off: for a strip that is one row.
-pub fn cut(line: &Line<'_>, room: usize, mark: Option<Span<'static>>) -> Line<'static> {
+pub fn cut(line: &Line<'_>, team: usize, mark: Option<Span<'static>>) -> Line<'static> {
     let cols = match mark {
-        Some(_) => room.saturating_sub(1),
-        None => room,
+        Some(_) => team.saturating_sub(1),
+        None => team,
     };
     let mut cut = clip_line(line, cols);
     cut.spans.extend(mark);

@@ -15,7 +15,7 @@
 # `api_key` takes one key or an array of them (`["$KEY_A", "$KEY_B"]`); an array
 # goes out one key per request, in turn, so several accounts share the load.
 #
-# To change more than these keys, ask pi: the built-in `pi-setup` skill reads
+# To change more than these keys, ask pi: the built-in `pi-usage` skill reads
 # this file as its field reference.
 #
 # A provider's list is read at a start, when this file changes, and when /model
@@ -213,6 +213,19 @@ api_key  = "$ANTHROPIC_API_KEY" # `$` reads the environment; anything else is th
 # [mcp.docs]
 # url     = "https://example.com/mcp"
 # headers = { Authorization = "$DOCS_AUTHORIZATION" }
+
+# Who picks the member that starts the next team turn. Not a provider: the
+# endpoint answers one fixed judgement question, so it is dialled here. Unset
+# is off — the team wakes nobody on its own and behaves as it always did. A
+# pick runs beside the team with its own timeout, and falls back on the feed
+# naming a member (@role) when the call fails. `min_confidence` is where a pick
+# turns into `none`; waking the wrong member costs a whole model turn.
+# [team_director]
+# base_url       = "https://api.typesafe.ai/v1"
+# api_key        = "$TYPESAFE_API_KEY"
+# model          = "jev-latest"
+# timeout_ms     = 2000
+# min_confidence = 0.5
 
 # Key bindings. An entry replaces that action's defaults rather than adding to
 # them. `/keys` lists every id. Two presses apart by a space are a pair.

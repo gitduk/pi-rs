@@ -50,11 +50,35 @@ impl Registry {
     /// in. The first to claim a name keeps it, ahead of every source, so a
     /// tool added after the sources still holds its name against them.
     pub fn offer(&mut self, tool: Arc<dyn Tool>) -> bool {
-        let name = tool.name();
-        if !self.allows(name) || !self.ceilings.iter().all(|&c| tool.tier().under(c)) {
+        if !self.allows(tool.name()) || !self.under_ceilings(tool.as_ref()) {
             return false;
         }
-        match self.tools.entry(name.to_string()) {
+        self.insert_if_vacant(tool)
+    }
+
+    /// Add a tool the host offers every session whatever role it plays, past a
+    /// role's `only(...)` allowlist but never past `hide(...)` or `tier`.
+    pub fn offer_coordination(&mut self, tool: Arc<dyn Tool>) -> bool {
+        let name = tool.name().to_string();
+        if self.hidden.contains(&name) || !self.under_ceilings(tool.as_ref()) {
+            return false;
+        }
+        if !self.insert_if_vacant(tool) {
+            return false;
+        }
+        if let Some(allowed) = &mut self.allowed {
+            allowed.insert(name);
+        }
+        true
+    }
+
+    fn under_ceilings(&self, tool: &dyn Tool) -> bool {
+        self.ceilings.iter().all(|&c| tool.tier().under(c))
+    }
+
+    fn insert_if_vacant(&mut self, tool: Arc<dyn Tool>) -> bool {
+        let name = tool.name().to_string();
+        match self.tools.entry(name) {
             std::collections::btree_map::Entry::Vacant(slot) => {
                 slot.insert(tool);
                 true
@@ -159,7 +183,7 @@ impl Registry {
             let name = tool.name();
             if self.tools.contains_key(name)
                 || !self.allows(name)
-                || !self.ceilings.iter().all(|&c| tool.tier().under(c))
+                || !self.under_ceilings(tool.as_ref())
             {
                 continue;
             }

@@ -369,8 +369,8 @@ impl Fetch {
         {
             // One byte past the cap is enough to detect truncation, without
             // letting an oversized chunk carry the buffer far past it.
-            let room = (MAX_BYTES + 1).saturating_sub(body.len());
-            body.extend_from_slice(&chunk[..chunk.len().min(room)]);
+            let team = (MAX_BYTES + 1).saturating_sub(body.len());
+            body.extend_from_slice(&chunk[..chunk.len().min(team)]);
             // `>`, not `>=`: a response that ends exactly on the cap lost
             // nothing, and must not be reported as though it had.
             if body.len() > MAX_BYTES {

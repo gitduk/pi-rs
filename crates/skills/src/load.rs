@@ -162,10 +162,10 @@ pub(crate) fn compose_fit(skill: &Skill, text: &str) -> Result<String, String> {
         skill.name,
         body(text)
     );
-    let Some(room) = MAX_TEXT.checked_sub(out.len()) else {
+    let Some(team) = MAX_TEXT.checked_sub(out.len()) else {
         return Err(over_delivery(&skill.name, out.len()));
     };
-    if room == 0 {
+    if team == 0 {
         return Ok(out);
     }
 
@@ -179,7 +179,7 @@ pub(crate) fn compose_fit(skill: &Skill, text: &str) -> Result<String, String> {
     };
     if !siblings.is_empty() {
         let dir = (!skill.dir.as_os_str().is_empty()).then(|| skill.dir.display().to_string());
-        out.push_str(&listing(&skill.name, &siblings, cut, dir.as_deref(), room));
+        out.push_str(&listing(&skill.name, &siblings, cut, dir.as_deref(), team));
     }
     Ok(out)
 }
@@ -211,9 +211,9 @@ fn over_delivery(name: &str, len: usize) -> String {
     )
 }
 
-// The skill's own files, named while the delivery has room left for them: the
+// The skill's own files, named while the delivery has team left for them: the
 // body is the contract, the list is only a way in.
-fn listing(name: &str, siblings: &[String], cut: bool, dir: Option<&str>, room: usize) -> String {
+fn listing(name: &str, siblings: &[String], cut: bool, dir: Option<&str>, team: usize) -> String {
     let header = "\n---\nFiles in this skill:\n";
     let footer = format!("\nRead a file with `skill(name: \"{name}\", file: \"<path>\")`.\n");
     let more_line = |partial: bool| -> String {
@@ -228,14 +228,14 @@ fn listing(name: &str, siblings: &[String], cut: bool, dir: Option<&str>, room: 
     };
     // The fixed overhead: header, footer, and the worst-case "more" line.
     let fixed = header.len() + footer.len() + more_line(true).len();
-    if fixed > room {
+    if fixed > team {
         return String::new();
     }
     let mut body = String::new();
     let mut shown = 0;
     for sib in siblings {
         let line_len = "- `".len() + sib.len() + "`\n".len();
-        if body.len() + line_len + fixed > room {
+        if body.len() + line_len + fixed > team {
             break;
         }
         body.push_str("- `");

@@ -507,15 +507,15 @@ fn draw(version: &str, width: usize, seed: u64, paint: &Paint) -> Line<'static> 
     if width == 0 {
         return Line::default();
     }
-    let room = width - width / 10 * 2;
-    if room >= 24
+    let team = width - width / 10 * 2;
+    if team >= 24
         && paint.color
-        && let Some(source) = Source::new(version, room)
-        && source.cells.len() <= room.saturating_mul(3)
+        && let Some(source) = Source::new(version, team)
+        && source.cells.len() <= team.saturating_mul(3)
     {
         let mut choices = Choices { seed, step: 0 };
         for _ in 0..64 {
-            if let Some(layout) = candidate(&source, room, &mut choices) {
+            if let Some(layout) = candidate(&source, team, &mut choices) {
                 return layout.painted(paint, width);
             }
         }

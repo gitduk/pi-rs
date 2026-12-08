@@ -23,6 +23,8 @@ pub(super) struct Replies {
     pub fetched: UnboundedSender<Fetched>,
     pub started: UnboundedSender<Started>,
     pub told: UnboundedSender<Told>,
+    /// A director's pick, on the way back to the loop that may wake a member.
+    pub director: UnboundedSender<pi_core::core::director::Said>,
 }
 
 // The receiving halves of [`Replies`]; the loop reads them.
@@ -30,6 +32,7 @@ pub(super) struct RepliesIn {
     pub fetched: UnboundedReceiver<Fetched>,
     pub started: UnboundedReceiver<Started>,
     pub told: UnboundedReceiver<Told>,
+    pub director: UnboundedReceiver<pi_core::core::director::Said>,
 }
 
 impl Replies {
@@ -37,18 +40,29 @@ impl Replies {
         let (fetched, fetched_rx) = tokio::sync::mpsc::unbounded_channel();
         let (started, started_rx) = tokio::sync::mpsc::unbounded_channel();
         let (told, told_rx) = tokio::sync::mpsc::unbounded_channel();
+        let (director, director_rx) = tokio::sync::mpsc::unbounded_channel();
         (
             Self {
                 fetched,
                 started,
                 told,
+                director,
             },
             RepliesIn {
                 fetched: fetched_rx,
                 started: started_rx,
                 told: told_rx,
+                director: director_rx,
             },
         )
+    }
+}
+
+// The images a typed line carries; a line from anywhere else brings none.
+fn typed_images(images: &[std::path::PathBuf], origin: Origin) -> &[std::path::PathBuf] {
+    match origin == Origin::Typed {
+        true => images,
+        false => &[],
     }
 }
 
@@ -72,12 +86,33 @@ impl Tui {
         self.deliver_prompt_for(ask, request, line)
     }
 
+    // The user's line as the team feed keeps it, seen by every session it reached.
+    fn said_in_team(&mut self, target: Option<String>, body: String, seen: &[&str]) {
+        use pi_core::core::team::{TeamKind, TeamSender};
+        if !body.trim().is_empty() {
+            self.core
+                .team
+                .push(TeamSender::User, target, TeamKind::Message, body, None);
+        }
+        for id in seen {
+            self.core.team.mark_seen(id);
+        }
+        if self.core.naming {
+            self.core.save_team_behind();
+        }
+    }
+
     pub(super) fn deliver_prompt_for(
         &mut self,
-        ask: Prompt,
+        mut ask: Prompt,
         request: Request,
         line: Option<String>,
     ) -> bool {
+        let typed = request.origin == Origin::Typed;
+        let session_id = self.core.session().id().to_string();
+        if typed && let Some(delta) = self.core.team.unseen_for(&session_id) {
+            pi_core::core::team::prepend_delta(&mut ask, delta);
+        }
         let admitted = match self.core.session().messages().admit(request.origin, ask) {
             Ok(admitted) => admitted,
             Err(error) => {
@@ -89,6 +124,15 @@ impl Tui {
                 return false;
             }
         };
+        if typed {
+            let shown = line
+                .clone()
+                .unwrap_or_else(|| admitted.prompt().shown_text().to_owned());
+            self.said_in_team(None, shown, &[session_id.as_str()]);
+            // A person's line is where the director's own chain starts over.
+            self.core.director_reset();
+            self.core.ask_director(None);
+        }
         self.deliver_admitted(admitted, request, line)
     }
 
@@ -321,6 +365,72 @@ impl Tui {
         });
     }
 
+    pub(super) fn deliver_route(&mut self, plan: pi_core::core::team::RoutePlan, request: Request) {
+        use pi_core::input::mentions::Audience;
+
+        // A script's words are the person's, not the person's authority to reach
+        // another session: `/tell` and `@mentions` both stay with the keyboard.
+        if matches!(request.origin, Origin::Input(_)) {
+            let why = "a line from a script may not message another session".to_string();
+            self.complete(request, Output::Notice(String::new()), Outcome::Failed(why));
+            return;
+        }
+        let target_label = match &plan.audience {
+            Audience::Default => None,
+            Audience::All => Some("@all".to_string()),
+            Audience::Roles(roles) => Some(
+                roles
+                    .iter()
+                    .map(|r| format!("@{r}"))
+                    .collect::<Vec<_>>()
+                    .join(", "),
+            ),
+        };
+        let mut errors = Vec::new();
+        let mut delivered: Vec<&str> = Vec::new();
+        let images = typed_images(&self.ui.images, request.origin);
+        for local in &plan.local {
+            let ask = super::clipboard::prompt(plan.body.clone().into(), None, images);
+            match self.core.submit_prompt_to(
+                local.token,
+                ask,
+                request.origin,
+                Some(plan.body.clone()),
+                String::new(),
+            ) {
+                Ok(()) => delivered.push(local.session_id.as_str()),
+                Err(why) => {
+                    let who = local
+                        .role
+                        .as_deref()
+                        .map(|r| format!("@{r}"))
+                        .unwrap_or_else(|| local.session_id.clone());
+                    errors.push(format!("{who}: {why}"));
+                }
+            }
+        }
+        self.said_in_team(target_label, plan.body, &delivered);
+        // The person named someone: the director's chain starts at their pick.
+        self.core.director_reset();
+        let named = match &plan.audience {
+            Audience::Roles(roles) => roles.first().cloned(),
+            _ => None,
+        };
+        self.core.ask_director(named);
+        if !plan.notes.is_empty() {
+            self.notice(plan.notes.join(pi_store::icons::PART_SEP));
+        }
+        if errors.is_empty() {
+            self.complete(request, Output::Notice(String::new()), Outcome::Done);
+        } else {
+            self.complete(
+                request,
+                Output::Notice(String::new()),
+                Outcome::Failed(errors.join("; ")),
+            );
+        }
+    }
+
     pub(super) fn land_told(&mut self, told: Told) {
         let Told { request, result } = told;
         let (output, outcome) = match result {
@@ -363,11 +473,7 @@ impl Tui {
             }
             Ok(send) if front && !self.core.session().is_running() => {
                 self.echo(&typed);
-                let images = if request.origin == Origin::Typed {
-                    &self.ui.images[..]
-                } else {
-                    &[]
-                };
+                let images = typed_images(&self.ui.images, request.origin);
                 self.deliver_prompt_for(
                     super::clipboard::prompt(send.into(), Some(typed), images),
                     request,

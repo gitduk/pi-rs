@@ -444,17 +444,17 @@ fn records(
             };
             if !aligned {
                 let leading = available.map_or(1, |w| usize::from(w > label.minimum_width()));
-                let room =
+                let team =
                     available.map_or(label_width.max(1), |w| w.saturating_sub(leading).max(1));
-                for line in label.wrap(room) {
+                for line in label.wrap(team) {
                     let mut row = Line::from(" ".repeat(leading)).into();
                     append_cell(&mut row, &line, label_style, label);
                     out.push(row);
                 }
             }
-            let room =
+            let team =
                 available.map_or_else(|| value.width().max(1), |w| w.saturating_sub(indent).max(1));
-            for (n, line) in value.wrap(room).iter().enumerate() {
+            for (n, line) in value.wrap(team).iter().enumerate() {
                 let mut row: Row = Line::default().into();
                 if aligned && n == 0 {
                     row.line.spans.push(Span::raw(" "));
@@ -635,7 +635,7 @@ mod tests {
     }
 
     #[test]
-    fn tall_prose_uses_aligned_records_when_labels_leave_room() {
+    fn tall_prose_uses_aligned_records_when_labels_leave_team() {
         let sentence = "A long explanatory sentence with several words and details. ".repeat(3);
         let source = format!("| Issue | Reason |\n|---|---|\n| {sentence} | {sentence} |");
         let got = lines(&source, 50);

@@ -49,7 +49,7 @@ pub(super) fn text(piece: crate::tui::scrollback::Piece<'_>) -> String {
 // the window shows, opened on the top line the last frame kept, as `flush`.
 pub(super) fn frame(
     content: &[String],
-    room: usize,
+    team: usize,
     scroll: &mut usize,
     top: &mut Option<usize>,
 ) -> Vec<String> {
@@ -65,7 +65,7 @@ pub(super) fn frame(
         )
     });
     let at = top.map(|t| (move |n: &usize| n.cmp(&t), 0));
-    let (rows, s) = screen::window_tagged(lines, room, *scroll, at, usize::MAX);
+    let (rows, s) = screen::window_tagged(lines, team, *scroll, at, usize::MAX);
     *scroll = s;
     *top = rows.first().map(|r| r.1).filter(|_| s > 0);
     rows.into_iter().map(|r| plain(&r.0)).collect()
@@ -159,6 +159,8 @@ pub(super) fn surface(dir: &std::path::Path) -> crate::tui::Tui {
         services: None,
         naming: false,
         surface: crate::tui::WORDS,
+        team: Default::default(),
+        direction: Default::default(),
     };
     crate::tui::Tui::on_test_screen(core)
 }
@@ -248,7 +250,8 @@ pub(super) fn session_mark(mark: crate::tui::Mark, name: &str) -> crate::tui::Se
 
 // The bar's row as text, without a screen to read it off.
 pub(super) fn bar(ui: &crate::tui::Ui, width: usize) -> String {
-    ratatui::text::Line::from(ui.sessions_strip(width)).to_string()
+    let plain = pi_store::statusline::SessionStatus::default();
+    ratatui::text::Line::from(ui.sessions_strip_with_hits(width, &plain).0).to_string()
 }
 
 // The row the view's hit is marked on, and its text: a marked row of what

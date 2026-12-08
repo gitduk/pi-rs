@@ -112,6 +112,9 @@ impl Core {
             Some(why) => row.noting(format!("not saved: {why}")),
             None => row,
         });
+        if let Some(why) = self.team.unsaved() {
+            rows.push(Row::new(["team"]).noting(format!("not saved: {why}")));
+        }
         if let Some(path) = diagnostics::path() {
             let row = Row::new(["diagnostics".into(), short(&path, root)]);
             rows.push(match diagnostics::failure() {

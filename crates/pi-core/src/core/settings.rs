@@ -67,13 +67,12 @@ impl Core {
         let left_out = left_out.filter(|now| was.left_out(&root).as_ref() != Some(now));
         let archive = self.archive(root);
         let retry = crate::core::retry(&self.sessions[index].environment().config);
-        let executions = self.executions.clone();
-        self.sessions.at_mut(index).rearm(
+        let host = self.arm_host();
+        self.sessions.at_mut(index).rearm_host(
             std::sync::Arc::new(resolved),
             archive,
             retry,
-            executions,
-            self.services.clone(),
+            host,
             |_| {},
         );
         // The shelf was read again with the rest, so a skill found on it is
@@ -182,15 +181,14 @@ impl Core {
         // one `rearm`, so the copy a run in flight forces is taken once.
         let archive = self.archive(root.clone());
         let idle = retry.idle;
-        let executions = self.executions.clone();
         let workspace = workspace.with_fenced(!matches!(resolved.ceiling, tool::Tier::Exec));
         self.sessions.at_mut(at).ctx_mut().workspace = workspace;
-        self.sessions.at_mut(at).rearm(
+        let host = self.arm_host();
+        self.sessions.at_mut(at).rearm_host(
             std::sync::Arc::new(resolved),
             archive,
             retry,
-            executions,
-            self.services.clone(),
+            host,
             |ag| {
                 ag.compactor = std::sync::Arc::new(agent::Summarizing::new(writer, idle));
                 if let Some((transport, spec)) = retarget {
@@ -345,10 +343,9 @@ impl Core {
         let retry = crate::core::retry(self.config());
         // The child is built from this agent, so the tool is hung again for it
         // to run on the model this session just moved to.
-        let executions = self.executions.clone();
-        let services = self.services.clone();
+        let host = self.arm_host();
         self.session_mut()
-            .rearm(resolved, archive, retry, executions, services, |ag| {
+            .rearm_host(resolved, archive, retry, host, |ag| {
                 ag.retarget(transport, spec)
             });
     }

@@ -9,7 +9,7 @@ use ratatui::text::Line;
 
 use std::cell::RefCell;
 
-use super::steps::{STEP_INDENT, StepMark, text_room};
+use super::steps::{STEP_INDENT, StepMark, text_team};
 use super::{Fold, Opening, page_of};
 use crate::render::{self, Outcome, Paint};
 use crate::tui::browse::PageLine;
@@ -314,22 +314,22 @@ impl Call {
     /// How much of the body fits under the line, and how much is left: the
     /// count row takes its row from what the line leaves, so a glimpse that
     /// fills the place leaves it none and gives up a row to it. A place that
-    /// bounds nothing (`usize::MAX`) has room for both.
+    /// bounds nothing (`usize::MAX`) has team for both.
     fn shown(&self, rows: usize) -> (usize, usize) {
         // What a row leaves out of its view is the page's as much as what it
-        // has no room for: the count says how many rows it holds unseen.
-        let room = if self.lays_out() {
+        // has no team for: the count says how many rows it holds unseen.
+        let team = if self.lays_out() {
             rows.saturating_sub(1)
         } else {
             // The transcript budgets the receipt after its lines wrap.
             usize::MAX
         };
-        if room == 0 {
+        if team == 0 {
             return (0, 0);
         }
         let drawn = self.glimpse.len();
-        let short = drawn < self.body.len() || drawn > room;
-        let body = drawn.min(room.saturating_sub(usize::from(short)));
+        let short = drawn < self.body.len() || drawn > team;
+        let body = drawn.min(team.saturating_sub(usize::from(short)));
         (body, self.body.len().saturating_sub(body))
     }
 
@@ -351,7 +351,7 @@ impl Call {
     /// Whether its own line says less than it holds: more of it than the
     /// width shows.
     pub fn cut(&self, width: usize) -> bool {
-        text::width(&self.text) > text_room(width, &self.tail())
+        text::width(&self.text) > text_team(width, &self.tail())
     }
 
     /// The call's line: its mark, its name and what it was made with.
@@ -368,7 +368,7 @@ impl Call {
         let text = match self.open {
             true => self.text.as_str(),
             false => {
-                cut = text::clip(&self.text, text_room(width, &tail));
+                cut = text::clip(&self.text, text_team(width, &tail));
                 &cut
             }
         };
@@ -433,7 +433,7 @@ impl Call {
             return self.head(hovered, paint, width);
         }
         let border = Line::from(STEP_INDENT);
-        let room = render::result_room(width);
+        let team = render::result_team(width);
         let (body, left) = self.shown(rows);
         let line = match self.glimpse.rows().nth(j - 1).filter(|_| j <= body) {
             None if left > 0 && j == 1 + body => {
@@ -445,7 +445,7 @@ impl Call {
                 Line::from(paint.action_hint(hovered, hint))
             }
             None => Line::default(),
-            Some(at) => self.part(at, paint, room, receipt),
+            Some(at) => self.part(at, paint, team, receipt),
         };
         (line, Some(border))
     }
@@ -469,7 +469,7 @@ impl Call {
         &self,
         at: usize,
         paint: &Paint,
-        room: usize,
+        team: usize,
         receipt: &[Line<'static>],
     ) -> Line<'static> {
         match &self.body[at] {
@@ -479,7 +479,7 @@ impl Call {
             // rows keep their headers in.
             Part::Output(text) => Line::from(paint.span(&paint.theme.muted, text.clone())),
             Part::Result(text) => Line::from(text.clone()),
-            Part::Change(text) => render::change(text, paint, room),
+            Part::Change(text) => render::change(text, paint, team),
             Part::Receipt(_) => receipt[at].clone(),
         }
     }

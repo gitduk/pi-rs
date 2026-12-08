@@ -16,13 +16,27 @@ use std::time::Instant;
 
 /// The word that lists what every key does.
 pub(super) const KEYS: &str = "/keys";
+pub(super) const FOCUS: &str = "/focus";
+pub(super) const TEAM: &str = "/team";
 
 /// The words this surface answers itself, listed beside the built-ins.
-pub const WORDS: &[input::commands::Command] = &[input::commands::Command::surface(
-    KEYS,
-    input::commands::Args::None,
-    "what every key does, and the id to rebind it under",
-)];
+pub const WORDS: &[input::commands::Command] = &[
+    input::commands::Command::surface(
+        KEYS,
+        input::commands::Args::None,
+        "what every key does, and the id to rebind it under",
+    ),
+    input::commands::Command::surface(
+        FOCUS,
+        input::commands::Args::optional("role", input::commands::Values::Roles),
+        "zoom into one member's raw transcript, or return to the group-chat view",
+    ),
+    input::commands::Command::surface(
+        TEAM,
+        input::commands::Args::None,
+        "return to the group-chat view",
+    ),
+];
 
 impl Ui {
     // The line submitted since this was last asked, if any: the surface
@@ -296,6 +310,7 @@ impl Ui {
             Some(action @ (Action::SessionNext | Action::SessionPrev)) => {
                 return Asked::Own(Deed::StepSession(action == Action::SessionNext));
             }
+            Some(Action::ViewZoom) => return Asked::Own(Deed::Zoom),
             Some(Action::SessionClose) => {
                 return Asked::Core(Intent::Builtin(Builtin::CloseSession));
             }
@@ -506,6 +521,7 @@ impl Ui {
             if let Some(add_space) = match &entry {
                 MenuEntry::Completion(c) => Some(c.more),
                 MenuEntry::File { dir, .. } => Some(!*dir),
+                MenuEntry::Mention { .. } => Some(true),
                 MenuEntry::Hit { .. } | MenuEntry::Pick { .. } => None,
             } {
                 self.commit_completion();
@@ -531,6 +547,9 @@ impl Ui {
                 dir,
                 ..
             } => self.apply_file(start, end, lead, &path, dir),
+            MenuEntry::Mention {
+                start, end, name, ..
+            } => self.apply_mention(start, end, &name),
             MenuEntry::Hit { .. } => self.search_enter(view),
             // Onto the line, to send as it is or changed.
             MenuEntry::Pick { at, .. } => {

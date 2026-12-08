@@ -507,14 +507,14 @@ fn a_scrolled_up_view_holds_until_the_user_scrolls_back() {
     // Scrolled two rows up from ten rows of history, rows 5-8 stay put
     // as output arrives below; only the user's own scroll moves them.
     let mut content: Vec<String> = (1..=10).map(|n| n.to_string()).collect();
-    let (room, mut scroll, mut top) = (4usize, 0usize, None);
+    let (team, mut scroll, mut top) = (4usize, 0usize, None);
     scroll = scroll.saturating_add(2);
-    let first = frame(&content, room, &mut scroll, &mut top);
+    let first = frame(&content, team, &mut scroll, &mut top);
     assert_eq!(first, vec!["5", "6", "7", "8"]);
     for n in 11..=15 {
         content.push(n.to_string());
         assert_eq!(
-            frame(&content, room, &mut scroll, &mut top),
+            frame(&content, team, &mut scroll, &mut top),
             first,
             "row {n} arriving moved the scrolled-up window"
         );
@@ -522,7 +522,7 @@ fn a_scrolled_up_view_holds_until_the_user_scrolls_back() {
     // As `scroll_view`: by rows from where the last frame stood.
     (scroll, top) = (scroll.saturating_sub(1), None);
     assert_eq!(
-        frame(&content, room, &mut scroll, &mut top),
+        frame(&content, team, &mut scroll, &mut top),
         vec!["6", "7", "8", "9"]
     );
 }
@@ -531,19 +531,19 @@ fn a_scrolled_up_view_holds_until_the_user_scrolls_back() {
 fn rows_gone_below_the_window_leave_the_view_put() {
     // Rows removed below the window shrink the tail; the window stays put.
     let mut content: Vec<String> = (1..=10).map(|n| n.to_string()).collect();
-    let (room, mut scroll, mut top) = (4usize, 0usize, None);
+    let (team, mut scroll, mut top) = (4usize, 0usize, None);
     scroll = scroll.saturating_add(2);
     assert_eq!(
-        frame(&content, room, &mut scroll, &mut top),
+        frame(&content, team, &mut scroll, &mut top),
         vec!["5", "6", "7", "8"]
     );
     for n in 11..=15 {
         content.push(n.to_string());
-        frame(&content, room, &mut scroll, &mut top);
+        frame(&content, team, &mut scroll, &mut top);
     }
     content.truncate(10);
     assert_eq!(
-        frame(&content, room, &mut scroll, &mut top),
+        frame(&content, team, &mut scroll, &mut top),
         vec!["5", "6", "7", "8"]
     );
 }
@@ -1369,14 +1369,14 @@ fn a_window_shows_its_newest_steps_over_its_bar() {
         lines[bar - 1].contains("file30.rs"),
         "the newest step sits on the bar: {lines:?}"
     );
-    // The window keeps its own rows whatever the history holds: a room of
+    // The window keeps its own rows whatever the history holds: a team of
     // eight fills with its steps and the bar, not with seven and nothing.
     let mut taller = step_calls(30);
-    let room = 8;
-    taller.prepare_layout(&paint, width, room);
+    let team = 8;
+    taller.prepare_layout(&paint, width, team);
     assert_eq!(
         taller.len(),
-        room,
+        team,
         "the bar's row comes out of the history's, not the window's"
     );
 

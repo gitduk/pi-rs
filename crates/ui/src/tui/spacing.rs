@@ -47,7 +47,8 @@ impl Spacing {
             }
             Section::Prompt => self.has_turn,
             Section::Prose => matches!(self.previous, Some(Section::Tools)),
-            Section::Tools | Section::Relayed | Section::Other => false,
+            Section::Tools | Section::Other => false,
+            Section::Relayed => self.has_turn,
         };
         self.has_turn |= matches!(next, Section::Prompt | Section::Relayed);
         self.previous = Some(next);

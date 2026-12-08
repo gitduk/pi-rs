@@ -7,6 +7,98 @@ session store or the tool script protocol changed shape.
 
 Releases before 3.0.0 are recorded in the commit history, not here.
 
+## Unreleased
+
+### Added
+
+- Group-chat team collaboration in a single TUI: typing `@role` anywhere in the
+  input editor (including immediately after punctuation such as `，@role`)
+  completes online teammates, `.pi/agents/*.md` presets, and `@all`, and
+  submitting `@role <message>` lazily starts that role in the background without
+  stealing focus from the default session (unmentioned messages still go to the
+  default session). Presets with a `tools:` allowlist retain team coordination
+  tools (`tell`, `peers`, `ask`, `statusline`).
+- Unified `TeamFeed` & `TeamView`: all team member replies, `tell` handoffs,
+  and system notices render into one chronological group-chat stream with a
+  concurrent per-member live dock at the bottom; `space` in Normal mode, a bare
+  `/focus`, or `/team` flips between the group chat and the front member's own
+  raw transcript, and `/focus @role` opens a named one. `H`/`L`, click, and the
+  wheel only switch sessions.
+- A member's `ask` question now appears in the group-chat feed as
+  `@role asks the person` with the question under it, so the timeline shows who
+  is waiting on an answer instead of only the question panel doing so.
+- Incremental team context & safety: waking teammates receive only new public
+  team messages since their last turn (`Team::unseen_for`), agent-to-agent
+  `reply_to` chains pause past 6 consecutive auto-handoffs, cross-member `ask`
+  prompts surface inline with `@role` ownership labels, agent presets support
+  `workspace: shared | worktree`, `/session stop @role` stops a single member,
+  and each leader session persists its own `team.json` (plus teammate roster,
+  grouping child teammates under the leader session so `-c` / `/resume` restores
+  the full team conversation and teammates).
+- Team vs. cross-process peer isolation: `@role`, `@all`, `/tell all`,
+  `/tell @role`, and `/role` stay strictly scoped to the current `pi` instance's
+  team; cross-process `tell` / `/tell` and `peers` / `/peers` separate in-team
+  members from external `pi` instances, which are addressed by exact session ID.
+
+- A team director: with `[team_director]` in `settings.toml`, a judgement
+  endpoint picks which member starts the next turn after every settled turn
+  and after a person's line, waking only an idle member with the new feed tail
+  as its context and one sentence saying why it started. It runs beside the
+  team with its own timeout, counts its wakes against the auto-handoff budget,
+  pauses after three picks of one member in a row, and falls back on a feed
+  line naming someone (`@role`) when the call fails. A typed line always goes
+  to the session in front first: only a turn's closing text is offered to the
+  pick, so the person's own words are never carried off to a member. Unset,
+  nothing changes.
+
+- No private line between team members: the `tell` tool is gone from every
+  model's tool list. A model says what it found in its closing text, which the
+  team reads, and who runs next is the person's `@role` or the team director's
+  pick. A closing line that names a member (`@reviewer …`) hands the next turn
+  to that member without asking the director at all; the director is asked only
+  when nobody was named, and its question now says a named member is the
+  answer. A wake files an automatic input, the only kind a turn nobody typed
+  may open — before this it was refused and the team said nothing. `/tell`
+  stays for the person at the keyboard, and the team's hop budget now only
+  counts these wakes.
+
+- The shared conversation is called a team everywhere: `room` is gone from the
+  code (`Team`, `team.rs`), the feed file (`team.json`), the command (`/team`),
+  and the wording a model reads. The config section is `[team_director]`. No
+  compatibility: a `room.json` left by an older build is not read.
+
+### Changed
+
+- Who runs next is the director's call alone: a turn that ends (and was not
+  stopped) asks it once, and nothing reads `@role` out of a member's closing
+  text any more — where a name sits is not a rule. With no `[team_director]`
+  set, or the call failing, nobody is woken and the chain stops there.
+- The built-in `pi-setup` skill is now part of `pi-usage`: one `/pi-usage`
+  answers for a session, a tool, a script or a file, and configures a model
+  provider or an MCP server. The provider, MCP and `settings.toml` pages moved
+  with it; `/pi-setup` is gone.
+- A turn nobody typed (`◆`, a background result submitted on its own) now
+  stands one blank row clear of the turn above it, the same gap a typed prompt
+  gets, so its line no longer reads as part of the previous turn.
+
+### Fixed
+
+- A rewind now reaches the group chat: the withdrawn prompt leaves the team
+  feed (so no member is handed it as news), and the group view is rebuilt from
+  what is left instead of keeping the rows it drew before.
+- A team delta now reaches the model: it was pushed onto `Prompt::context`,
+  a list of source labels nothing reads, so every wake and every routed line
+  arrived with an empty "what is new" and the member answered "no new task".
+  It goes into the prompt text now, ahead of the input itself.
+- A member that finished a turn no longer marks the whole feed read: its own
+  entry only, so a message that arrived while it ran is still in its next
+  wake's delta instead of leaving the wake with nothing to say.
+- A team feed that will not read no longer comes back as an empty team: the
+  load keeps the feed already in memory and says so, every save keeps the last
+  readable file beside it as `team.json.bak`, and a load falls back on that copy
+  before giving up — so a damaged or truncated write costs the newest messages,
+  never the whole conversation.
+
 ## 3.1.6 - 2026-12-07
 
 ### Added

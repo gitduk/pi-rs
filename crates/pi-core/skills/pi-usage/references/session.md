@@ -9,9 +9,10 @@
 | `/effort [level]`                  | `off` `low` `medium` `high`, from now on      |
 | `/session [name ...]`, `/session worktree [name ...]`, `/session close`, `/session stop [all]` | open one session per name in this workspace (each name as its role) — a bare `@` opens one per agent preset — or in `<repo>/.pi/worktrees/<name>` under `worktree` (creating `wt-<n>` with no args; prefix `@name` to also set its role, a bare `@` giving every preset its own worktree) — close the current one (`x` in Normal mode on an empty line), or stop active run(s); switch open sessions via `H`/`L`, click, or wheel |
 | `/role [name]`                     | say what part this session plays in a team, or drop it |
-| `/peers`                           | show sessions in this pi and teammates in the same repository |
-| `/tell <target\|all> <message>`    | send a direct instruction to a teammate without switching tabs |
+| `/peers`                           | show teammates in this team and external pi instances         |
+| `/tell <role\|id\|all> <message>`  | message a teammate (`@role`/`all`) or external pi (session id) |
 | `/mv <dir>`                        | move this session and its background commands to another directory |
+| `space` (Normal), `/focus [@role]`, `/team` | one member's own transcript, or the whole group chat |
 | `/compact [focus]`                 | summarize everything but the working tail     |
 | `/<tool> [key=value…]`             | run a named tool. Background tools return immediately |
 | `/mcp`, `/mcp restart [name]`      | list MCP servers and tools, or reconnect      |

@@ -88,7 +88,7 @@ impl ResumeChoice {
             .map(str::trim)
             .filter(|title| !title.is_empty());
         let body = match called {
-            // Half the room at most, so a long name cannot crowd out the
+            // Half the team at most, so a long name cannot crowd out the
             // question and leave the row saying nothing about the session.
             Some(name) if prompt.is_empty() => clip(name, RESUME_WIDTH),
             Some(name) => clip(
@@ -448,9 +448,22 @@ impl Store {
         session: &Session,
         extra: impl FnOnce(&mut Transaction, &Location) -> Result<()>,
     ) -> Result<Location> {
+        self.save_with_parent(workspace, header, session, None, extra)
+    }
+
+    /// Conversation and request state become visible in the same commit; a
+    /// `parent` records the session as a child, which resume lists leave out.
+    pub fn save_with_parent(
+        &self,
+        workspace: &Path,
+        header: Header<'_>,
+        session: &Session,
+        parent: Option<&str>,
+        extra: impl FnOnce(&mut Transaction, &Location) -> Result<()>,
+    ) -> Result<Location> {
         let at = self.path_of(workspace, header.id);
         file::update(&at, |tx| {
-            file::write(tx, &at, workspace, header, session, None)?;
+            file::write(tx, &at, workspace, header, session, parent)?;
             extra(tx, &at)
         })?;
         self.changed();
@@ -751,7 +764,7 @@ mod tests {
         assert!(crate::text::width(&coder) <= RESUME_WIDTH, "{coder}");
         mentions(&coder, "coder", "fix");
 
-        // A long role leaves room for the question it is about.
+        // A long role leaves team for the question it is about.
         let long = row(
             Some("reviewer-of-everything"),
             None,

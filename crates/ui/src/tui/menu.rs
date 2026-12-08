@@ -94,6 +94,29 @@ impl Ui {
                 .collect();
             return Assistance::new(menu, hint);
         }
+        if (!text.starts_with('/') || text.starts_with("/tell "))
+            && let Some((start, end, query)) = path::mention_prefix(text, cursor)
+        {
+            let mentions = path::mention_candidates(query, &self.active_roles, &self.agents);
+            if !mentions.is_empty() {
+                let menu = mentions
+                    .into_iter()
+                    .rev()
+                    .map(|m| MenuEntry::Mention {
+                        start,
+                        end,
+                        show: if m.online {
+                            format!("@{} ●", m.name)
+                        } else {
+                            format!("@{}", m.name)
+                        },
+                        name: m.name,
+                        help: m.note,
+                    })
+                    .collect();
+                return Assistance::new(menu, hint);
+            }
+        }
         let picks = self.picks(text);
         if !picks.is_empty() {
             return Assistance::new(picks, None);
@@ -214,6 +237,29 @@ impl Ui {
         self.editor.splice(start, end, &token);
     }
 
+    fn preview_splice(
+        &mut self,
+        origin: String,
+        origin_cursor: usize,
+        start: usize,
+        end: usize,
+        token: &str,
+    ) {
+        self.editor.set_line_at(&origin, origin_cursor);
+        self.editor.splice(start, end, token);
+        let applied = self.editor.text().to_string();
+        self.list.preview = Some(Preview {
+            origin,
+            origin_cursor,
+            applied,
+        });
+    }
+
+    pub(super) fn apply_mention(&mut self, start: usize, end: usize, name: &str) {
+        let token = format!("@{name} ");
+        self.editor.splice(start, end, &token);
+    }
+
     pub(super) fn apply_completion(&mut self, candidate: Candidate) {
         self.editor.set_line(&candidate.line);
         if candidate.more {
@@ -324,14 +370,13 @@ impl Ui {
                     ..
                 } => {
                     let token = file_token(lead, path, *dir, false);
-                    self.editor.set_line_at(&origin, origin_cursor);
-                    self.editor.splice(*start, *end, &token);
-                    let applied = self.editor.text().to_string();
-                    self.list.preview = Some(Preview {
-                        origin,
-                        origin_cursor,
-                        applied,
-                    });
+                    self.preview_splice(origin, origin_cursor, *start, *end, &token);
+                }
+                MenuEntry::Mention {
+                    start, end, name, ..
+                } => {
+                    let token = format!("@{name}");
+                    self.preview_splice(origin, origin_cursor, *start, *end, &token);
                 }
                 MenuEntry::Hit { .. } | MenuEntry::Pick { .. } => {}
             },
@@ -570,6 +615,14 @@ pub(super) enum MenuEntry {
         path: String,
         dir: bool,
     },
+    // A `@role` mention anywhere in the input: splices `@name ` over `start..end`.
+    Mention {
+        start: usize,
+        end: usize,
+        show: String,
+        name: String,
+        help: String,
+    },
     // A hit: the row it is on, and which of that row's matches it is.
     Hit {
         show: String,
@@ -586,7 +639,7 @@ impl MenuEntry {
     pub(super) fn show(&self) -> &str {
         match self {
             MenuEntry::Completion(c) => &c.show,
-            MenuEntry::File { show, .. } => show,
+            MenuEntry::File { show, .. } | MenuEntry::Mention { show, .. } => show,
             MenuEntry::Hit { show, .. } | MenuEntry::Pick { show, .. } => show,
         }
     }
@@ -594,6 +647,7 @@ impl MenuEntry {
     pub(super) fn help(&self) -> &str {
         match self {
             MenuEntry::Completion(c) => &c.help,
+            MenuEntry::Mention { help, .. } => help,
             MenuEntry::File { .. } | MenuEntry::Hit { .. } | MenuEntry::Pick { .. } => "",
         }
     }
@@ -602,17 +656,17 @@ impl MenuEntry {
 // What heads the picked row of a menu when no band can show it.
 const MENU_MARK: &str = "› ";
 
-// A hit as the list shows it in `room` columns: its whole row, cut on the
+// A hit as the list shows it in `team` columns: its whole row, cut on the
 // left only as far as keeps the hit from running off the right.
-fn found_text(show: &str, k: usize, query: &str, room: usize) -> String {
+fn found_text(show: &str, k: usize, query: &str, team: usize) -> String {
     let hit = pi_store::text::found(show, query).get(k).cloned();
     let text = match hit {
-        Some(r) if pi_store::text::width(&show[..r.end]) > room => {
-            pi_store::text::clip_left(show, r.start, room / 2)
+        Some(r) if pi_store::text::width(&show[..r.end]) > team => {
+            pi_store::text::clip_left(show, r.start, team / 2)
         }
         _ => show.to_string(),
     };
-    pi_store::text::clip(&text, room)
+    pi_store::text::clip(&text, team)
 }
 
 // What workspace-dependent completions answer with, read lazily: opening

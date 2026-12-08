@@ -2,7 +2,7 @@
 
 use super::run::Replies;
 use super::view::{Pending, Queued};
-use super::{Tui, clipboard, front_view, keys};
+use super::{GROUP_VIEW, Tui, clipboard, front_view, keys};
 use ::execution::channel::{Outcome, Response};
 use pi_core::driver::Origin;
 use pi_core::execution::{self, Action, Change, Completion, Output, Request};
@@ -104,16 +104,22 @@ impl Tui {
                 }
                 self.ui.lists.forget_editable();
             }
-            Action::Surface { word, args: _ } => {
-                let output = if word == keys::KEYS {
-                    let mut listing = self.ui.keys.listing();
-                    listing.rows.push(pi_store::listing::Row::new([format!(
-                        "Insert or Normal, with no menu: ctrl+k focuses the last execution. In executions: {}",
-                        super::background::HINT
-                    )]));
-                    Output::Listing(listing)
-                } else {
-                    Output::Notice(format!("unknown command {word}"))
+            Action::Surface { word, args } => {
+                let output = match word.as_str() {
+                    keys::KEYS => {
+                        let mut listing = self.ui.keys.listing();
+                        listing.rows.push(pi_store::listing::Row::new([format!(
+                            "Insert or Normal, with no menu: ctrl+k focuses the last execution. In executions: {}",
+                            super::background::HINT
+                        )]));
+                        Output::Listing(listing)
+                    }
+                    keys::TEAM => {
+                        self.ui.zoomed = false;
+                        Output::Notice(GROUP_VIEW.into())
+                    }
+                    keys::FOCUS => self.focus_surface_command(&args),
+                    _ => Output::Notice(format!("unknown command {word}")),
                 };
                 self.complete(request, output, Outcome::Done);
             }
@@ -125,6 +131,7 @@ impl Tui {
                     self.start_tell(plan, request, &replies.told);
                 }
             }
+            Action::Route(plan) => self.deliver_route(plan, request),
             Action::Prompt { send, typed } => {
                 let images = if request.origin == Origin::Typed {
                     &self.ui.images[..]
@@ -215,6 +222,7 @@ impl Tui {
         match change {
             Change::None => {}
             Change::Session => {
+                self.ui.zoomed = false;
                 self.rebuild_front();
                 self.ui.lists.at(self.core.session().root());
             }

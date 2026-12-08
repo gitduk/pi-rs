@@ -138,9 +138,9 @@ impl Capture {
             self.front.extend_from_slice(chunk);
             return;
         }
-        let room = MAX_TEXT - self.front.len();
-        self.front.extend_from_slice(&chunk[..room]);
-        let rest = &chunk[room..];
+        let team = MAX_TEXT - self.front.len();
+        self.front.extend_from_slice(&chunk[..team]);
+        let rest = &chunk[team..];
         match self.open_with(rest, ctx).await {
             Ok(to) => self.spill = to,
             Err(why) => self.give_up(why).await,

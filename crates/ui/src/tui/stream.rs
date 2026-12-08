@@ -64,9 +64,24 @@ impl Ui {
                 let painted = Row::reasoning_line(&text, &self.paint);
                 self.land(view, painted, reasoning);
             } else {
-                view.surface
-                    .scrollback
-                    .extend(Row::answer(&text, &self.paint));
+                // Reasoning streamed since the last part: the part joins it,
+                // when the rows above hold nothing else of this turn.
+                let join = match view.surface.stream.interlude {
+                    true if view.state.tools.is_empty() => view.surface.scrollback.answer_join(),
+                    _ => None,
+                };
+                match join {
+                    Some(at) => {
+                        view.surface
+                            .scrollback
+                            .put(at, Row::answer(&text, &self.paint));
+                    }
+                    None => view
+                        .surface
+                        .scrollback
+                        .extend(Row::answer(&text, &self.paint)),
+                }
+                view.surface.stream.interlude = false;
             }
         }
         if reasoning {
@@ -92,6 +107,7 @@ impl Ui {
                 // `close` settled the previous block; this one joins the last
                 // group or starts one.
                 view.surface.folds.show_thinking = self.show_thinking;
+                view.surface.stream.interlude = true;
                 view.surface.folds.start(&mut view.surface.scrollback);
             }
         }

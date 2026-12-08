@@ -311,13 +311,13 @@ impl Agent {
             let done = loop {
                 window = named_window.unwrap_or(self.model.spec.context_window as usize);
                 let measured = self.count_of(session);
-                let room = self.budget_within(window, measured);
+                let team = self.budget_within(window, measured);
                 // A refusal means the window is not what the request outgrew,
                 // so a squeeze steps down from the size actually sent.
                 let base = if scale < 1.0 && bound > 0 {
-                    bound.min(room)
+                    bound.min(team)
                 } else {
-                    room
+                    team
                 };
                 let budget = (base as f64 * scale) as usize;
                 // Uncounted, the request goes as it is: only a refusal says it
@@ -693,11 +693,11 @@ impl Agent {
     // In the bound's units, converted at the provider's last count; uncounted,
     // the bound stands in for the count, which it errs above.
     fn budget_within(&self, window: usize, measured: Option<&Measured>) -> usize {
-        let room = window.saturating_sub(self.reply_within(window) + SAFETY_MARGIN);
-        let room = measured.map_or(room, |m| room * m.bound / m.tokens.max(1));
+        let team = window.saturating_sub(self.reply_within(window) + SAFETY_MARGIN);
+        let team = measured.map_or(team, |m| team * m.bound / m.tokens.max(1));
         // Even an unworkable configuration leaves a floor: stripping the
         // transcript to nothing helps no one.
-        room.saturating_sub(self.overhead()).max(room / 4)
+        team.saturating_sub(self.overhead()).max(team / 4)
     }
 
     // The reply's share of `window`, reserved by the budget and sent as the

@@ -154,8 +154,8 @@ pub fn fit(ctx: &Ctx, items: &[String], unit: &str, notice: &str) -> Result<Stri
             items.len()
         )
     };
-    let room = MAX_TEXT.saturating_sub(say(items.len()).len() + notice.len());
-    let kept = fits(items.iter(), |i: &&String| i.len(), room);
+    let team = MAX_TEXT.saturating_sub(say(items.len()).len() + notice.len());
+    let kept = fits(items.iter(), |i: &&String| i.len(), team);
     // What is kept is already the front of `full`, and every item boundary is a
     // character boundary: slice it rather than build the same bytes twice.
     let head: usize = items[..kept].iter().map(String::len).sum();
@@ -166,7 +166,7 @@ pub fn fit(ctx: &Ctx, items: &[String], unit: &str, notice: &str) -> Result<Stri
     ))
 }
 
-/// How many of `items` fit in `room`, taken in the order given.
+/// How many of `items` fit in `team`, taken in the order given.
 ///
 /// The one thing every view that spends a transcript budget has in common:
 /// where the cut lands and what marks it differ per view, but "stop when the
@@ -174,11 +174,11 @@ pub fn fit(ctx: &Ctx, items: &[String], unit: &str, notice: &str) -> Result<Stri
 pub fn fits<T>(
     items: impl Iterator<Item = T>,
     size: impl Fn(&T) -> usize,
-    mut room: usize,
+    mut team: usize,
 ) -> usize {
     items
         .map_while(|item| {
-            room = room.checked_sub(size(&item))?;
+            team = team.checked_sub(size(&item))?;
             Some(())
         })
         .count()

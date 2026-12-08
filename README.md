@@ -92,10 +92,10 @@ user settings (or the file passed with `--config`). Complete `/edit <file>`
 by filename or path to open it in your editor. Saving and closing it
 reloads settings.
 
-To add or repair a provider or an MCP server, ask pi: its built-in `pi-setup`
+To add or repair a provider or an MCP server, ask pi: its built-in `pi-usage`
 skill reads that same file, so the model writes the shape you will later read.
 That skill lives in
-[`crates/pi-core/skills/pi-setup/`](crates/pi-core/skills/pi-setup/).
+[`crates/pi-core/skills/pi-usage/`](crates/pi-core/skills/pi-usage/).
 
 A `.pi/settings.toml` between the workspace and repository root can override any
 key for that checkout alone. Files merge before required provider fields are

@@ -238,6 +238,10 @@ impl AdmittedInput {
         &self.prompt
     }
 
+    pub(crate) fn prompt_mut(&mut self) -> &mut agent::session::Prompt {
+        &mut self.prompt
+    }
+
     pub fn start(self) -> Result<(agent::session::Prompt, Responder), Error> {
         self.attach(None)
     }
@@ -378,13 +382,8 @@ impl<'a> EventEnvelope<'a> {
             )
         } else if self.is_user_tell() {
             format!(
-                "Direct instruction from the user ({}, source session: `{}`, event: `{}`{reply}). Use `{}` back to \"{}\" with reply_to=\"{}\" if you need to report results.",
-                self.reason,
-                self.source,
-                self.event,
-                crate::core::tell::Tell::NAME,
-                self.source,
-                self.event,
+                "Direct instruction from the user ({}, source session: `{}`, event: `{}`{reply}). Answer in the team: your closing text is what the team reads next.",
+                self.reason, self.source, self.event,
             )
         } else if self.is_peer() && self.no_reply() {
             format!(
@@ -395,13 +394,8 @@ impl<'a> EventEnvelope<'a> {
             )
         } else if self.is_peer() {
             format!(
-                "Message {} (source: `{}`, event: `{}`{reply}). Reply using `{}` with session=\"{}\" and reply_to=\"{}\".",
-                self.reason,
-                self.source,
-                self.event,
-                crate::core::tell::Tell::NAME,
-                self.source,
-                self.event,
+                "Message {} (source: `{}`, event: `{}`{reply}). Answer in the team: your closing text is what the team reads next.",
+                self.reason, self.source, self.event,
             )
         } else {
             format!(

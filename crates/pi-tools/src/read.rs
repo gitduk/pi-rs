@@ -117,14 +117,14 @@ impl View {
         let last = self.rows.last().map_or(0, |(n, _)| *n);
         let gap = format!("… declarations at lines {last}-{last} omitted.\n");
         let spent = self.head.len() + self.note.len() + gap.len();
-        let room = MAX_TEXT.saturating_sub(spent);
+        let team = MAX_TEXT.saturating_sub(spent);
         let total: usize = self.rows.iter().map(|(_, r)| r.len()).sum();
-        if total <= room {
+        if total <= team {
             return None;
         }
         let size = |(_, r): &&(usize, String)| r.len();
-        let head = spill::fits(self.rows.iter(), size, room / 2);
-        let tail = spill::fits(self.rows.iter().rev(), size, room / 2);
+        let head = spill::fits(self.rows.iter(), size, team / 2);
+        let tail = spill::fits(self.rows.iter().rev(), size, team / 2);
         Some((head, tail.min(self.rows.len() - head)))
     }
 

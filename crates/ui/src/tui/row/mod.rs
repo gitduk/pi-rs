@@ -144,7 +144,7 @@ struct Measured {
 }
 
 impl Height {
-    // Measurement at this width, room for `lines` of them. A moved width
+    // Measurement at this width, team for `lines` of them. A moved width
     // restarts; a grown row keeps what's counted (lines can't shrink).
     fn at(&self, width: usize, lines: usize) -> std::cell::RefMut<'_, Measured> {
         let mut held = self.measured.borrow_mut();
@@ -398,6 +398,24 @@ impl Row {
     /// Whether this row is where a turn begins: something said, or relayed.
     pub fn opens_turn(&self) -> bool {
         matches!(&self.0, Kind::Said { .. } | Kind::Relayed(_))
+    }
+
+    /// Whether this row is part of a model answer's text.
+    pub(super) fn is_answer(&self) -> bool {
+        matches!(
+            self.0,
+            Kind::Answer(..) | Kind::CodeLine(_) | Kind::Code(_) | Kind::Block(_)
+        )
+    }
+
+    /// Whether this row is the reasoning alone between an answer's parts, or
+    /// the place one left: what a later part of the same answer joins.
+    pub(super) fn is_reasoning_only(&self) -> bool {
+        match &self.0 {
+            Kind::Steps(g) => g.reasoning_only(),
+            Kind::Lines(lines) => lines.is_empty(),
+            _ => false,
+        }
     }
 
     /// A turn pi sent on the model's behalf, folded under `label`, come in
@@ -1042,20 +1060,20 @@ impl Row {
                     .fold()
                     .and_then(|fold| fold.more_border(heading, paint, width))
                     .filter(|border| border.width() < width);
-                let room = width - border.as_ref().map_or(0, Line::width);
+                let team = width - border.as_ref().map_or(0, Line::width);
                 let line = Line::from(paint.action_hint(self.lit(i), format!("{remaining} more")));
-                (screen::clip_line(&line, room), border)
+                (screen::clip_line(&line, team), border)
             }
             Some(LayoutLine::Content {
                 source,
                 rows: Some(rows),
             }) => {
                 let (line, border) = self.full_line(source, paint, width);
-                let room = width
+                let team = width
                     .checked_sub(border.as_ref().map_or(0, Line::width))
-                    .filter(|room| *room > 0)
+                    .filter(|team| *team > 0)
                     .unwrap_or(width);
-                let spans = screen::fit(&line, room)
+                let spans = screen::fit(&line, team)
                     .into_iter()
                     .take(rows)
                     .flat_map(|line| line.spans)
@@ -1263,8 +1281,8 @@ pub(super) use llm::figures::count;
 
 // `text` cut to one row beside a `lead` wide mark and the `tail` after it.
 fn clip_beside(text: &str, lead: usize, tail: &str, width: usize) -> String {
-    let room = render::title_room(width, lead, &format!("{tail} "));
-    pi_store::text::clip(text, room.max(8))
+    let team = render::title_team(width, lead, &format!("{tail} "));
+    pi_store::text::clip(text, team.max(8))
 }
 
 // A badge copies its block, as an answer's does; a block's line is

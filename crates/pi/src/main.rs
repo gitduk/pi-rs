@@ -100,7 +100,7 @@ fn updated(from: Option<&str>) -> Option<(String, String)> {
             format!("updated to v{now}"),
             format!(
                 "pi was updated from v{was} to v{now}. Read the `pi-usage` skill before \
-                 relying on how a command, file or tool behaved before; `pi-setup` \
+                 relying on how a command, file or tool behaved before; the same skill \
                  covers settings, providers and MCP."
             ),
         ),
@@ -198,6 +198,8 @@ struct Start {
     role: Option<String>,
     created: u64,
     carried: agent::session::Session,
+    // Whether this run resumed an existing stored session (even if empty).
+    resumed_prior: bool,
     // How many messages the session came back with.
     resumed: usize,
     words: &'static [pi_core::input::commands::Command],
@@ -340,6 +342,7 @@ async fn start(args: Arc<Args>, interactive: bool) -> Result<Start> {
         .as_ref()
         .map(|p| p.created)
         .unwrap_or_else(session::now);
+    let resumed_prior = prior.is_some();
     let carried = prior.map(|p| p.into_session()).unwrap_or_default();
     let resumed = carried.context().len();
 
@@ -358,6 +361,7 @@ async fn start(args: Arc<Args>, interactive: bool) -> Result<Start> {
         role,
         created,
         carried,
+        resumed_prior,
         resumed,
         words,
         ag,
@@ -453,6 +457,7 @@ async fn interactive(start: Start, updated_from: Option<String>) -> Result<Ended
         role,
         created,
         carried,
+        resumed_prior,
         words,
         ag,
         resolved,
@@ -492,6 +497,8 @@ async fn interactive(start: Start, updated_from: Option<String>) -> Result<Ended
         services: None,
         naming: keeps,
         surface: words,
+        team: Default::default(),
+        direction: Default::default(),
     };
     core.restore_messages()?;
     let drivers = pi_core::driver::Drivers::default();
@@ -499,6 +506,10 @@ async fn interactive(start: Start, updated_from: Option<String>) -> Result<Ended
     services.arm();
     core.enable_background(drivers.background());
     core.enable_services(services);
+    core.enable_team_bridge();
+    if keeps && resumed_prior {
+        core.load_team();
+    }
     core.reopen(&args.sessions());
     core.revive_commands();
     // The brief already carries the role's preset; its model is the one thing
@@ -602,6 +613,8 @@ async fn once(start: Start, prompt: String) -> Result<Ended> {
         services: None,
         naming: keeps,
         surface: words,
+        team: Default::default(),
+        direction: Default::default(),
     };
     core.restore_messages()?;
     let muted = config.theme.muted.codes();

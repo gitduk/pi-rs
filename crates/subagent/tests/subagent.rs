@@ -910,6 +910,7 @@ async fn agent_preset_applies_model_fallback_tier_cap_and_prompt() {
         tier: Some(Tier::Write),
         tools: Some(vec!["probe".into()]),
         skills: vec!["preset-skill".into()],
+        workspace: Default::default(),
         prompt: "You are an independent reviewer.".into(),
     }]);
 

@@ -96,7 +96,7 @@ fn gone(span: &str, root: &Path, home: Option<&Path>) -> bool {
 }
 
 /// The model's own hand on memory: lines added and removed in place, each
-/// shown as it goes in, refused past the budget unless it frees room.
+/// shown as it goes in, refused past the budget unless it frees team.
 pub struct Remember {
     memory: Memory,
 }

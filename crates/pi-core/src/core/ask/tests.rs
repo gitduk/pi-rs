@@ -7,7 +7,7 @@ use agent::seams::Input as _;
 async fn free_text_answers_the_same_request_without_parsing_commands() {
     let dir = tempfile::tempdir().unwrap();
     let table = Arc::new(Table::default());
-    let tool = AskUser(Arc::new(Commands::new(table.clone())));
+    let tool = AskUser::new(Arc::new(Commands::new(table.clone())));
     let args = json!({"questions":[{"text":"Which branch?"}]});
     let (kind, body) = tool.model_request(&args);
     assert!(
@@ -85,7 +85,7 @@ async fn free_text_answers_the_same_request_without_parsing_commands() {
 async fn questions_of_one_ask_are_shown_one_at_a_time() {
     use crate::core::question::Part;
     let setup = Setup::new();
-    let tool = AskUser(Arc::new(Commands::new(setup.table.clone())));
+    let tool = AskUser::new(Arc::new(Commands::new(setup.table.clone())));
     let args = json!({"questions":[
         {"text":"Which branch?","options":["main","dev"]},
         {"text":"How many?"}
@@ -147,7 +147,7 @@ async fn questions_of_one_ask_are_shown_one_at_a_time() {
 async fn cancelled_input_releases_its_pending_display() {
     let dir = tempfile::tempdir().unwrap();
     let table = Arc::new(Table::default());
-    let tool = AskUser(Arc::new(Commands::new(table.clone())));
+    let tool = AskUser::new(Arc::new(Commands::new(table.clone())));
     let ctx = Ctx::new(tool::Workspace::new(dir.path()).unwrap());
     let cancel = ctx.cancel.clone();
     let task = tokio::spawn(async move {
@@ -248,7 +248,7 @@ impl Setup {
 #[tokio::test]
 async fn explicit_answer_can_arrive_before_display_and_keeps_its_original_message() {
     let mut setup = Setup::new();
-    let tool = AskUser(Arc::new(Commands::new(setup.table.clone())));
+    let tool = AskUser::new(Arc::new(Commands::new(setup.table.clone())));
     let args = json!({"questions":[{"text":"Which?","options":["yes","no"]}]});
     let call = llm::message::ToolCall {
         id: "native-ask".into(),
@@ -356,7 +356,7 @@ async fn accepted_answer_survives_cancellation_and_native_history_keeps_images()
         let mut agent =
             agent::Agent::new(Arc::new(AskWire), crate::core::tests::test_spec("model"));
         Arc::make_mut(&mut agent.brief).registry =
-            tool::Registry::new().with(AskUser(Arc::new(Commands::new(setup.table.clone()))));
+            tool::Registry::new().with(AskUser::new(Arc::new(Commands::new(setup.table.clone()))));
         let mut session = agent::session::Session::with_prompt("work");
         let ctx = setup.ctx();
         let (events, _) = agent::event::channel();
@@ -451,7 +451,7 @@ async fn accepted_answer_survives_cancellation_and_native_history_keeps_images()
 #[tokio::test]
 async fn dropping_the_native_owner_closes_the_user_port_and_its_parent() {
     let setup = Setup::new();
-    let tool = AskUser(Arc::new(Commands::new(setup.table.clone())));
+    let tool = AskUser::new(Arc::new(Commands::new(setup.table.clone())));
     let args = json!({"questions":[{"text":"Continue?"}]});
     let (kind, body) = tool.model_request(&args);
     let call = llm::message::ToolCall {
@@ -487,7 +487,7 @@ async fn dropping_the_native_owner_closes_the_user_port_and_its_parent() {
 async fn concurrent_channels_commit_one_answer_and_retries_survive_reload() {
     use ::execution::background::RunSink as _;
     let mut setup = Setup::new();
-    let tool = AskUser(Arc::new(Commands::new(setup.table.clone())));
+    let tool = AskUser::new(Arc::new(Commands::new(setup.table.clone())));
     let args = json!({"questions":[{"text":"Choose"}]});
     let call = llm::message::ToolCall {
         id: "native-ask".into(),
@@ -672,7 +672,7 @@ async fn native_projection_preserves_hook_context_and_failure_does_not_cancel_th
         let wire = Arc::new(FinishingWire::default());
         let mut agent = agent::Agent::new(wire.clone(), crate::core::tests::test_spec("model"));
         Arc::make_mut(&mut agent.brief).registry =
-            tool::Registry::new().with(AskUser(Arc::new(Commands::new(setup.table.clone()))));
+            tool::Registry::new().with(AskUser::new(Arc::new(Commands::new(setup.table.clone()))));
         if !failed {
             Arc::make_mut(&mut agent.brief).hooks = Arc::new(Annotate);
         }
@@ -759,7 +759,7 @@ async fn native_projection_preserves_hook_context_and_failure_does_not_cancel_th
 async fn an_internal_prompt_under_an_ask_invocation_does_not_answer_the_model_request() {
     let mut setup = Setup::new();
     let commands = Arc::new(Commands::new(setup.table.clone()));
-    let tool = AskUser(commands.clone());
+    let tool = AskUser::new(commands.clone());
     let args = json!({"questions":[{"text":"Which?"}]});
     let call = llm::message::ToolCall {
         id: "native-ask".into(),

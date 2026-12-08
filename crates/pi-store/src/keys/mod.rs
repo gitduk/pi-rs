@@ -198,6 +198,8 @@ pub enum Action {
     // A page up over the transcript, a row at a time.
     ScrollLineDown,
     ScrollLineUp,
+    // One member's own transcript, or the whole team's feed.
+    ViewZoom,
     PageClose,
     // The next and previous match of what the page was searched for.
     PageSearchNext,
@@ -515,6 +517,13 @@ const BINDINGS: &[Binding] = &[
         when: LINE.normal(),
         keys: &["/"],
         note: "the page up, or the transcript",
+    },
+    Binding {
+        id: "view.zoom.vim",
+        action: A::ViewZoom,
+        when: LINE.normal(),
+        keys: &["space"],
+        note: "one member's transcript, or the group view",
     },
     Binding {
         id: "move.char.left.vim",

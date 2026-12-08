@@ -23,6 +23,7 @@ mod selection;
 mod slash;
 mod spacing;
 mod stream;
+mod team;
 mod term;
 mod ui;
 mod view;
@@ -83,6 +84,13 @@ const REWIND: &str = "/rewind ";
 // The line a bare `/resume` becomes, whose completions are the sessions.
 const RESUME: &str = "/resume ";
 const NO_SESSIONS: &str = "no sessions recorded for this workspace";
+// The view a zoom leaves for the whole team.
+const GROUP_VIEW: &str = "group-chat view";
+
+// The note a zoom leaves, naming the member it opened on.
+fn zoomed_into(who: &str) -> String {
+    format!("zoomed into {who} — space or /team to return")
+}
 
 // What a `Step::Handled` leaves behind: its lines as the page, config
 // changes applied. A free fn since a run in flight calls it mid-borrow.
@@ -122,6 +130,8 @@ pub(crate) enum Deed {
     StepSession(bool),
     // Switch directly to an open session by index.
     SelectSession(usize),
+    // The group view, or the front session's own transcript.
+    Zoom,
     // The person's answer to a question its asker waits on, or none.
     Answer {
         question: u64,
@@ -151,6 +161,7 @@ impl Deed {
             | Deed::Tidy
             | Deed::StepSession(_)
             | Deed::SelectSession(_)
+            | Deed::Zoom
             | Deed::Answer { .. } => Fate::Now,
         }
     }
@@ -204,6 +215,8 @@ pub struct Tui {
     alerted_asking: std::collections::HashSet<u64>,
     // Session ids currently reported as waiting in peer metadata.
     reported_waiting: std::collections::HashSet<String>,
+    // Unified group-chat projection across all sessions in this pi.
+    team_view: team::TeamView,
 }
 
 impl Tui {
@@ -261,6 +274,7 @@ impl Tui {
             reported_focus: None,
             alerted_asking: std::collections::HashSet::new(),
             reported_waiting: std::collections::HashSet::new(),
+            team_view: team::TeamView::default(),
         };
         if let Some(line) = last {
             tui.restarted(&line);
@@ -315,6 +329,7 @@ impl Tui {
             reported_focus: None,
             alerted_asking: std::collections::HashSet::new(),
             reported_waiting: std::collections::HashSet::new(),
+            team_view: team::TeamView::default(),
         }
     }
 
@@ -625,12 +640,15 @@ impl Tui {
         let services = self.drivers.services();
         let mut stale_branches = false;
         let mut newly_asking: Vec<String> = Vec::new();
+        let mut active_roles = Vec::new();
+        let mut total_cost = 0.0f64;
         let entries: Vec<(Mark, String)> = self
             .core
             .sessions
             .iter()
             .enumerate()
             .map(|(at, session)| {
+                total_cost += session.spent().cost;
                 let token = session.token();
                 let is_asking =
                     executions.has_questions_for(session.root(), session.ctx().session());
@@ -643,6 +661,19 @@ impl Tui {
                 };
                 if waiting_changed {
                     services.set_waiting(sid, is_asking);
+                }
+                if let Some(role) = session.role() {
+                    let status = if is_asking {
+                        "asking"
+                    } else if session.is_running() {
+                        "working"
+                    } else {
+                        "idle"
+                    };
+                    active_roles.push(Choice {
+                        name: role,
+                        note: status.to_string(),
+                    });
                 }
                 // In front is in front, whatever it is doing: the run row above
                 // already says whether this one is working or asking.
@@ -732,6 +763,8 @@ impl Tui {
                 })
                 .collect()
         };
+        self.ui.active_roles = active_roles;
+        self.ui.team_cost = (self.core.sessions.len() > 1).then_some(total_cost);
         if !newly_asking.is_empty() {
             let verb = if newly_asking.len() == 1 { "is" } else { "are" };
             self.notice(format!(
@@ -852,9 +885,10 @@ impl Tui {
                     .restart_commands(self.core.session().root(), &ids);
                 self.land_driven(said);
             }
-            Deed::Tidy => self
-                .ui
-                .tidy(front_view(&mut self.views, self.core.session())),
+            Deed::Tidy => {
+                let view = self.team_view.shown(&mut self.views, self.core.session());
+                self.ui.tidy(view);
+            }
             Deed::StepSession(forward) => {
                 let was = self.core.session().token();
                 let res = self.core.step_session(forward);
@@ -864,6 +898,10 @@ impl Tui {
                 let was = self.core.session().token();
                 let res = self.core.select_session(at);
                 self.land_session_switch(was, res, None);
+            }
+            Deed::Zoom => {
+                let said = self.toggle_zoom();
+                self.notice(said);
             }
             Deed::OpenFile(path) => {
                 self.file_opens.spawn(term::open_file(path));
@@ -934,7 +972,11 @@ impl Tui {
     // The one gate every input passes, so two ways of asking the same
     // thing can't get different answers. `fate` decides only mid-run.
     fn admit(&mut self, asked: Asked, origin: Origin, line: Option<String>, note: &str) -> Wake {
+        // A line addressed to a teammate belongs to the team, not to the run in front:
+        // it routes now instead of waiting behind a run it was never meant for.
+        let routed = matches!(&asked, Asked::Core(Intent::Prompt(text)) if self.core.addressed_to_team(text));
         if !self.core.session().is_running()
+            || routed
             || matches!(&asked, Asked::Core(Intent::Prompt(_))) && origin == Origin::Typed
         {
             self.file_note(note);
@@ -1021,6 +1063,7 @@ impl Tui {
         // Every session's runs report here when they end. One channel rather than a
         // handle per session: the loop waits on it like any other source.
         let (replies, mut inb) = Replies::channels();
+        self.core.set_director_reports(replies.director.clone());
         let mut tick = tokio::time::interval(status::SPIN);
         let mut shimmer = tokio::time::interval(std::time::Duration::from_millis(25));
         let mut hangup = term::Hangup::new()?;
@@ -1067,10 +1110,9 @@ impl Tui {
             }
             self.refresh_sessions();
             let executions = self.drivers.background();
-            self.ui.sync_questions(executions.questions_for(
-                self.core.session().root(),
-                self.core.session().ctx().session(),
-            ));
+            let (all_questions, owners) = self.collect_questions(&executions);
+            self.ui.question_owners = owners;
+            self.ui.sync_questions(all_questions);
             let root = self.core.session().root();
             self.ui.sync_background(executions.background(root));
             self.ui
@@ -1089,7 +1131,11 @@ impl Tui {
                 let body = executions.body(root, o.id)?;
                 Some(ui::OpenCommand { id: o.id, body })
             });
-            let view = front_view(&mut self.views, self.core.session());
+            let width = self.ui.screen.width();
+            self.team_view
+                .sync(&self.core, &self.views, &self.ui, width);
+            self.ui.team_live = std::mem::take(&mut self.team_view.live);
+            let view = self.team_view.shown(&mut self.views, self.core.session());
             self.ui.flush(self.core.session(), view);
             if std::mem::take(&mut self.ui.redraw) {
                 continue;
@@ -1101,6 +1147,7 @@ impl Tui {
                 .all()
                 .iter()
                 .any(|session| session.is_running());
+            let view = front_view(&mut self.views, self.core.session());
             let shimmering = view.state.work.is_some();
             let waiting = !view.queued.is_empty();
             let host_waiting = view.queued.has_host_operation();
@@ -1153,6 +1200,10 @@ impl Tui {
                         self.land_told(told);
                         Wake::Nothing
                     }
+                    Some(said) = inb.director.recv() => {
+                        self.core.land_director(said);
+                        Wake::Nothing
+                    }
                     Some((key, said)) = self.ui.scripts.rx.as_mut().unwrap().recv() => {
                         self.ui.scripts.land(key, said);
                         Wake::Nothing
@@ -1181,7 +1232,7 @@ impl Tui {
                     key = self.events.recv() => match key {
                         Some(key) => {
                             let session = self.core.session();
-                            let view = front_view(&mut self.views, session);
+                            let view = self.team_view.shown(&mut self.views, session);
                             let intent = self.ui.key(session, view, key, running);
                             let line = self.ui.took_submit();
                             if line.is_some() {
@@ -1318,6 +1369,7 @@ impl Tui {
             }
         };
         self.rebuild_front();
+        self.team_view.reset();
         notes.insert(0, said);
         self.notice(input::notice(notes));
     }
@@ -1330,6 +1382,88 @@ impl Tui {
             return;
         }
         self.ui.seed(REWIND);
+    }
+
+    fn collect_questions(
+        &self,
+        executions: &pi_core::driver::background::Table,
+    ) -> (
+        Vec<pi_core::core::question::Question>,
+        std::collections::HashMap<u64, String>,
+    ) {
+        let mut out = Vec::new();
+        let mut owners = std::collections::HashMap::new();
+        let mut seen_ids = std::collections::HashSet::new();
+        let front = self.core.sessions.front();
+        let multi = self.core.sessions.len() > 1;
+        let order =
+            std::iter::once(front).chain((0..self.core.sessions.len()).filter(|&i| i != front));
+        for at in order {
+            let session = &self.core.sessions[at];
+            let owner = match session.role() {
+                Some(role) => format!("@{role}"),
+                None if multi => "pi".to_string(),
+                None => String::new(),
+            };
+            for q in executions.questions_for(session.root(), session.ctx().session()) {
+                if seen_ids.insert(q.id) {
+                    if !owner.is_empty() {
+                        owners.insert(q.id, owner.clone());
+                    }
+                    out.push(q);
+                }
+            }
+        }
+        (out, owners)
+    }
+
+    /// One member's own transcript, or the whole team's feed: what `space` and
+    /// a bare `/focus` flip between.
+    fn toggle_zoom(&mut self) -> String {
+        if self.ui.zoomed {
+            self.ui.zoomed = false;
+            return GROUP_VIEW.to_string();
+        }
+        if self.core.sessions.len() <= 1 && !self.core.team.has_team_activity() {
+            return "no team active".to_string();
+        }
+        self.ui.zoomed = true;
+        let who = self
+            .core
+            .session()
+            .role()
+            .map(|role| format!("@{role}"))
+            .unwrap_or_else(|| "pi".to_string());
+        zoomed_into(&who)
+    }
+
+    pub(super) fn focus_surface_command(&mut self, args: &str) -> pi_core::execution::Output {
+        use pi_core::execution::Output;
+        let raw = args.trim();
+        if raw.is_empty() {
+            return Output::Notice(self.toggle_zoom());
+        }
+        let target = raw.strip_prefix('@').unwrap_or(raw);
+        let found = if target == "pi" {
+            self.core.sessions.iter().position(|s| s.role().is_none())
+        } else {
+            self.core
+                .sessions
+                .iter()
+                .position(|s| s.role().as_deref() == Some(target) || s.id() == raw)
+        };
+        let Some(at) = found else {
+            return Output::Notice(format!("no open member named @{target}"));
+        };
+        let was = self.core.session().token();
+        if at != self.core.sessions.front()
+            && let Err(why) = self.core.select_session(at).map(|_| ())
+        {
+            return Output::Notice(why);
+        }
+        self.reconcile(was);
+        self.ui.zoomed = true;
+        Output::Notice(zoomed_into(&format!("@{target}")))
     }
 }
 

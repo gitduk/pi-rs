@@ -581,7 +581,7 @@ mod budget {
         Agent::new(Arc::new(Never), spec)
     }
 
-    // Reserved output room is capped: uncapped, a reservation bigger than the
+    // Reserved output team is capped: uncapped, a reservation bigger than the
     // window would leave the transcript nothing.
     #[test]
     fn the_budget_never_starves_the_transcript() {
@@ -839,7 +839,7 @@ mod budget {
     // A flat 16k tail against a 9k budget protects more than the budget holds,
     // so every tier that reaches only what precedes the tail reaches nothing.
     #[test]
-    fn a_small_window_keeps_room_to_compact_into() {
+    fn a_small_window_keeps_team_to_compact_into() {
         let a = agent_with(20_000, 64_000);
         let s = bulky_session();
         let budget = a.budget();
@@ -1018,7 +1018,7 @@ fn the_planner_and_the_sender_count_an_omitted_result_the_same() {
     s.push_results(vec![ToolResult::text("c1", "grep", big(9_000))]);
     s.prompt("and now this");
 
-    // The result as a notice, the way a pass that only had room for content —
+    // The result as a notice, the way a pass that only had team for content —
     // and not for whole rounds — leaves it.
     let id = s
         .view()

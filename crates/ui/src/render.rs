@@ -25,7 +25,7 @@ use pi_store::text::{RESET, clip};
 use pi_store::theme::{Color, Style, Theme, push_sep};
 
 // A heading's mark, text and trailing metadata share one allocation rule.
-pub(crate) fn title_room(width: usize, lead: usize, tail: &str) -> usize {
+pub(crate) fn title_team(width: usize, lead: usize, tail: &str) -> usize {
     if width > u16::MAX as usize {
         return width;
     }
@@ -456,12 +456,12 @@ impl Prefix {
 
     pub fn fit_body(&self, mut line: Line<'static>, width: usize) -> Line<'static> {
         if self.rule {
-            let room = width
+            let team = width
                 .checked_sub(self.first.width())
                 .filter(|n| *n > 0)
                 .unwrap_or(width);
             if let Some(span) = line.spans.first_mut() {
-                span.content = "─".repeat(room).into();
+                span.content = "─".repeat(team).into();
             }
         }
         line
@@ -600,7 +600,7 @@ pub fn folds(rows: usize) -> bool {
 }
 
 /// The columns a result's lines are cut to at `width`.
-pub fn result_room(width: usize) -> usize {
+pub fn result_team(width: usize) -> usize {
     width.saturating_sub(2).max(20)
 }
 
@@ -660,7 +660,7 @@ pub(crate) fn result_parts(
     p: &Paint,
     width: usize,
 ) -> Vec<(Line<'static>, Option<Line<'static>>)> {
-    let room = result_room(width);
+    let team = result_team(width);
     let (mark_style, mark) = (
         outcome_style(call.outcome, &p.theme),
         outcome_glyph(call.outcome),
@@ -669,7 +669,7 @@ pub(crate) fn result_parts(
     // Past the mark, the name and the `…` a cut adds; the cwd and time
     // are kept whole, the command gives way to them.
     let end = tail(call.cwd, &ran_for(call.took));
-    let fits = title_room(room, Line::raw(format!("{}  ", call.name)).width(), &end);
+    let fits = title_team(team, Line::raw(format!("{}  ", call.name)).width(), &end);
     let border = Line::from(vec![p.span(mark_style, mark), Span::raw(" ")]);
     let named = tool::label(call.name, &clip(head, fits));
     let mut spans = p.tool_call(call.name, &named, hovered);
@@ -679,7 +679,7 @@ pub(crate) fn result_parts(
     let (rows, footer) = sketched(&diff_lines);
     // A page reads the same rows a row does: the change keeps its colours, so
     // what the row showed small is the same thing read whole.
-    let sketch = diff::content(rows, p, room, true);
+    let sketch = diff::content(rows, p, team, true);
     out.extend(
         sketch
             .into_iter()
@@ -695,8 +695,8 @@ pub(crate) fn result_parts(
 }
 
 /// One row of a change a tool sketched, coloured as its diff rows are.
-pub(crate) fn change(text: &str, p: &Paint, room: usize) -> Line<'static> {
-    diff::content(&[text], p, room, true)
+pub(crate) fn change(text: &str, p: &Paint, team: usize) -> Line<'static> {
+    diff::content(&[text], p, team, true)
         .into_iter()
         .next()
         .unwrap_or_default()
@@ -750,7 +750,7 @@ pub fn describe(
     p: &Paint,
     width: usize,
 ) -> Option<Vec<ratatui::text::Line<'static>>> {
-    let room = width.saturating_sub(2).max(20);
+    let team = width.saturating_sub(2).max(20);
     let line = match event {
         // Same naming every line that shows a call uses — not a place to
         // spell a tool differently.
@@ -778,7 +778,7 @@ pub fn describe(
         Event::ToolDenied { name, reason, .. } => Line::from(vec![
             p.span(&p.theme.status.err, icons::FAIL_MARK),
             p.span(&p.theme.prompt.color, format!(" {name} ")),
-            p.span(&p.theme.muted, clip(reason, room)),
+            p.span(&p.theme.muted, clip(reason, team)),
         ]),
         Event::Compacted(r) => {
             Line::from(p.span(&p.theme.muted, pi_core::core::meter::compaction_line(r)))
@@ -797,7 +797,7 @@ pub fn describe(
                     fmt_delay(*delay_ms),
                     icons::PART_SEP
                 ),
-                room,
+                team,
             ),
         )),
         Event::Warning(w) | Event::Refit(w) => Line::from(p.span(&p.theme.muted, w)),
@@ -1094,8 +1094,8 @@ mod tests {
             ("- 1 改", "+ 1"),
             ("-    9 x", "+ 1 éé"),
         ] {
-            for room in [0, 3, 6, 40] {
-                let rows = super::sketch_rows(&["test.rs +1 -1", was, is], &paint, room, true);
+            for team in [0, 3, 6, 40] {
+                let rows = super::sketch_rows(&["test.rs +1 -1", was, is], &paint, team, true);
                 // The block's head, then the pair itself.
                 assert_eq!(rows.len(), 3);
             }

@@ -238,15 +238,15 @@ fn background_parts(
 // Under an open execution: the last this many rows of what it printed.
 const BODY_SHOWN: usize = 8;
 
-// The last lines of `said` wrapped in `room`, in at most `BODY_SHOWN` rows,
+// The last lines of `said` wrapped in `team`, in at most `BODY_SHOWN` rows,
 // and how many lines are not shown whole: the page has those.
-pub(super) fn tail_rows(said: &[String], room: usize) -> (usize, Vec<Line<'static>>) {
+pub(super) fn tail_rows(said: &[String], team: usize) -> (usize, Vec<Line<'static>>) {
     let indent = Line::from("  ");
     let (mut from, mut rows) = (said.len(), Vec::new());
     for l in said.iter().rev() {
-        let mut wrapped = super::screen::wrap(Some(&indent), &Line::from(l.clone()), room);
+        let mut wrapped = super::screen::wrap(Some(&indent), &Line::from(l.clone()), team);
         if rows.len() + wrapped.len() > BODY_SHOWN {
-            // A last line taller than all the room keeps its own last rows.
+            // A last line taller than all the team keeps its own last rows.
             if rows.is_empty() {
                 rows = wrapped.split_off(wrapped.len() - BODY_SHOWN);
             }
@@ -327,7 +327,7 @@ pub(super) fn background_lines(
     paint: &Paint,
     width: usize,
 ) -> (Vec<Line<'static>>, Vec<CommandRow>) {
-    let room = width.saturating_sub(1);
+    let team = width.saturating_sub(1);
     let (mut lines, mut ids) = (Vec::new(), Vec::new());
     for execution in executions {
         let shine =
@@ -342,12 +342,12 @@ pub(super) fn background_lines(
             row.spans
                 .push(paint.span_hovered(shine, &paint.theme.muted, tail));
             let prefix = border.map(crate::render::Prefix::hanging);
-            let (from, tail) = tail_rows(&said(body), room);
+            let (from, tail) = tail_rows(&said(body), team);
             let mut rows = super::screen::wrap_continued(
                 prefix.as_ref().map(|p| &p.first),
                 prefix.as_ref().map(|p| &p.rest),
                 &row,
-                room,
+                team,
             );
             ids.extend(std::iter::repeat_n(row_kind, rows.len()));
             if from > 0 {

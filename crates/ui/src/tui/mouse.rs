@@ -740,7 +740,7 @@ pub(super) enum Target {
     Text(usize),
     // The rule heading the reading page: a click on it closes the page.
     Rule,
-    // Neither: the room over a page's output.
+    // Neither: the team over a page's output.
     Gap,
     // A question pinned over the history's top row: it draws line 0 of the row
     // it names, takes no click, and covers `under`, still where the window opens.
@@ -823,20 +823,20 @@ impl Panel {
         self.asked + self.rule + self.menu
     }
 
-    /// As many rows as `room` allows: the question first, a rule whenever it
+    /// As many rows as `team` allows: the question first, a rule whenever it
     /// has anything to part and a row under it, the options with what is left.
-    fn fitted(asked: usize, menu: usize, room: usize) -> Self {
-        let rule = usize::from(room > 1 && asked + menu > 0);
-        let asked = asked.min(room.saturating_sub(rule));
-        let menu = menu.min(room.saturating_sub(rule + asked));
+    fn fitted(asked: usize, menu: usize, team: usize) -> Self {
+        let rule = usize::from(team > 1 && asked + menu > 0);
+        let asked = asked.min(team.saturating_sub(rule));
+        let menu = menu.min(team.saturating_sub(rule + asked));
         Self { asked, rule, menu }
     }
 }
 
 // `n` rows of what is left, and what is left after them.
-fn take(room: &mut usize, n: usize) -> usize {
-    let got = n.min(*room);
-    *room -= got;
+fn take(team: &mut usize, n: usize) -> usize {
+    let got = n.min(*team);
+    *team -= got;
     got
 }
 
@@ -860,7 +860,7 @@ impl Regions {
     pub(super) fn layout(area: Rect, panes: &[Pane]) -> Self {
         // A row of history stays whatever else is asked for: a conversation
         // with no row of its own has nothing to read.
-        let mut room = (area.height as usize).saturating_sub(1);
+        let mut team = (area.height as usize).saturating_sub(1);
         let (mut bar, mut editor, mut gap, mut top, mut executions) = (0, 0, 0, 0, 0);
         let (mut asked, mut menu) = (0, 0);
         for pane in panes {
@@ -868,22 +868,22 @@ impl Regions {
                 Pane::Statusline {
                     place: StatuslinePlace::Bottom,
                     rows,
-                } => bar = take(&mut room, rows),
+                } => bar = take(&mut team, rows),
                 Pane::Statusline {
                     place: StatuslinePlace::Top,
                     rows,
                 } => {
                     // The line keeps its rows before the blank row does: a
                     // short screen shows the line, not an empty strip.
-                    top = take(&mut room, rows);
-                    gap = take(&mut room, STRIP_LEAST);
+                    top = take(&mut team, rows);
+                    gap = take(&mut team, STRIP_LEAST);
                 }
-                Pane::Editor(n) => editor = take(&mut room, n),
+                Pane::Editor(n) => editor = take(&mut team, n),
                 Pane::Panel {
                     asked: questions,
                     menu: options,
                 } => (asked, menu) = (questions, options),
-                Pane::Executions(n) => executions = take(&mut room, n),
+                Pane::Executions(n) => executions = take(&mut team, n),
             }
         }
         // A run's rows keep one of their own above them: the screen's, not

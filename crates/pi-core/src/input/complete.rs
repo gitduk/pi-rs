@@ -1,7 +1,9 @@
-//! Path candidates: recognizing `./` and `~/` tokens, listing files or
-//! directories, and ranking matches. No terminal here, so tests run against
-//! a scratch tree.
+//! Completion candidates: recognizing `./`, `~/` and `@` tokens, listing
+//! files or directories, and ranking matches. No terminal here, so tests run
+//! against a scratch tree.
 
+use super::commands::Choice;
+use std::collections::HashSet;
 use std::path::Path;
 
 // Where a token ends and a new one may start. The newline keeps the scan
@@ -9,7 +11,7 @@ use std::path::Path;
 const DELIMS: [char; 6] = [' ', '\t', '"', '\'', '=', '\n'];
 // File suggestions are bounded; directory navigation keeps every entry.
 const WALK_CAP: usize = 2000;
-// What file suggestions offer at most.
+// What suggestions offer at most.
 const TOP: usize = 20;
 const GIT_DIR: &str = ".git";
 
@@ -21,28 +23,137 @@ pub struct FileEntry {
     pub dir: bool,
 }
 
+/// One `@mention` candidate shown in the inline completion menu.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct MentionEntry {
+    pub name: String,
+    pub note: String,
+    pub online: bool,
+}
+
+fn prefixed<'a>(line: &'a str, cursor: usize, prefix: &str) -> Option<(usize, usize, &'a str)> {
+    let start = token_start(line, cursor, |c| DELIMS.contains(&c));
+    let query = line[start..cursor].strip_prefix(prefix)?;
+    Some((start, cursor, query))
+}
+
 /// The `./token` under the caret: where it starts, where it ends, and the
 /// query after the `./`. `None` when the caret is not in one — the `./` must
 /// start the token, so `a./b` is not a path.
 pub fn dot_prefix(line: &str, cursor: usize) -> Option<(usize, usize, &str)> {
-    let start = token_start(line, cursor);
-    let query = line[start..cursor].strip_prefix("./")?;
-    Some((start, cursor, query))
+    prefixed(line, cursor, "./")
 }
 
 /// The `~/token` under the caret, read as `dot_prefix` reads a `./` one; the
 /// query is what follows `~/`.
 pub fn home_prefix(line: &str, cursor: usize) -> Option<(usize, usize, &str)> {
-    let start = token_start(line, cursor);
-    let query = line[start..cursor].strip_prefix("~/")?;
+    prefixed(line, cursor, "~/")
+}
+
+// Punctuation an `@mention` may follow without a space, Chinese included.
+const BREAKS: [char; 11] = [',', '，', '、', ':', '：', ';', '；', '(', '（', '[', '【'];
+
+/// The `@token` under the caret, breaking on whitespace or common punctuation
+/// such as `，` so inline mentions work without spaces after Chinese commas.
+pub fn mention_prefix(line: &str, cursor: usize) -> Option<(usize, usize, &str)> {
+    let start = token_start(line, cursor, |c| DELIMS.contains(&c) || BREAKS.contains(&c));
+    let query = line[start..cursor].strip_prefix('@')?;
     Some((start, cursor, query))
 }
 
-fn token_start(line: &str, cursor: usize) -> usize {
+// 100 for the name typed out, 80 for a prefix, 50 for a substring, else none.
+fn relevance(lower: &str, query: &str) -> i32 {
+    if lower == query {
+        100
+    } else if lower.starts_with(query) {
+        80
+    } else if lower.contains(query) {
+        50
+    } else {
+        0
+    }
+}
+
+fn mention_score(name: &str, query: &str, online: bool) -> Option<i32> {
+    let lower = name.to_lowercase();
+    let base = if query.is_empty() {
+        100
+    } else if lower == query {
+        return None;
+    } else {
+        relevance(&lower, query)
+    };
+    (base > 0).then_some(base + if online { 20 } else { 0 })
+}
+
+fn mention_note(role_note: &str, preset_note: &str) -> String {
+    match (role_note, preset_note) {
+        ("", "") => "online".to_string(),
+        ("", preset) => preset.to_string(),
+        (role, "") => role.to_string(),
+        (role, preset) => format!("{role} · {preset}"),
+    }
+}
+
+/// Ranked `@mention` candidates matching `query`: online roles first, then
+/// spawnable presets, plus `@all` when any role or preset is available.
+pub fn mention_candidates(query: &str, active: &[Choice], agents: &[Choice]) -> Vec<MentionEntry> {
+    let q = query.to_lowercase();
+    let mut seen = HashSet::new();
+    let mut scored: Vec<(i32, MentionEntry)> = Vec::new();
+    let roles = active.iter().map(|role| {
+        let preset = agents
+            .iter()
+            .find(|agent| agent.name == role.name)
+            .map_or("", |agent| agent.note.as_str());
+        (role, true, preset)
+    });
+    let presets = agents.iter().map(|agent| (agent, false, ""));
+    for (choice, online, preset) in roles.chain(presets) {
+        if !seen.insert(choice.name.as_str()) {
+            continue;
+        }
+        let Some(score) = mention_score(&choice.name, &q, online) else {
+            continue;
+        };
+        let note = if online {
+            mention_note(&choice.note, preset)
+        } else {
+            choice.note.clone()
+        };
+        scored.push((
+            score,
+            MentionEntry {
+                name: choice.name.clone(),
+                note,
+                online,
+            },
+        ));
+    }
+    if (!active.is_empty() || !agents.is_empty())
+        && seen.insert("all")
+        && let Some(score) = mention_score("all", &q, false)
+    {
+        scored.push((
+            score - 10,
+            MentionEntry {
+                name: "all".to_string(),
+                note: "broadcast to all teammates".to_string(),
+                online: false,
+            },
+        ));
+    }
+    scored.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.name.cmp(&b.1.name)));
+    scored.truncate(TOP);
+    scored.into_iter().map(|(_, entry)| entry).collect()
+}
+
+// The byte after the last character before the caret that `breaks` names.
+fn token_start(line: &str, cursor: usize, breaks: impl Fn(char) -> bool) -> usize {
     line[..cursor]
         .char_indices()
         .rev()
-        .find(|(_, c)| DELIMS.contains(c))
+        .find(|&(_, c)| breaks(c))
         .map(|(i, c)| i + c.len_utf8())
         .unwrap_or(0)
 }
@@ -146,16 +257,7 @@ fn rank(
                 // Nothing to match: children of the scope, folders first.
                 if dir { 110 } else { 100 }
             } else {
-                let lower = rel.to_lowercase();
-                let mut s = if lower == query_lower {
-                    100
-                } else if lower.starts_with(&query_lower) {
-                    80
-                } else if lower.contains(&query_lower) {
-                    50
-                } else {
-                    0
-                };
+                let mut s = relevance(&rel.to_lowercase(), &query_lower);
                 if dir && s > 0 {
                     s += 10;
                 }
@@ -327,5 +429,35 @@ mod tests {
         assert!(candidates("~/notes", &root).is_empty());
         assert!(candidates("../out", &root).is_empty());
         assert!(candidates("src/../../out", &root).is_empty());
+    }
+
+    #[test]
+    fn mention_prefix_and_candidates_rank_online_roles_ahead_of_presets() {
+        assert_eq!(mention_prefix("ask @co", 7), Some((4, 7, "co")));
+        assert_eq!(mention_prefix("email a@b", 9), None);
+
+        let active = [Choice {
+            name: "reviewer".into(),
+            note: "idle".into(),
+        }];
+        let agents = [
+            Choice {
+                name: "coder".into(),
+                note: "Writes code".into(),
+            },
+            Choice {
+                name: "reviewer".into(),
+                note: "Reviews diffs".into(),
+            },
+        ];
+        let got = mention_candidates("", &active, &agents);
+        assert_eq!(
+            got.iter().map(|e| e.name.as_str()).collect::<Vec<_>>(),
+            vec!["reviewer", "coder", "all"]
+        );
+        assert!(got[0].online);
+        assert!(got[0].note.contains("idle"));
+        assert!(!got[1].online);
+        assert!(mention_candidates("coder", &active, &agents).is_empty());
     }
 }

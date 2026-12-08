@@ -74,12 +74,12 @@ fn source_text(text: &str) -> String {
 pub(super) fn content(
     text: &[&str],
     p: &Paint,
-    room: usize,
+    team: usize,
     emphasize_changes: bool,
 ) -> Vec<Line<'static>> {
     let text: Vec<_> = text.iter().map(|line| source_text(line)).collect();
     if !p.color {
-        return text.iter().map(|row| Line::from(clip(row, room))).collect();
+        return text.iter().map(|row| Line::from(clip(row, team))).collect();
     }
     let mut rows: Vec<_> = text.iter().map(|text| Row::parse(text)).collect();
     if emphasize_changes {
@@ -103,12 +103,12 @@ pub(super) fn content(
                 // leads them, rather than standing back from them.
                 let head = format!("{named} +{plus} -{minus}");
                 return Line::from(Span::styled(
-                    clip(&head, room),
+                    clip(&head, team),
                     super::style_to_ratatui(&p.theme.heading),
                 ));
             }
             let tokens = streams.line(row.source, &path, p.theme.syntax);
-            draw(row, tokens, p, room)
+            draw(row, tokens, p, team)
         })
         .collect()
 }
@@ -142,10 +142,10 @@ pub(crate) fn receipt(text: &[&str], p: &Paint) -> Vec<Line<'static>> {
 pub(super) fn rows(
     text: &[&str],
     p: &Paint,
-    room: usize,
+    team: usize,
     emphasize_changes: bool,
 ) -> Vec<Line<'static>> {
-    content(text, p, room, emphasize_changes)
+    content(text, p, team, emphasize_changes)
         .into_iter()
         .map(|line| {
             let mut spans = vec![Span::raw(super::RESULT_INDENT)];
@@ -223,8 +223,8 @@ fn background(added: bool, strong: bool, p: &Paint) -> Color {
     Color::Rgb(r, g, b)
 }
 
-fn draw(row: &Row<'_>, tokens: Vec<Span<'static>>, p: &Paint, room: usize) -> Line<'static> {
-    let visible = clip(row.text, room);
+fn draw(row: &Row<'_>, tokens: Vec<Span<'static>>, p: &Paint, team: usize) -> Line<'static> {
+    let visible = clip(row.text, team);
     let muted = super::style_to_ratatui(&p.theme.muted);
     let Some(source) = row.source else {
         return Line::from(vec![Span::styled(visible, muted)]);
@@ -344,11 +344,11 @@ mod tests {
     #[test]
     fn escaped_source_is_clipped_without_slicing_changed_text() {
         let p = Paint::new(true);
-        for room in 0..50 {
-            let lines = rows(&["+1 \x1b[31mhello     你好世界中文"], &p, room, true);
+        for team in 0..50 {
+            let lines = rows(&["+1 \x1b[31mhello     你好世界中文"], &p, team, true);
             assert_eq!(
                 lines[0].to_string(),
-                format!("  {}", clip("+1 hello     你好世界中文", room))
+                format!("  {}", clip("+1 hello     你好世界中文", team))
             );
         }
     }
@@ -551,11 +551,11 @@ mod tests {
         for path in ["sample.py", "sample.unknown"] {
             let head = format!("{path} +2 -2");
             let block: Vec<&str> = std::iter::once(head.as_str()).chain(source).collect();
-            for room in [0, 1, 3, 6, 12, 80] {
-                let plain = rows(&block, &Paint::new(false), room, true);
-                let coloured = rows(&block, &Paint::new(true), room, true);
+            for team in [0, 1, 3, 6, 12, 80] {
+                let plain = rows(&block, &Paint::new(false), team, true);
+                let coloured = rows(&block, &Paint::new(true), team, true);
                 for ((plain, coloured), original) in plain.iter().zip(&coloured).zip(&block) {
-                    assert_eq!(plain.to_string(), format!("  {}", clip(original, room)));
+                    assert_eq!(plain.to_string(), format!("  {}", clip(original, team)));
                     assert_eq!(plain.to_string(), coloured.to_string());
                 }
             }

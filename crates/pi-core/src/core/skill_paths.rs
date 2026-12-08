@@ -41,13 +41,13 @@ impl Hooks for PathSkills {
     async fn context(&self, request: ContextRequest<'_>) -> Vec<Context> {
         let mut attachments = self.inner.context(request).await;
         let paths = recent_reads(request.recent, request.ctx.workspace.root());
-        let mut room = request.budget.saturating_sub(
+        let mut team = request.budget.saturating_sub(
             attachments
                 .iter()
                 .map(|entry| attachment_tokens(&entry.text))
                 .sum(),
         );
-        if paths.is_empty() || room == 0 {
+        if paths.is_empty() || team == 0 {
             return attachments;
         }
         let shelf = self.shelf.clone();
@@ -70,7 +70,7 @@ impl Hooks for PathSkills {
         }
         let delivered = super::delivered::names(request.session);
         for skill in matching {
-            if room == 0 {
+            if team == 0 {
                 break;
             }
             if delivered.contains(skill.name.as_str()) {
@@ -90,10 +90,10 @@ impl Hooks for PathSkills {
                     let text = format!(
                         "Automatically attached skill instructions for the current task:\n\n{text}"
                     );
-                    let Some(left) = room.checked_sub(attachment_tokens(&text)) else {
+                    let Some(left) = team.checked_sub(attachment_tokens(&text)) else {
                         continue;
                     };
-                    room = left;
+                    team = left;
                     skill.record_delivery(bytes).await;
                     attachments.push(Context {
                         source: skills::source(&skill.name),

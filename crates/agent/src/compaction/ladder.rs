@@ -249,15 +249,15 @@ pub fn plan(
 
     if before > budget {
         // The rungs weigh items only; what the summaries take is already spent.
-        let room = budget.saturating_sub(summaries);
+        let team = budget.saturating_sub(summaries);
         let frame = Frame {
             spec,
-            budget: room,
+            budget: team,
             policy,
             already_gone: &already_gone,
         };
         for rung in RUNGS {
-            if total(&items) <= room {
+            if total(&items) <= team {
                 break;
             }
             rung(&mut items, &frame, &mut report);

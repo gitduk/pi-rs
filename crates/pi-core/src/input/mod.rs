@@ -3,6 +3,7 @@
 
 pub mod commands;
 pub mod complete;
+pub mod mentions;
 
 use std::collections::HashSet;
 
@@ -440,6 +441,8 @@ pub enum Step {
     Rewound(Rewound, Option<String>),
     // Dispatch a human `/tell` off the UI loop.
     Tell(crate::core::tell::TellPlan),
+    // Route a `@mention` or `/tell` across local team sessions and/or external peers.
+    Route(crate::core::team::RoutePlan),
     Quit,
 }
 

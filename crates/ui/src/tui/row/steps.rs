@@ -91,29 +91,29 @@ pub fn out_for(progress: Option<&str>, secs: Option<u64>) -> String {
 /// The indent aligning detail lines and list controls with step text.
 pub const STEP_INDENT: &str = "  ";
 
-// `line` cut to `room` columns with a mark on its end, the window's rows
+// `line` cut to `team` columns with a mark on its end, the window's rows
 // being one screen row each; the page reads what is cut whole.
-fn cut_line(line: Line<'static>, room: usize) -> Line<'static> {
-    if pi_store::text::width(&screen::plain(&line)) <= room {
+fn cut_line(line: Line<'static>, team: usize) -> Line<'static> {
+    if pi_store::text::width(&screen::plain(&line)) <= team {
         return line;
     }
-    screen::cut(&line, room, Some(Span::raw(icons::ELLIPSIS)))
+    screen::cut(&line, team, Some(Span::raw(icons::ELLIPSIS)))
 }
 
 fn limit_wrapped(
     line: Line<'static>,
-    room: usize,
+    team: usize,
     max_rows: usize,
     keep_tail: bool,
 ) -> Line<'static> {
-    if room == 0 {
+    if team == 0 {
         return line;
     }
-    let Some(mut rows) = screen::fit_bounded(&line, room, max_rows, keep_tail) else {
+    let Some(mut rows) = screen::fit_bounded(&line, team, max_rows, keep_tail) else {
         return line;
     };
     if !keep_tail && let Some(last) = rows.pop() {
-        rows.push(screen::cut(&last, room, Some(Span::raw(icons::ELLIPSIS))));
+        rows.push(screen::cut(&last, team, Some(Span::raw(icons::ELLIPSIS))));
     }
     let style = line.style;
     let spans: Vec<_> = rows.into_iter().flat_map(|row| row.spans).collect();
@@ -217,8 +217,8 @@ const MARK_WIDTH: usize = 2;
 
 // The columns a line's text has: the mark and its space, the tail, and a
 // column of air before the terminal edge.
-pub(super) fn text_room(width: usize, tail: &str) -> usize {
-    render::title_room(width, MARK_WIDTH, &format!("{tail} ")).max(8)
+pub(super) fn text_team(width: usize, tail: &str) -> usize {
+    render::title_team(width, MARK_WIDTH, &format!("{tail} ")).max(8)
 }
 
 // What one line naming a step or a call says, before it is fitted to a width.
@@ -235,7 +235,7 @@ struct Head {
 
 impl Head {
     fn cut(&self, width: usize) -> bool {
-        pi_store::text::width(&self.text) > text_room(width, &self.tail)
+        pi_store::text::width(&self.text) > text_team(width, &self.tail)
     }
 
     // Opened, the text is whole and wraps, and what the tail said is below it.
@@ -243,7 +243,7 @@ impl Head {
         let text = if open {
             self.text.clone()
         } else {
-            pi_store::text::clip_more(&self.text, text_room(width, &self.tail), self.more)
+            pi_store::text::clip_more(&self.text, text_team(width, &self.tail), self.more)
         };
         let mut spans = Vec::new();
         let reasoning = paint.reasoning_style();
@@ -817,6 +817,12 @@ impl Group {
         !self.pending.is_empty() || self.steps.iter().any(|step| matches!(step, Step::Tool(_)))
     }
 
+    // Whether the group holds reasoning alone: the only thing an answer's
+    // later part may still sit between.
+    pub(super) fn reasoning_only(&self) -> bool {
+        !self.has_tools()
+    }
+
     // The step content line `i` falls in, head or not.
     fn page_step(&self, i: usize) -> Option<&Step> {
         walk(&self.steps, self.height(), self.show_thinking, i)
@@ -1023,12 +1029,12 @@ impl Group {
             page.line = prefix.fit_body(page.line, width);
         }
         let edge = border.as_ref().map_or(0, Line::width);
-        let room = width.saturating_sub(edge);
+        let team = width.saturating_sub(edge);
         let line = match wrap {
-            Wrap::Cap { tail } => limit_wrapped(page.line, room, MAX_LIVE_LINE_ROWS, tail),
+            Wrap::Cap { tail } => limit_wrapped(page.line, team, MAX_LIVE_LINE_ROWS, tail),
             // One window row is one screen row: what overruns is cut, and the
             // page reads it whole.
-            Wrap::Cut => cut_line(page.line, room),
+            Wrap::Cut => cut_line(page.line, team),
         };
         (line, border)
     }

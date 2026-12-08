@@ -679,7 +679,7 @@ mod tests {
     }
 
     // The estimate and encoder must agree on what ships; a gap between them
-    // silently drops real context to make room for bytes never sent.
+    // silently drops real context to make team for bytes never sent.
     #[test]
     fn the_estimate_counts_what_the_wire_carries() {
         let thinking = "z".repeat(20_000);

@@ -113,30 +113,18 @@ impl Default for Layout {
                                     text: "@".into(),
                                     style: Look::Tone(Tone::Heading),
                                 }),
-                                Item::Styled(Styled {
-                                    field: Field::Role,
-                                    style: Look::Tone(Tone::Heading),
-                                }),
+                                Item::Styled(Styled::new(Field::Role, Look::Tone(Tone::Heading))),
                             ],
                         })],
                     }),
                     Item::Field(Field::Model),
-                    Item::Styled(Styled {
-                        field: Field::Spent,
-                        style: Look::Tone(Tone::Muted),
-                    }),
+                    Item::Styled(Styled::new(Field::Spent, Look::Tone(Tone::Muted))),
                     Item::Field(Field::Elapsed),
                 ],
                 right: vec![
                     Item::Field(Field::Jobs),
-                    Item::Styled(Styled {
-                        field: Field::Services,
-                        style: Look::Tone(Tone::Muted),
-                    }),
-                    Item::Styled(Styled {
-                        field: Field::Update,
-                        style: Look::Tone(Tone::Emphasis),
-                    }),
+                    Item::Styled(Styled::new(Field::Services, Look::Tone(Tone::Muted))),
+                    Item::Styled(Styled::new(Field::Update, Look::Tone(Tone::Emphasis))),
                     Item::Field(Field::Flash),
                 ],
                 sep: None,
@@ -375,7 +363,7 @@ pub enum Item {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, serde::Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Field {
-    /// The open sessions, folded to the room the rest of the row leaves; a lone
+    /// The open sessions, folded to the team the rest of the row leaves; a lone
     /// session draws nothing.
     Sessions,
     /// The answer to the last keypress, for a second.
@@ -574,6 +562,40 @@ pub struct Styled {
     pub field: Field,
     #[serde(default)]
     pub style: Look,
+    /// Read by `sessions` alone: each member on the bar carries a style of its
+    /// own, which the whole field's would flatten.
+    #[serde(default)]
+    pub status: Box<SessionStatus>,
+}
+
+/// The style each state of a session draws in, by the names `PI_FACTS` lists as
+/// `mark`; a state left out keeps the row's own choice.
+#[derive(Debug, Clone, Default, PartialEq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SessionStatus {
+    #[serde(default)]
+    pub front: Option<Look>,
+    #[serde(default)]
+    pub asking: Option<Look>,
+    #[serde(default)]
+    pub working: Option<Look>,
+    #[serde(default)]
+    pub done: Option<Look>,
+    #[serde(default)]
+    pub failed: Option<Look>,
+    #[serde(default)]
+    pub plain: Option<Look>,
+}
+
+impl Styled {
+    /// One field in a style, no state styles of its own.
+    pub fn new(field: Field, style: Look) -> Self {
+        Self {
+            field,
+            style,
+            status: Box::default(),
+        }
+    }
 }
 
 /// Items drawn with nothing between them: a label and its part, say. Gone
@@ -644,7 +666,7 @@ fn condition(
 }
 
 // A group holds what it can lay out with nothing between: no checkout to fold
-// to the room a row leaves, and no group inside it. A condition lays out
+// to the team a row leaves, and no group inside it. A condition lays out
 // exactly as the group does, so it may stand there.
 fn flat<'de, D: Deserializer<'de>>(d: D) -> Result<Vec<Item>, D::Error> {
     let items = Vec::<Item>::deserialize(d)?;

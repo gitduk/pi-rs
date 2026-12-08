@@ -274,9 +274,9 @@ impl<R: AsyncRead + Unpin> Frames<R> {
 
     pub async fn next(&mut self) -> Result<Value, String> {
         while self.open {
-            let room = (MAX_LINE + 1 - self.line.len()) as u64;
+            let team = (MAX_LINE + 1 - self.line.len()) as u64;
             let read = (&mut self.reader)
-                .take(room)
+                .take(team)
                 .read_until(b'\n', &mut self.line)
                 .await;
             let ended = matches!(read, Ok(0) | Err(_));

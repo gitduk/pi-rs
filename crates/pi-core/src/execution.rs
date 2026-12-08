@@ -85,6 +85,7 @@ pub enum Action {
         args: String,
     },
     Tell(crate::core::tell::TellPlan),
+    Route(crate::core::team::RoutePlan),
     Quit,
 }
 
@@ -118,6 +119,7 @@ pub fn dispatch(core: &mut Core, intent: Intent) -> Action {
         Step::Edit(file) => return Action::Edit(file),
         Step::Surface { word, args } => return Action::Surface { word, args },
         Step::Tell(plan) => return Action::Tell(plan),
+        Step::Route(plan) => return Action::Route(plan),
         Step::Quit => return Action::Quit,
     };
     Action::Complete { change, output }

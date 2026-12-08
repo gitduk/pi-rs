@@ -64,6 +64,13 @@ pub enum Run {
     },
 }
 
+pub(crate) struct ArmHost {
+    pub executions: Option<Arc<crate::driver::background::Table>>,
+    pub services: Option<Arc<crate::driver::services::Services>>,
+    pub team: Option<super::team::TeamBridge>,
+    pub team_id: Option<String>,
+}
+
 /// One checkout being worked in, in three parts that change at different
 /// times: the state is swapped whole on `/new` and `/resume`; the checkout
 /// and the runner change only through this type's own methods.
@@ -111,6 +118,9 @@ struct SessionState {
     title: Arc<Mutex<Option<String>>>,
     // The part this pi plays in a team, kept with the session it was given to.
     role: Arc<Mutex<Option<String>>>,
+    // Owning leader session id when this session was spawned as a Team teammate,
+    // so `Store::choices()` groups the whole Team under the leader session.
+    parent: Option<String>,
     // What the run in flight has cost so far, seeded when a run
     // arms; the status lines read this run alone, `/status` the session.
     tally: Tally,
@@ -214,6 +224,7 @@ impl SessionState {
             created,
             _claim: claim.map(Arc::new),
             role: Arc::new(Mutex::new(role)),
+            parent: None,
             title: Arc::new(Mutex::new(title)),
             unsaved: Arc::default(),
             filed: false,
@@ -240,6 +251,7 @@ pub(crate) struct Save {
     model: String,
     title: Arc<Mutex<Option<String>>>,
     role: Arc<Mutex<Option<String>>>,
+    parent: Option<String>,
     created: u64,
     unsaved: Arc<Mutex<Option<String>>>,
 }
@@ -254,6 +266,7 @@ impl Save {
             model: session.model().into(),
             title: session.state.title.clone(),
             role: session.state.role.clone(),
+            parent: session.state.parent.clone(),
             created: session.state.created,
             unsaved: session.state.unsaved.clone(),
         }
@@ -285,9 +298,13 @@ impl Save {
         };
         let saved = self
             .store
-            .save_with(&self.root, header, session, |tx, at| {
-                messages.write_in(tx, at)
-            })
+            .save_with_parent(
+                &self.root,
+                header,
+                session,
+                self.parent.as_deref(),
+                |tx, at| messages.write_in(tx, at),
+            )
             .and_then(|at| messages.committed(&at));
         self.record(saved)
     }
@@ -357,6 +374,17 @@ pub fn arm(
     retry: agent::Retry,
     executions: Option<Arc<crate::driver::background::Table>>,
 ) -> Arc<Resolved> {
+    arm_with_team(agent, resolved, archive, retry, executions, None)
+}
+
+pub(crate) fn arm_with_team(
+    agent: &mut Agent,
+    resolved: Arc<Resolved>,
+    archive: Arc<dyn Archive>,
+    retry: agent::Retry,
+    executions: Option<Arc<crate::driver::background::Table>>,
+    team: Option<super::team::TeamBridge>,
+) -> Arc<Resolved> {
     let mut resolved = resolved;
     // The tools hung on below were not there when `resolve` read the script
     // directories, so a name one of them holds is a script's: it keeps it and
@@ -395,14 +423,24 @@ pub fn arm(
     offer_builtin(Arc::make_mut(&mut brief), Arc::new(subagent), &mut said);
     if executions.is_some() {
         let patch = Arc::make_mut(&mut brief);
-        offer_builtin(patch, Arc::new(super::ask::AskUser(ask.clone())), &mut said);
-        offer_builtin(patch, Arc::new(super::peers::Peers), &mut said);
-        offer_builtin(patch, Arc::new(super::tell::Tell), &mut said);
+        offer_coordination(
+            patch,
+            Arc::new(super::ask::AskUser::new(ask.clone()).with_team(team.clone())),
+            &mut said,
+        );
+        offer_coordination(
+            patch,
+            Arc::new(super::peers::Peers::with_bridge(team.clone())),
+            &mut said,
+        );
+        // No `tell`: a model talks to the team, not to one member behind its
+        // back. Waking someone is the person's `@role` or the director's pick.
+        let _ = &team;
     }
 
     // A surface's row, but the layout it takes is a file: a headless run may
     // set it for the screen that opens next.
-    offer_builtin(
+    offer_coordination(
         Arc::make_mut(&mut brief),
         Arc::new(super::statusline::Statusline),
         &mut said,
@@ -456,9 +494,26 @@ pub fn arm(
 // Offered after the scripts are read, yet it keeps its name over them. Say
 // so here, where the name is known, rather than in resolve.
 fn offer_builtin(brief: &mut agent::Briefing, tool: Arc<dyn tool::Tool>, said: &mut Vec<String>) {
+    offer_with(brief, tool, said, tool::Registry::offer);
+}
+
+fn offer_coordination(
+    brief: &mut agent::Briefing,
+    tool: Arc<dyn tool::Tool>,
+    said: &mut Vec<String>,
+) {
+    offer_with(brief, tool, said, tool::Registry::offer_coordination);
+}
+
+fn offer_with(
+    brief: &mut agent::Briefing,
+    tool: Arc<dyn tool::Tool>,
+    said: &mut Vec<String>,
+    insert: fn(&mut tool::Registry, Arc<dyn tool::Tool>) -> bool,
+) {
     let name = tool.name().to_string();
     let shadows = brief.registry.sourced_holds(&name);
-    if brief.registry.offer(tool) && shadows {
+    if insert(&mut brief.registry, tool) && shadows {
         said.push(format!(
             "tool skipped — script {name}: the name is taken by the built-in"
         ));
@@ -693,15 +748,37 @@ impl Session {
     /// call: a brief armed on an agent other than the one in force is stale.
     pub fn rearm(
         &mut self,
-        mut resolved: Arc<Resolved>,
+        resolved: Arc<Resolved>,
         archive: Arc<dyn Archive>,
         retry: agent::Retry,
         executions: Option<Arc<crate::driver::background::Table>>,
         services: Option<Arc<crate::driver::services::Services>>,
         change: impl FnOnce(&mut Agent),
     ) {
-        if let Some(table) = &executions {
-            self.bind_inputs(table, services.as_ref());
+        self.rearm_host(
+            resolved,
+            archive,
+            retry,
+            ArmHost {
+                executions,
+                services,
+                team: None,
+                team_id: None,
+            },
+            change,
+        );
+    }
+
+    pub(crate) fn rearm_host(
+        &mut self,
+        mut resolved: Arc<Resolved>,
+        archive: Arc<dyn Archive>,
+        retry: agent::Retry,
+        host: ArmHost,
+        change: impl FnOnce(&mut Agent),
+    ) {
+        if let Some(table) = &host.executions {
+            self.bind_inputs(table, host.services.as_ref(), host.team_id.as_deref());
         }
         let previous = self.checkout.resolved.models.clone();
         if !Arc::ptr_eq(&previous, &resolved.models) {
@@ -718,13 +795,15 @@ impl Session {
         }
         let agent = Arc::make_mut(&mut self.checkout.agent);
         change(agent);
-        self.checkout.resolved = arm(agent, resolved, archive, retry, executions);
+        self.checkout.resolved =
+            arm_with_team(agent, resolved, archive, retry, host.executions, host.team);
     }
 
     pub(super) fn bind_inputs(
         &mut self,
         table: &Arc<crate::driver::background::Table>,
         services: Option<&Arc<crate::driver::services::Services>>,
+        team_id: Option<&str>,
     ) {
         let ingress = table.bind_inputs(
             self.root().to_path_buf(),
@@ -733,7 +812,8 @@ impl Session {
             self.queue().clone(),
         );
         if let Some(services) = services {
-            services.bind(self.id(), ingress.clone(), self.role());
+            let team = team_id.unwrap_or_else(|| self.id());
+            services.bind(self.id(), ingress.clone(), self.role(), team);
         }
         self.state.ingress = Some(ingress);
     }
@@ -930,6 +1010,29 @@ impl Session {
             .unwrap_or_else(std::sync::PoisonError::into_inner) = title;
     }
 
+    pub(super) fn set_title_if_empty(&mut self, title: String) -> bool {
+        let mut guard = self
+            .state
+            .title
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if guard.as_deref().is_some_and(|t| !t.trim().is_empty()) {
+            return false;
+        }
+        *guard = Some(title);
+        drop(guard);
+        self.state.filed = true;
+        true
+    }
+
+    pub(super) fn set_parent(&mut self, parent: Option<String>) {
+        self.state.parent = parent;
+    }
+
+    pub(super) fn is_team_child(&self) -> bool {
+        self.state.parent.is_some()
+    }
+
     /// Why the transcript on disk is behind this one, while it is.
     pub fn unsaved(&self) -> Option<String> {
         self.state
@@ -1080,7 +1183,7 @@ impl Core {
         Some(session)
     }
 
-    fn take_session(&mut self, token: u64) -> Option<Session> {
+    pub(super) fn take_session(&mut self, token: u64) -> Option<Session> {
         let session = self.sessions.take(token)?;
         session.close_inputs();
         if let Some(services) = &self.services {
@@ -1159,7 +1262,10 @@ impl Core {
         }
         let saved = self.save();
         let outcome = match unsent {
-            Some(text) => Rewound::Unsent(text),
+            Some(text) => {
+                self.team.remove_prompt(&text);
+                Rewound::Unsent(text)
+            }
             None => Rewound::Kept,
         };
         (outcome, saved)
@@ -1184,13 +1290,16 @@ impl Core {
         let resolved = self.session().resolved().clone();
         let archive = self.archive(self.session().root().to_path_buf());
         let retry = resolved.retry;
-        let executions = self.executions.clone();
-        let services = self.services.clone();
+        let is_leader = self.sessions.front() == 0;
+        let host = self.arm_host();
         self.session_mut()
-            .rearm(resolved, archive, retry, executions, services, |agent| {
+            .rearm_host(resolved, archive, retry, host, |agent| {
                 // Detached children retain the meter belonging to their original session.
                 agent.meter = Arc::default();
             });
+        if is_leader {
+            self.sync_service_teams();
+        }
         tracing::debug!(target: "pi::session", session = self.session().id(), "session selected");
     }
     // The session being left has to survive the switch, or it is thrown
@@ -1215,7 +1324,14 @@ impl Core {
     /// one being left cannot be saved.
     pub(super) fn new_session(&mut self) -> Result<(), String> {
         self.leave("new")?;
+        let is_leader = self.sessions.front() == 0;
+        if is_leader {
+            self.close_team_teammates();
+        }
         self.fresh_session();
+        if is_leader {
+            self.team.reset();
+        }
         Ok(())
     }
     // Fresh, unnamed session; the old transcript stays on disk. Says nothing:
@@ -1248,7 +1364,7 @@ impl Core {
         self.adopt_session_in(stored, claim, true)
     }
 
-    fn adopt_session_in(
+    pub(super) fn adopt_session_in(
         &mut self,
         stored: Stored,
         claim: session::Claim,
@@ -1366,9 +1482,10 @@ impl Core {
         tracing::debug!(target: "pi::session", session = %id, workspace = %to.display(), "session moved");
         if let Some(executions) = self.executions.clone() {
             let services = self.services.clone();
+            let team_id = self.team_id().to_string();
             executions.rehome(&from, &to, &id);
             self.session_mut()
-                .bind_inputs(&executions, services.as_ref());
+                .bind_inputs(&executions, services.as_ref(), Some(&team_id));
         }
         // Earlier calls name paths against the old root; nothing rewrites them.
         self.session_mut().push_note(&format!(
@@ -1412,7 +1529,7 @@ impl Core {
 
     // Open a workspace as a new session in front, on session `like`'s agent; whole
     // or not at all. Which session it takes up is the caller's.
-    fn open_session_with_role(
+    pub(super) fn open_session_with_role(
         &mut self,
         ws: tool::Workspace,
         like: usize,
@@ -1459,12 +1576,13 @@ impl Core {
         let retry = crate::core::retry(&config);
         let writer = crate::core::dial::summary_writer(&self.pinned, &config).map_err(failed)?;
         ag.compactor = Arc::new(agent::Summarizing::new(writer, retry.idle));
-        let resolved = arm(
+        let resolved = arm_with_team(
             &mut ag,
             Arc::new(resolved),
             archive,
             retry,
             self.executions.clone(),
+            self.runtime.team_bridge(),
         );
 
         // Built, not cloned from the session being left: a `Ctx`'s tables key on
@@ -1489,7 +1607,9 @@ impl Core {
         )));
         if let Some(table) = self.executions.clone() {
             let services = self.services.clone();
-            self.session_mut().bind_inputs(&table, services.as_ref());
+            let team_id = self.team_id().to_string();
+            self.session_mut()
+                .bind_inputs(&table, services.as_ref(), Some(&team_id));
         }
         if let Some(notes) = self.refresh_model_config() {
             Arc::make_mut(&mut self.session_mut().checkout.resolved)
@@ -1634,6 +1754,110 @@ impl Core {
         Some(role)
     }
 
+    /// Find an active local session in the same repo with `role`, or lazily
+    /// spawn one from its `.pi/agents/<role>.md` preset without stealing focus.
+    pub(super) fn ensure_role_session(
+        &mut self,
+        role: &str,
+    ) -> Result<super::team::LocalTarget, String> {
+        let my_repo = super::worktree::main_root(self.session().root());
+        if let Some(existing) = self.sessions.iter().find(|s| {
+            s.role().as_deref() == Some(role) && super::worktree::main_root(s.root()) == my_repo
+        }) {
+            return Ok(super::team::LocalTarget {
+                token: existing.token(),
+                session_id: existing.id().to_string(),
+                role: Some(role.to_string()),
+                newly_spawned: false,
+            });
+        }
+        let preset = self
+            .session()
+            .resolved()
+            .agents
+            .iter()
+            .find(|a| a.name == role)
+            .cloned()
+            .ok_or_else(|| format!("no active session or agent preset named @{role}"))?;
+
+        let was_front = self.sessions.ahead().token();
+        let origin = self.session().root().to_path_buf();
+        let res = (|| -> Result<super::team::LocalTarget, String> {
+            let use_worktree = preset.workspace == subagent::WorkspaceMode::Worktree
+                && super::worktree::list(&origin).is_ok();
+            if use_worktree {
+                self.open_worktree_session(&origin, role, true)?;
+                if self.session().role().as_deref() != Some(role) {
+                    self.grant_role(Some(role.to_string()));
+                    self.push_role_note(role);
+                    let _ = self.apply_role();
+                }
+            } else {
+                let ws = self.session().workspace().clone();
+                self.open_session_with_role(ws, self.sessions.front(), Some(role))?;
+                self.fresh_session_with_role(Some(role.to_string()));
+                self.push_role_note(role);
+                let _ = self.apply_role_model();
+            }
+            let leader_id = self.team_id().to_string();
+            self.session_mut().set_parent(Some(leader_id));
+            let _ = self.save();
+            let spawned = self.session();
+            let token = spawned.token();
+            let spawned_id = spawned.id().to_string();
+            let spawned_root = spawned.root().to_path_buf();
+            self.team
+                .upsert_member(&spawned_id, Some(role.to_string()), spawned_root);
+            Ok(super::team::LocalTarget {
+                token,
+                session_id: spawned_id,
+                role: Some(role.to_string()),
+                newly_spawned: true,
+            })
+        })();
+        if let Some(pos) = self.sessions.position_of(was_front) {
+            self.sessions.show(pos);
+        }
+        res
+    }
+
+    /// Enqueue a prompt directly into any open session by `token`, injecting
+    /// incremental public team context and waking the execution loop.
+    pub fn submit_prompt_to(
+        &mut self,
+        token: u64,
+        mut prompt: agent::session::Prompt,
+        origin: crate::driver::Origin,
+        line: Option<String>,
+        note: String,
+    ) -> Result<(), String> {
+        let at = self
+            .position_of(token)
+            .ok_or_else(|| "target session is no longer open".to_string())?;
+        let session_id = self.sessions[at].id().to_string();
+        if let Some(delta) = self.team.unseen_for(&session_id) {
+            super::team::prepend_delta(&mut prompt, delta);
+        }
+        let admitted = self.sessions[at]
+            .messages()
+            .admit(origin, prompt)
+            .map_err(|e| e.to_string())?;
+        self.team.mark_seen(&session_id);
+        let request = crate::execution::Request::new(origin, token);
+        self.sessions[at]
+            .queue()
+            .push(crate::execution::queue::Queued {
+                input: crate::execution::queue::Pending::Prompt(admitted),
+                request,
+                line,
+                note,
+            });
+        if let Some(table) = &self.executions {
+            table.changed().notify_one();
+        }
+        Ok(())
+    }
+
     fn push_role_note(&mut self, role: &str) {
         let id = self.session().id().to_string();
         self.session_mut().push_note(&format!(
@@ -1648,6 +1872,12 @@ impl Core {
         }
         if self.session().is_running() {
             return Err("a run is active in this session — stop it first".into());
+        }
+        if self.sessions.front() == 0 && self.team.has_team_activity() {
+            return Err(
+                "the team leader cannot be closed while teammates are open — /new starts a new team"
+                    .into(),
+            );
         }
         self.leave("session")?;
         let closing = self.session().token();
@@ -1824,7 +2054,15 @@ impl Core {
             .store
             .take(self.session().root(), id)
             .map_err(|e| refused("resume", e))?;
-        self.adopt_session(stored, claim)
+        let is_leader = self.sessions.front() == 0;
+        if is_leader {
+            self.close_team_teammates();
+        }
+        let notes = self.adopt_session(stored, claim)?;
+        if is_leader {
+            self.load_team();
+        }
+        Ok(notes)
     }
 }
 

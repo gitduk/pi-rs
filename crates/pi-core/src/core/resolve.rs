@@ -298,7 +298,7 @@ pub fn resolve(
             builtins
                 .into_iter()
                 .filter_map(skills::Skill::builtin)
-                .chain([tool_creator(), pi_setup(), pi_usage()])
+                .chain([tool_creator(), pi_usage()])
                 .chain(pinned.skills.iter().cloned())
                 .fold(shelf, skills::Shelf::with_builtin),
         )
@@ -467,6 +467,22 @@ pub fn resolve(
             &block_text,
         ));
         system.push_str(&block_text);
+    } else if role.is_none() && !found_agents.agents.is_empty() {
+        let list = found_agents
+            .agents
+            .iter()
+            .map(|a| format!("- @{}: {}", a.name, a.description))
+            .collect::<Vec<_>>()
+            .join("\n");
+        let block_text = format!(
+            "\n\nAvailable team agent presets (the user can summon them with `@name`, or you can coordinate with `tell`):\n{list}"
+        );
+        prompt_blocks.push(crate::core::prompt::Block::new(
+            "team",
+            "agent presets",
+            &block_text,
+        ));
+        system.push_str(&block_text);
     }
     // A child stands on the same tree, machine and tier, but not on the blocks
     // that address a run serving a user: nobody can ask it for a tool, and it
@@ -581,38 +597,14 @@ fn tool_creator() -> skills::Skill {
                 .collect(),
         )
 }
-const PI_SETUP: &str = include_str!("../../skills/pi-setup/SKILL.md");
-
-// The field reference travels with the skill: it is the file a user copies,
-// so the model edits the shape that user will read.
-const PI_SETUP_FILES: [(&str, &str); 3] = [
-    ("settings.toml", pi_store::config::EXAMPLE_SETTINGS),
-    (
-        "references/provider.md",
-        include_str!("../../skills/pi-setup/references/provider.md"),
-    ),
-    (
-        "references/mcp.md",
-        include_str!("../../skills/pi-setup/references/mcp.md"),
-    ),
-];
-
-fn pi_setup() -> skills::Skill {
-    skills::Skill::builtin(PI_SETUP)
-        .expect("a valid built-in skill")
-        .with_files(
-            PI_SETUP_FILES
-                .iter()
-                .map(|(name, text)| (name.to_string(), *text))
-                .collect(),
-        )
-}
 const ARCHITECTURE: &str = include_str!("../../skills/architecture/SKILL.md");
 
 // What a session, a tool, a script or a file does: the pages the README no
 // longer carries, so the model can answer for them.
 const PI_USAGE: &str = include_str!("../../skills/pi-usage/SKILL.md");
-const PI_USAGE_FILES: [(&str, &str); 6] = [
+// The field reference travels with the skill: it is the file a user copies,
+// so the model edits the shape that user will read.
+const PI_USAGE_FILES: [(&str, &str); 9] = [
     (
         "references/session.md",
         include_str!("../../skills/pi-usage/references/session.md"),
@@ -633,6 +625,15 @@ const PI_USAGE_FILES: [(&str, &str); 6] = [
     (
         "references/files.md",
         include_str!("../../skills/pi-usage/references/files.md"),
+    ),
+    ("settings.toml", pi_store::config::EXAMPLE_SETTINGS),
+    (
+        "references/provider.md",
+        include_str!("../../skills/pi-usage/references/provider.md"),
+    ),
+    (
+        "references/mcp.md",
+        include_str!("../../skills/pi-usage/references/mcp.md"),
     ),
 ];
 
@@ -1092,7 +1093,6 @@ mod tests {
     fn the_creators_and_connection_instructions_are_builtin_skills() {
         for (name, text) in [
             ("tool-creator", super::TOOL_CREATOR),
-            ("pi-setup", super::PI_SETUP),
             ("pi-usage", super::PI_USAGE),
             ("architecture", super::ARCHITECTURE),
         ] {
@@ -1104,7 +1104,7 @@ mod tests {
     // A file the instructions name but the skill cannot serve fails only when the model asks for it.
     #[test]
     fn the_creators_serve_every_file_their_instructions_name() {
-        for skill in [super::tool_creator(), super::pi_setup(), super::pi_usage()] {
+        for skill in [super::tool_creator(), super::pi_usage()] {
             let text = skill.text().unwrap();
             // A reference is a `.md` file the instructions list, or a name they
             // ask for with `file:`. Files an example tells the model to create
@@ -1168,7 +1168,7 @@ mod tests {
                     vec![("example.txt".into(), "example")]
                 );
             }
-            for name in ["tool-creator", "pi-setup", "architecture", "caller-skill"] {
+            for name in ["tool-creator", "architecture", "caller-skill"] {
                 assert_eq!(
                     resolved
                         .commands

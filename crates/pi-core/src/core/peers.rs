@@ -1,5 +1,5 @@
-//! The `peers` tool: every pi session running on this machine, so a model can
-//! name another one instead of guessing that it is alone.
+//! The `peers` tool: the teammates of this pi team and the standalone pi
+//! instances on this machine, so a model can name one instead of guessing.
 
 use async_trait::async_trait;
 use serde_json::{Value, json};
@@ -9,13 +9,21 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use tool::{Ctx, Tier, Tool, ToolError, ToolOutput};
 
+use super::team::{TeamBridge, TeamRequest, TeamSnapshot};
 use super::worktree;
 use crate::driver::services;
 
-pub struct Peers;
+#[derive(Default)]
+pub struct Peers {
+    bridge: Option<TeamBridge>,
+}
 
 impl Peers {
     pub const NAME: &'static str = "peers";
+
+    pub(crate) fn with_bridge(bridge: Option<TeamBridge>) -> Self {
+        Self { bridge }
+    }
 }
 
 fn now_secs() -> u64 {
@@ -25,18 +33,74 @@ fn now_secs() -> u64 {
         .unwrap_or_default()
 }
 
-fn format_section(
-    heading: String,
-    peers: &[&services::Peer],
-    mine: Option<&str>,
-    master: Option<&str>,
-    now: u64,
-) -> String {
+/// Ask the host loop for this team's members; `None` without a hosted team.
+async fn team_snapshot(bridge: &Option<TeamBridge>, caller: Option<&str>) -> Option<TeamSnapshot> {
+    let (bridge, caller) = (bridge.as_ref()?, caller?);
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    bridge
+        .0
+        .send(TeamRequest::Peers {
+            caller_session: caller.to_string(),
+            reply: tx,
+        })
+        .ok()?;
+    rx.await.ok()
+}
+
+/// A peer is external when it is neither a session of this team nor an internal
+/// teammate of another one.
+fn is_external_peer(peer: &services::Peer, local: &HashSet<&str>, team: Option<&str>) -> bool {
+    !local.contains(peer.session.as_str())
+        && team.is_none_or(|team| peer.team != team)
+        && peer.is_external_root()
+}
+
+fn format_external_section(heading: String, peers: &[&services::Peer], now: u64) -> String {
     let rows: Vec<String> = peers
         .iter()
-        .map(|peer| format_peer(peer, mine, master, now))
+        .map(|peer| format_external_peer(peer, now))
         .collect();
     format!("{heading}:\n{}", rows.join("\n"))
+}
+
+fn format_team_section(snapshot: &TeamSnapshot) -> String {
+    let mut lines = Vec::new();
+    for member in &snapshot.members {
+        let who = match member.role.as_deref() {
+            Some(role) => format!("@{role}"),
+            None => "pi".to_string(),
+        };
+        let mut tags = vec![member.state];
+        if member.is_leader {
+            tags.push("leader");
+        }
+        if member.is_self {
+            tags.push("this session");
+        }
+        lines.push(format!(
+            "{} ({}) on {} [{}]",
+            who,
+            member.session,
+            member.workspace.display(),
+            tags.join(", "),
+        ));
+    }
+    if !snapshot.presets.is_empty() {
+        let presets: Vec<String> = snapshot
+            .presets
+            .iter()
+            .map(|p| format!("@{} ({})", p.name, p.description))
+            .collect();
+        lines.push(format!(
+            "Available presets to summon: {}",
+            presets.join("; ")
+        ));
+    }
+    format!(
+        "This team ({} active):\n{}",
+        snapshot.members.len(),
+        lines.join("\n")
+    )
 }
 
 fn peer_label(mark: &str, role: Option<&str>, id: &str) -> String {
@@ -59,30 +123,18 @@ fn location_label(dir: &Path, trees: &[worktree::Tree]) -> String {
         })
 }
 
-fn format_peer(
-    peer: &services::Peer,
-    mine: Option<&str>,
-    master: Option<&str>,
-    now: u64,
-) -> String {
+fn format_external_peer(peer: &services::Peer, now: u64) -> String {
     let age = llm::figures::elapsed(Duration::from_secs(now.saturating_sub(peer.started)));
     let on = peer.workspace.display();
     let mut marks: Vec<String> = Vec::new();
-    // `@` keeps a role named `master` apart from the master mark.
     if !peer.role.is_empty() {
         marks.push(format!("@{}", peer.role));
-    }
-    if mine == Some(peer.session.as_str()) {
-        marks.push("this session".to_string());
     }
     if peer.focused {
         marks.push("focused".to_string());
     }
     if peer.waiting {
         marks.push("waiting".to_string());
-    }
-    if master == Some(peer.session.as_str()) {
-        marks.push("master".to_string());
     }
     let marks = match marks.is_empty() {
         true => String::new(),
@@ -98,13 +150,11 @@ impl Tool for Peers {
     }
 
     fn description(&self) -> &str {
-        "List every pi session running on this machine, grouped by this \
-         repository vs other workspaces: its session id, workspace, role, \
-         presence/waiting flags, and uptime. Marks the current session and \
-         this repo's master.\n\n\
-         Use it before naming another session: an id guessed from memory is \
-         not a session, and the list is presence, not history — a session that \
-         closed is gone."
+        "List teammates in the current pi team and other standalone pi instances \
+         running on this machine.\n\n\
+         Within this team, address teammates by `@role` (e.g. `@coder`) in the \
+         team feed — `@role` never crosses between separate pi teams, and this \
+         run has no private line to another one."
     }
 
     fn schema(&self) -> Value {
@@ -120,57 +170,55 @@ impl Tool for Peers {
     }
 
     async fn execute(&self, _args: Value, ctx: &Ctx) -> Result<ToolOutput, ToolError> {
-        let mine = ctx.session();
+        let mine = ctx.session().map(str::to_string);
         let my_repo = worktree::main_root(ctx.workspace.root());
+        let team = team_snapshot(&self.bridge, mine.as_deref()).await;
         let peers = tokio::task::spawn_blocking(services::peers)
             .await
             .map_err(|why| ToolError::Invalid(format!("reading peers failed: {why}")))?;
-        if peers.is_empty() {
-            return Ok(ToolOutput::text(
-                "No pi session holds a socket on this machine.",
-            ));
-        }
-        let now = now_secs();
-        let (local, remote): (Vec<&services::Peer>, Vec<&services::Peer>) = peers
+
+        let local_ids: HashSet<&str> = team
+            .as_ref()
+            .map(|snap| snap.members.iter().map(|m| m.session.as_str()).collect())
+            .unwrap_or_else(|| mine.iter().map(String::as_str).collect());
+        let my_team = team.as_ref().map(|snap| snap.team_id.as_str());
+        let external: Vec<&services::Peer> = peers
             .iter()
-            .partition(|peer| worktree::main_root(&peer.workspace) == my_repo);
-        // The master is the session in this repository the person spoke to last;
-        // focus only breaks a tie.
-        let master = local
-            .iter()
-            .copied()
-            .filter(|peer| peer.seen > 0 || peer.focused)
-            .max_by_key(|peer| (peer.seen, peer.focused))
-            .map(|peer| peer.session.as_str());
+            .filter(|peer| is_external_peer(peer, &local_ids, my_team))
+            .collect();
 
         let mut sections = Vec::new();
-        if !local.is_empty() {
-            sections.push(format_section(
+        if let Some(snap) = &team {
+            sections.push(format_team_section(snap));
+        }
+
+        let now = now_secs();
+        let (same_repo, other_ws): (Vec<&services::Peer>, Vec<&services::Peer>) = external
+            .into_iter()
+            .partition(|peer| worktree::main_root(&peer.workspace) == my_repo);
+        for (scope, group) in [
+            ("in this repository", same_repo),
+            ("in other workspaces", other_ws),
+        ] {
+            if group.is_empty() {
+                continue;
+            }
+            sections.push(format_external_section(
                 format!(
-                    "This repository ({}, {} session(s))",
-                    my_repo.display(),
-                    local.len()
+                    "Other pi instances {scope} ({}, another pi on this machine)",
+                    group.len()
                 ),
-                &local,
-                mine,
-                master,
+                &group,
                 now,
             ));
         }
-        if !remote.is_empty() {
-            sections.push(format_section(
-                format!("Other workspaces ({} session(s))", remote.len()),
-                &remote,
-                mine,
-                None,
-                now,
+
+        if sections.is_empty() {
+            return Ok(ToolOutput::text(
+                "No teammates in this team and no other pi instances running on this machine.",
             ));
         }
-        Ok(ToolOutput::text(format!(
-            "{} session(s) on this machine, oldest first:\n{}",
-            peers.len(),
-            sections.join("\n\n")
-        )))
+        Ok(ToolOutput::text(sections.join("\n\n")))
     }
 }
 
@@ -178,7 +226,6 @@ impl super::Core {
     /// Human-facing team overview for `/peers`: sessions in this pi plus external
     /// live peers in the same repository.
     pub(super) fn peers_listing(&self) -> pi_store::listing::Listing {
-        use crate::core::session::Run;
         use pi_store::listing::{Listing, Row};
 
         let my_repo = worktree::main_root(self.session().root());
@@ -196,6 +243,7 @@ impl super::Core {
             location_label(dir, trees)
         };
 
+        let leader_id = self.team_id();
         let mut rows = Vec::new();
         let mut local_ids = HashSet::with_capacity(self.sessions.len());
         for (i, session) in self.sessions.iter().enumerate() {
@@ -203,19 +251,10 @@ impl super::Core {
             let mark = if i == front { "*" } else { " " };
             let role = session.role();
             let label = peer_label(mark, role.as_deref(), session.id());
-            let asking = self.executions.as_ref().is_some_and(|table| {
-                table.has_questions_for(session.root(), session.ctx().session())
-            });
-            let state = if asking {
-                "asking"
-            } else {
-                match session.run() {
-                    Run::Running { .. } => "working",
-                    Run::Ended { ok: true, .. } => "done",
-                    Run::Ended { ok: false, .. } => "failed",
-                    Run::Idle => "idle",
-                }
-            };
+            let mut state = self.session_state(session).to_string();
+            if session.id() == leader_id {
+                state.push_str(",leader");
+            }
             let known_repo = (i == front).then_some(my_repo.as_path());
             let where_at = location_for(session.root(), known_repo);
             rows.push(Row::new([
@@ -226,36 +265,39 @@ impl super::Core {
             ]));
         }
 
+        let my_team = self.team_id();
         let mut other_workspaces = 0usize;
         for peer in &all_peers {
-            if local_ids.contains(peer.session.as_str()) {
+            if !is_external_peer(peer, &local_ids, Some(my_team)) {
                 continue;
             }
             if worktree::main_root(&peer.workspace) != my_repo {
                 other_workspaces += 1;
                 continue;
             }
-            let label = peer_label(" ", Some(&peer.role), &peer.session);
-            let mut flags = Vec::new();
+            let mut state = String::from("external");
+            if !peer.role.is_empty() {
+                state.push_str(&format!(",@{}", peer.role));
+            }
             if peer.waiting {
-                flags.push("asking");
+                state.push_str(",asking");
             }
             if peer.focused {
-                flags.push("focused");
+                state.push_str(",focused");
             }
-            let state = if flags.is_empty() {
-                "peer".to_string()
-            } else {
-                flags.join(",")
-            };
             let where_at = location_for(&peer.workspace, Some(&my_repo));
             let age = llm::figures::elapsed(Duration::from_secs(now.saturating_sub(peer.started)));
-            rows.push(Row::new([label, state, where_at, format!("up {age}")]));
+            rows.push(Row::new([
+                format!("  {}", peer.session),
+                state,
+                where_at,
+                format!("up {age}"),
+            ]));
         }
 
         if other_workspaces > 0 {
             rows.push(Row::new([format!(
-                "{other_workspaces} peer session(s) in other workspaces"
+                "{other_workspaces} external pi instance(s) in other workspaces"
             )]));
         }
         Listing::of(rows)

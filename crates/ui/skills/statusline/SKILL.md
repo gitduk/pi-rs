@@ -89,6 +89,20 @@ parts you want.
 - `cache` `ctx` `cost` are kept in the session's own `statusline.json`, so a
   resumed session opens with them rather than blank.
 
+## The states of a session
+
+`sessions` draws each member in the style of its own state, so a `style` on the
+item colours nothing: the states are set one at a time under `status`, by the
+names `PI_FACTS` lists as `mark`.
+
+```json
+{"field": "sessions", "status": {"working": {"sgr": ["italic"]}}}
+```
+
+A state left out keeps the choice built into the row: `front` the theme's
+heading tone, `asking` its warning tone, `working` italic alone, `done` its
+emphasis tone, `failed` `err`, `plain` `muted`.
+
 ## Styles
 
 `muted` `heading` `emphasis` `code` `input` `ok` `err` `add` `del` take their

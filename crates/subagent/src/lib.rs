@@ -49,6 +49,14 @@ struct Args {
     verify: Option<String>,
 }
 
+/// How a team role session arranges its git workspace when launched lazily.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub enum WorkspaceMode {
+    #[default]
+    Shared,
+    Worktree,
+}
+
 /// Preconfigured agent preset for delegating specialized subagents.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Preset {
@@ -63,6 +71,8 @@ pub struct Preset {
     pub tools: Option<Vec<String>>,
     /// Skills preloaded into the child task.
     pub skills: Vec<String>,
+    /// Workspace isolation strategy when spawned as a team role.
+    pub workspace: WorkspaceMode,
     /// Preset instructions placed ahead of shared execution policy.
     pub prompt: String,
 }
@@ -321,7 +331,7 @@ const BASE_DESCRIPTION: &str = "Delegate a self-contained task in the same check
          Use `verify` to run a check after the task and receive its exit status. \
          Changed-path tracking covers `write` and `edit` calls only.";
 
-// Room the preset list gets in a description that rides every request.
+// Team the preset list gets in a description that rides every request.
 const PRESETS_LIMIT: usize = 8_000;
 
 fn build_description(agents: &[Preset]) -> Cow<'static, str> {
@@ -916,10 +926,10 @@ impl Prepared {
             Some(command) => {
                 // The workspace's own cap, not a shorter one: a subagent's
                 // leash isn't a request for a shorter suite.
-                let room = tool::limit::MAX_CALL;
+                let team = tool::limit::MAX_CALL;
                 // The caller's context, not the child's: a child stopped by
                 // its own cap leaves that token tripped, and this cancelled.
-                let outcome = match bash::run(command, ctx.workspace.root(), Some(room), ctx).await
+                let outcome = match bash::run(command, ctx.workspace.root(), Some(team), ctx).await
                 {
                     Ok(ran) => Outcome::Ran {
                         code: ran.code,

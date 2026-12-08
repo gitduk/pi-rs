@@ -105,6 +105,10 @@ pub struct Peer {
     /// The part this pi plays in a team, when it was given one.
     #[serde(default)]
     pub role: String,
+    /// Leader session id of the pi instance that owns this session.
+    /// Empty for legacy/standalone callers; equals `session` for an instance leader.
+    #[serde(default)]
+    pub team: String,
     /// Whether the terminal last said this session has the person's attention.
     #[serde(default)]
     pub focused: bool,
@@ -114,6 +118,14 @@ pub struct Peer {
     /// Whether this session is currently waiting on a human answer (`ask`).
     #[serde(default)]
     pub waiting: bool,
+}
+
+impl Peer {
+    /// True when this peer is the top-level session of an external `pi` instance
+    /// rather than an internal teammate spawned inside another instance's Team.
+    pub fn is_external_root(&self) -> bool {
+        self.team.is_empty() || self.team == self.session
+    }
 }
 
 /// Where each session puts its socket and its peer meta: the one place a
@@ -189,7 +201,9 @@ pub(crate) async fn tell(
     tell_in(&dir, session, text, source, reason, reply_to).await
 }
 
-/// What one notice left behind.
+/// What one notice left behind. `/tell` reports the message id; the rest is
+/// what a test reads off the same call.
+#[allow(dead_code)]
 pub(crate) struct Handed {
     /// The workspace of the session that took the line.
     pub workspace: PathBuf,
@@ -355,6 +369,12 @@ impl Services {
         self.remark(session, |peer| peer.role = role);
     }
 
+    /// Update the owning team (leader session id) for a bound session.
+    pub fn set_team(&self, session: &str, team: &str) {
+        let team = team.to_string();
+        self.remark(session, |peer| peer.team = team);
+    }
+
     /// Record whether the terminal says this session has the person's
     /// attention: what a `peers` reader picks a master by.
     pub fn set_focus(&self, session: &str, focused: bool) {
@@ -460,7 +480,13 @@ impl Services {
 
     /// Serve `session` from `ingress`: a socket the session's services
     /// connect to, whose frames become this session's inputs.
-    pub(crate) fn bind(&self, session: &str, ingress: Arc<Ingress>, role: Option<String>) {
+    pub(crate) fn bind(
+        &self,
+        session: &str,
+        ingress: Arc<Ingress>,
+        role: Option<String>,
+        team: &str,
+    ) {
         let sessions = self.places.get().map(|places| places.sessions.clone());
         let Some(sessions) = sessions else {
             return;
@@ -479,6 +505,7 @@ impl Services {
             workspace: ingress.root.clone(),
             started,
             role: role.unwrap_or_default(),
+            team: team.to_string(),
             // Until the terminal says otherwise: a session that never reports
             // focus or receives human input is still reachable, never the master.
             focused: false,
@@ -1044,7 +1071,7 @@ mod tests {
             messages,
             queue.clone(),
         ));
-        services.bind("svc-s1", ingress.clone(), None);
+        services.bind("svc-s1", ingress.clone(), None, "svc-s1");
         let meta = dir.path().join("svc-s1.json");
         assert!(
             meta.exists(),

@@ -94,6 +94,68 @@ pub struct Config {
     /// would delete the sessions of every other project.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub keep_days: Option<u32>,
+
+    /// Who picks the member that starts the next team turn. Unset, the team
+    /// wakes nobody on its own.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub team_director: Option<TeamDirector>,
+}
+
+/// An out-of-band model that picks which member starts the next team turn.
+///
+/// Not a provider: its endpoint speaks one fixed judgement protocol, so it is
+/// dialled here rather than through the model table. Three fields make a call
+/// — `base_url`, `model` and the key `api_key` names; with any unset there is
+/// no director and the team behaves as it always did.
+#[derive(Debug, Clone, Default, PartialEq, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct TeamDirector {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub base_url: Option<String>,
+    /// `$NAME` reads that variable, else `$PI_HOME/.env` sets it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub api_key: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
+    /// How long one pick may take. Unset is 5000ms: a TLS handshake plus a
+    /// half-second judgement leaves 2s too thin. A pick runs beside the team,
+    /// never holding a turn open.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub timeout_ms: Option<u64>,
+    /// Below this a pick counts as `none`: waking the wrong member costs a
+    /// whole model turn. Unset is 0.5.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub min_confidence: Option<f64>,
+}
+
+impl TeamDirector {
+    /// The director as dialled, or `None` while it is not configured.
+    pub fn resolved(&self) -> Option<ResolvedDirector> {
+        let base_url = expand_base_url(self.base_url.as_deref()?.trim());
+        let model = self.model.clone()?;
+        let api_key = match self.api_key.as_deref() {
+            Some(raw) => Some(expand_keys(std::iter::once(raw)).next()?),
+            None => None,
+        };
+        Some(ResolvedDirector {
+            base_url,
+            api_key,
+            model,
+            timeout: std::time::Duration::from_millis(self.timeout_ms.unwrap_or(5000).max(1)),
+            min_confidence: self.min_confidence.unwrap_or(0.5).clamp(0.0, 1.0),
+        })
+    }
+}
+
+/// A [`TeamDirector`] with every field read, ready to dial.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ResolvedDirector {
+    pub base_url: String,
+    /// `None` when the file names a key the environment does not set.
+    pub api_key: Option<String>,
+    pub model: String,
+    pub timeout: std::time::Duration,
+    pub min_confidence: f64,
 }
 
 /// The modal keys, and the sequence that leaves Insert for Normal.
@@ -660,7 +722,7 @@ pub fn global_path() -> Option<PathBuf> {
 }
 
 /// The settings file pi ships: the field reference a machine with none
-/// copies, and the one the `pi-setup` skill reads.
+/// copies, and the one the `pi-usage` skill reads.
 pub const EXAMPLE_SETTINGS: &str = include_str!("../../../examples/settings.toml");
 
 /// The file that, where it exists, replaces the built-in system prompt.

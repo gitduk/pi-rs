@@ -9,7 +9,36 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 use tool::{Ctx, Tier, Tool, ToolError, ToolOutput};
 
-pub struct AskUser(pub Arc<dyn Ask>);
+pub struct AskUser {
+    ask: Arc<dyn Ask>,
+    team: Option<super::team::TeamBridge>,
+}
+
+impl AskUser {
+    pub fn new(ask: Arc<dyn Ask>) -> Self {
+        Self { ask, team: None }
+    }
+
+    /// Announce each question on the team feed, where the person reads it.
+    pub(crate) fn with_team(mut self, team: Option<super::team::TeamBridge>) -> Self {
+        self.team = team;
+        self
+    }
+
+    fn announce(&self, ctx: &Ctx, question: &str) {
+        let Some(team) = &self.team else {
+            return;
+        };
+        let scope: ::execution::background::Scope = ctx.into();
+        let Some(owner) = &scope.owner else {
+            return;
+        };
+        let _ = team.0.send(super::team::TeamRequest::Asked {
+            session: owner.session.clone(),
+            question: question.to_string(),
+        });
+    }
+}
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -135,9 +164,10 @@ impl Tool for AskUser {
                 options: question.options,
                 back: true,
             };
+            self.announce(ctx, &asked.question);
             let answer = match &request {
-                Some(request) => self.0.user_input(ctx.into(), request, self.name(), asked),
-                None => self.0.ask(ctx.into(), self.name(), asked),
+                Some(request) => self.ask.user_input(ctx.into(), request, self.name(), asked),
+                None => self.ask.ask(ctx.into(), self.name(), asked),
             }
             .map_err(ToolError::Invalid)?
             .ok_or_else(|| {
@@ -155,7 +185,7 @@ impl Tool for AskUser {
             // The whole input may have been answered before this question went
             // up: that answer stands for every question after it too.
             if let Some(request) = &request
-                && let Some(response) = self.0.response(request).map_err(ToolError::Invalid)?
+                && let Some(response) = self.ask.response(request).map_err(ToolError::Invalid)?
             {
                 return stored_answer(response);
             }

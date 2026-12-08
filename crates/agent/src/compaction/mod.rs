@@ -43,7 +43,7 @@ impl Summarizing {
     }
 
     /// The working tail to hold back, against a transcript budget of `budget`.
-    /// Capped at a quarter of `budget`, so a small run still leaves room to drop.
+    /// Capped at a quarter of `budget`, so a small run still leaves team to drop.
     fn tail_within(&self, budget: usize) -> usize {
         self.policy.protect_tail.min(budget / 4)
     }

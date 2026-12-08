@@ -5,7 +5,7 @@ use llm::mask::Footprint;
 use pi_store::listing::{Listing, Role, Row};
 use pi_store::text::{clip, pad, widest};
 
-/// Widest a name column gets before it is cut: room for a long variable name,
+/// Widest a name column gets before it is cut: team for a long variable name,
 /// short enough that the value still fits on the line beside it.
 const NAME_MAX: usize = 22;
 

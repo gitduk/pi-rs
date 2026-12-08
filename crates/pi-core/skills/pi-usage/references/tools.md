@@ -1,7 +1,7 @@
 # Tools
 
 The built-in tools are `read`, `write`, `edit`, `glob`, `grep`, `bash`, `fetch`,
-`skill`, `subagent`, `models`, `memory`, `peers`, and `tell`.
+`skill`, `subagent`, `models`, `memory`, and `peers`.
 MCP servers and scripts can add tools.
 
 ## Model catalog
@@ -267,7 +267,7 @@ It can send a runtime `prompt` with `back: true` and wait for the person
 without a time limit. See `references/events.md` for the frame format.
 The repository's `examples/hooks/ask-first` holds an irreversible `bash` call
 until the person permits it.
-The `pi-setup` skill's own `settings.toml` shows the configuration format.
+The `pi-usage` skill's own `settings.toml` shows the configuration format.
 
 ## Skills
 
@@ -302,8 +302,8 @@ If both locations contain the same script or skill name, pi offers the project's
 version.
 
 The built-in `tool-creator` skill teaches the model to write tools.
-`pi-setup` explains how to add a model provider or an MCP server.
-`pi-usage` holds these pages: what a session, a tool, a script or a file does.
+`pi-usage` holds these pages: what a session, a tool, a script or a file does,
+and how to add a model provider or an MCP server.
 `architecture` guides the model to review a project's structure, or to design
 structure before it builds a change.
 `statusline` sets what the row above and under the input line shows.
