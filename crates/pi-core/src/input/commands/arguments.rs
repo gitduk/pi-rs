@@ -17,7 +17,7 @@ pub enum Values {
     Models,
     Sessions,
     Worktrees,
-    /// A team role: an agent preset's name, typed after `@`.
+    /// A team role: an agent preset's name, plain or after `@`.
     Roles,
     Editable,
     Said,
@@ -144,7 +144,7 @@ pub struct Sources<'a> {
     pub editable: Option<&'a dyn Fn() -> &'a [EditChoice]>,
     pub servers: Option<&'a dyn Fn() -> Vec<Choice>>,
     pub prompt_blocks: &'a [Choice],
-    /// Agent presets a role can name, offered after `@`.
+    /// Agent presets a role can name.
     pub agents: &'a [Choice],
 }
 
@@ -357,21 +357,25 @@ fn values(
                 .rsplit_once(char::is_whitespace)
                 .map_or(typed, |(_, word)| word);
             let before = &typed[..typed.len() - word.len()];
-            if let Some(prefix) = word.strip_prefix('@') {
-                // The whole `@name` is the word, so the `@` rides on the choice.
+            // The whole `@name` is the word, so the `@` rides on the choice;
+            // a plain word names a role too, as `/role coder` does.
+            let at = word.starts_with('@');
+            let word = word.strip_prefix('@').unwrap_or(word);
+            if at || matches!(source, Values::Roles) {
+                let mark = if at { "@" } else { "" };
                 return sources
                     .agents
                     .iter()
-                    .filter(|agent| agent.name.starts_with(prefix) && agent.name != prefix)
+                    .filter(|agent| agent.name.starts_with(word) && agent.name != word)
                     .map(|agent| Candidate {
-                        show: format!("@{}", agent.name),
-                        line: format!("{head}{before}@{}", agent.name),
+                        show: format!("{mark}{}", agent.name),
+                        line: format!("{head}{before}{mark}{}", agent.name),
                         help: agent.note.clone(),
                         more: false,
                     })
                     .collect();
             }
-            if matches!(source, Values::Roles) || !before.is_empty() {
+            if !before.is_empty() {
                 return Vec::new();
             }
             offer(sources.worktrees.map_or(&[], |f| f()), head, typed)
@@ -639,5 +643,16 @@ mod tests {
             .map(|c| c.line)
             .collect();
         assert_eq!(wt_branch, vec!["/session worktree fix/bug"]);
+
+        let plain: Vec<String> = resolve("/role co").into_iter().map(|c| c.line).collect();
+        assert_eq!(plain, vec!["/role coder"]);
+        let bare: Vec<String> = resolve("/role ").into_iter().map(|c| c.line).collect();
+        assert_eq!(bare, vec!["/role coder", "/role reviewer"]);
+        // A second name completes on its own word, not on the whole line.
+        let third: Vec<String> = resolve("/session coder rev")
+            .into_iter()
+            .map(|c| c.line)
+            .collect();
+        assert_eq!(third, vec!["/session coder reviewer"]);
     }
 }

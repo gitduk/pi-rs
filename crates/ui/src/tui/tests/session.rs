@@ -1836,7 +1836,7 @@ fn group_chat_team_completes_mentions_renders_concurrent_live_dock_and_focuses()
         .collect::<Vec<_>>()
         .join("\n");
     assert!(live_text.contains("@coder"), "{live_text}");
-    assert!(live_text.contains("writing…"), "{live_text}");
+    assert!(live_text.contains("saying…"), "{live_text}");
 
     // `/focus @coder` zooms in and `/team` returns to group-chat view.
     let out = tui.focus_surface_command("@coder");

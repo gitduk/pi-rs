@@ -7,7 +7,7 @@
 | `/model [name]`                    | list the models, or move the session to one   |
 | `/model refresh`                   | refresh model lists from providers           |
 | `/effort [level]`                  | `off` `low` `medium` `high`, from now on      |
-| `/session [name ...]`, `/session worktree [name ...]`, `/session close`, `/session stop [all]` | open one session per name in this workspace (each name as its role) — a bare `@` opens one per agent preset — or in `<repo>/.pi/worktrees/<name>` under `worktree` (creating `wt-<n>` with no args; prefix `@name` to also set its role, a bare `@` giving every preset its own worktree) — close the current one (`x` in Normal mode on an empty line), or stop active run(s); switch open sessions via `H`/`L`, click, or wheel |
+| `/session [name ...]`, `/session worktree [name ...]`, `/session close`, `/session stop [all]` | open one session per name in this workspace, each labelled by its name as the title and none with a role (waking a member is `@role`'s job) — a bare `@` opens one per agent preset — or in `<repo>/.pi/worktrees/<name>` under `worktree` (creating `wt-<n>` with no args; prefix `@name` to also set its role, a bare `@` giving every preset its own worktree) — close the current one (`x` in Normal mode on an empty line), or stop active run(s); switch open sessions via `H`/`L`, click, or wheel |
 | `/role [name]`                     | say what part this session plays in a team, or drop it |
 | `/peers`                           | show teammates in this team and external pi instances         |
 | `/tell <role\|id\|all> <message>`  | message a teammate (`@role`/`all`) or external pi (session id) |

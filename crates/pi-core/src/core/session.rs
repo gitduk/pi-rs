@@ -433,6 +433,11 @@ pub(crate) fn arm_with_team(
             Arc::new(super::peers::Peers::with_bridge(team.clone())),
             &mut said,
         );
+        offer_coordination(
+            patch,
+            Arc::new(super::unread::Unread::with_bridge(team.clone())),
+            &mut said,
+        );
         // No `tell`: a model talks to the team, not to one member behind its
         // back. Waking someone is the person's `@role` or the director's pick.
         let _ = &team;
@@ -1631,17 +1636,18 @@ impl Core {
         crate::input::notice(notes)
     }
 
-    /// Open a session in the current workspace on a fresh session. A name is
-    /// the role `tell` reaches it by; why it is being opened is the caller's.
-    pub(super) fn open_named_session(&mut self, name: Option<&str>) -> Result<Vec<String>, String> {
-        let role = match name.map(str::trim) {
+    /// Open a session in the current workspace on a fresh session. A name
+    /// labels it as its title, never a role; why it is being opened is the
+    /// caller's.
+    pub(super) fn open_named_session(&mut self, name: Option<&str>) -> Result<(), String> {
+        let title = match name.map(str::trim) {
             None => None,
             Some(raw) => {
                 let trimmed = raw.strip_prefix('@').unwrap_or(raw).trim();
                 if trimmed.is_empty() {
                     return Err(refused(
                         "session",
-                        anyhow::anyhow!("a role after `@` cannot be empty"),
+                        anyhow::anyhow!("a name cannot be empty"),
                     ));
                 }
                 Some(trimmed.to_string())
@@ -1649,13 +1655,12 @@ impl Core {
         };
         self.leave("session")?;
         let ws = self.session().workspace().clone();
-        self.open_session_with_role(ws, self.sessions.front(), role.as_deref())?;
-        self.fresh_session_with_role(role.clone());
-        if let Some(role) = role {
-            self.push_role_note(&role);
-            return Ok(self.apply_role_model());
+        self.open_session_with_role(ws, self.sessions.front(), None)?;
+        self.fresh_session_with_role(None);
+        if let Some(title) = title {
+            self.session_mut().set_title(Some(title));
         }
-        Ok(Vec::new())
+        Ok(())
     }
 
     /// Enter (or create) `name`'s worktree relative to `origin` and switch to
@@ -1835,7 +1840,7 @@ impl Core {
             .position_of(token)
             .ok_or_else(|| "target session is no longer open".to_string())?;
         let session_id = self.sessions[at].id().to_string();
-        if let Some(delta) = self.team.unseen_for(&session_id) {
+        if let Some(delta) = self.team.unseen_for(&session_id, false) {
             super::team::prepend_delta(&mut prompt, delta);
         }
         let admitted = self.sessions[at]

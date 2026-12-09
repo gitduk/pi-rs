@@ -38,6 +38,7 @@ pub mod team;
 pub mod tell;
 pub mod title;
 pub mod tools;
+pub mod unread;
 pub mod update;
 pub mod worktree;
 
@@ -759,9 +760,7 @@ impl Core {
                 self.with_expanded_agents(&names, Self::named_sessions_step)
             }
             None => match self.open_named_session(None) {
-                Ok(said) => Step::Notice(notice(
-                    std::iter::once("new session".to_string()).chain(said),
-                )),
+                Ok(()) => Step::Notice("new session".to_string()),
                 Err(why) => Step::Notice(why),
             },
         }
@@ -800,39 +799,31 @@ impl Core {
 
     fn named_sessions_step(&mut self, names: &[&str]) -> Step {
         let mut unsaved = None;
-        let mut dups = Vec::new();
-        let mut extra = Vec::new();
         for (opened, raw) in names.iter().enumerate() {
             let name = raw.strip_prefix('@').unwrap_or(raw);
-            match self.open_named_session(Some(name)) {
-                Ok(notes) => extra.extend(notes),
-                Err(why) => {
-                    return Step::Notice(notice([format!(
-                        "{opened} session(s) opened before “{raw}” failed: {why}"
-                    )]));
-                }
+            if let Err(why) = self.open_named_session(Some(name)) {
+                return Step::Notice(notice([format!(
+                    "{opened} session(s) opened before “{raw}” failed: {why}"
+                )]));
             }
-            let role = self.session().role();
-            self.record_duplicate_role(role.as_deref(), &mut dups);
             if let Err(e) = self.save()
                 && unsaved.is_none()
             {
                 unsaved = Some(not_saved(&e));
             }
         }
-        let mut said = match names {
-            [one] => format!("@{} is up", one.strip_prefix('@').unwrap_or(one)),
+        let said = match names {
+            [one] => format!("{} is open", one.strip_prefix('@').unwrap_or(one)),
             many => format!(
-                "{}: {}",
+                "{} opened: {}",
                 many.len(),
                 many.iter()
-                    .map(|name| format!("@{}", name.strip_prefix('@').unwrap_or(name)))
+                    .map(|name| name.strip_prefix('@').unwrap_or(name).to_string())
                     .collect::<Vec<_>>()
                     .join(" ")
             ),
         };
-        append_dup_warning(&mut said, &dups);
-        Step::Notice(notice(std::iter::once(said).chain(extra).chain(unsaved)))
+        Step::Notice(notice(std::iter::once(said).chain(unsaved)))
     }
 
     fn worktree_session_step(&mut self, names: &[&str]) -> Step {
@@ -1182,6 +1173,12 @@ impl Core {
             } => {
                 let _ = reply.send(self.team_snapshot(&caller_session));
             }
+            team::TeamRequest::Unread {
+                caller_session,
+                reply,
+            } => {
+                let _ = reply.send(self.team.unseen_for(&caller_session, true));
+            }
             team::TeamRequest::Asked { session, question } => {
                 let role = self
                     .sessions
@@ -1283,7 +1280,7 @@ impl Core {
         target_session: &str,
         wire: message::WireMessage,
     ) -> Result<String, String> {
-        let delta = self.team.unseen_for(target_session);
+        let delta = self.team.unseen_for(target_session, false);
         match self.sessions[at].messages().admit_wire(wire) {
             Ok(crate::execution::messages::Admission::Accepted(mut admitted)) => {
                 if let Some(delta) = delta {
@@ -1610,7 +1607,8 @@ impl Core {
     }
 
     fn role_step(&mut self, role: String) -> Step {
-        let role = role.trim();
+        // `/role @name` completes agent presets, so the mention mark rides along.
+        let role = role.strip_prefix('@').unwrap_or(&role).trim();
         let role = (!role.is_empty()).then(|| role.to_string());
         let id = self.session().id().to_string();
         let had = self.session().role();
@@ -1721,6 +1719,10 @@ fn clipped(text: &str, chars: usize) -> String {
     text.chars().take(chars).collect()
 }
 
+// What the team reads of a turn: its last non-empty text block — the closing
+// text is the message, per the discipline the prompts state — plus how many
+// tool calls it made. Interim narration between calls stays in the member's
+// own transcript, off the feed.
 fn latest_turn_summary(chat: &agent::session::Session) -> (String, Option<String>) {
     use agent::session::Entry;
     let entries = chat.entries();
@@ -1728,14 +1730,14 @@ fn latest_turn_summary(chat: &agent::session::Session) -> (String, Option<String
         .iter()
         .rposition(|e| matches!(e, Entry::Ask { .. }))
         .map_or(0, |i| i + 1);
-    let mut texts = Vec::new();
+    let mut text = String::new();
     let mut tool_calls = 0usize;
     for entry in &entries[start..] {
         if let Entry::Answer { blocks, .. } = entry {
             for block in blocks {
                 match block {
                     llm::message::AssistantContent::Text(t) if !t.text.trim().is_empty() => {
-                        texts.push(t.text.trim().to_string());
+                        text = t.text.trim().to_string();
                     }
                     llm::message::AssistantContent::ToolCall(_) => {
                         tool_calls += 1;
@@ -1750,7 +1752,7 @@ fn latest_turn_summary(chat: &agent::session::Session) -> (String, Option<String
         1 => Some("1 tool call".to_string()),
         n => Some(format!("{n} tool calls")),
     };
-    (texts.join("\n\n"), summary)
+    (text, summary)
 }
 
 fn parse_worktree_target(raw: &str) -> Result<(&str, bool), String> {
@@ -1891,8 +1893,8 @@ mod tests {
         );
     }
 
-    // `/role` names the session it is given to and opens nothing; `/session` opens a
-    // session per name and gives each that name as its role.
+    // `/role` names the session it is given to and opens nothing; `/session`
+    // opens a session per name, each labelled by that name and none with a role.
     #[test]
     fn a_role_lands_on_the_session_it_was_given_to() {
         let dir = tempfile::tempdir().unwrap();
@@ -1909,9 +1911,10 @@ mod tests {
         assert_ne!(
             core.session().id(),
             before.as_str(),
-            "the role landed on a new session, not the old one"
+            "the name opened a new session, not the old one"
         );
-        assert_eq!(core.session().role().as_deref(), Some("reviewer"));
+        assert_eq!(core.session().title().as_deref(), Some("reviewer"));
+        assert_eq!(core.session().role(), None, "a name never becomes a role");
         assert_eq!(
             core.sessions.all()[0].role().as_deref(),
             Some("coder"),
@@ -1920,8 +1923,8 @@ mod tests {
 
         core.builtin(Builtin::Session("writer reader".into()));
         assert_eq!(core.sessions.all().len(), 4, "two names open two sessions");
-        assert_eq!(core.session().role().as_deref(), Some("reader"));
-        assert_eq!(core.sessions.all()[2].role().as_deref(), Some("writer"));
+        assert_eq!(core.session().title().as_deref(), Some("reader"));
+        assert_eq!(core.sessions.all()[2].title().as_deref(), Some("writer"));
 
         core.builtin(Builtin::Role(String::new()));
         assert_eq!(core.session().role(), None, "a bare `/role` clears it");
@@ -1936,6 +1939,30 @@ mod tests {
             builtin: None,
             builtin_files: Vec::new(),
         }
+    }
+
+    #[test]
+    fn the_closing_text_is_what_the_feed_takes_from_a_turn() {
+        let mut chat = Session::default();
+        chat.send_prompt("go", None);
+        chat.push_assistant(vec![
+            llm::message::AssistantContent::Text(llm::message::Text {
+                text: "working on it".into(),
+            }),
+            llm::message::AssistantContent::ToolCall(llm::message::ToolCall {
+                id: "call-1".into(),
+                name: "read".into(),
+                args: serde_json::json!({}),
+            }),
+        ]);
+        chat.push_assistant(vec![llm::message::AssistantContent::Text(
+            llm::message::Text {
+                text: "done — tests green".into(),
+            },
+        )]);
+        let (text, tools) = super::latest_turn_summary(&chat);
+        assert_eq!(text, "done — tests green");
+        assert_eq!(tools.as_deref(), Some("1 tool call"));
     }
 
     #[test]
@@ -2451,7 +2478,7 @@ output_per_mtok = 5.0
     }
 
     #[test]
-    fn role_presets_apply_on_session_open_resume_and_at_expansion() {
+    fn role_presets_apply_on_role_resume_and_not_on_session_open() {
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path().canonicalize().unwrap();
         preset(
@@ -2506,19 +2533,21 @@ output_per_mtok = 5.0
         core.pinned.model = None;
         core.builtin(Builtin::Role(String::new()));
 
-        // `/session @reviewer` strips `@`, applies tier/fence/prompt and role model.
+        // `/session @reviewer` opens a named session without a role: no preset
+        // prompt, tier, fence or role model — waking a member is `@role`'s job.
         core.builtin(Builtin::Session("@reviewer".into()));
-        assert_eq!(core.session().role().as_deref(), Some("reviewer"));
-        assert_eq!(core.session().resolved().ceiling, tool::Tier::Write);
-        assert!(core.session().workspace().fenced());
+        assert_eq!(core.session().role(), None);
+        assert_eq!(core.session().title().as_deref(), Some("reviewer"));
+        assert_eq!(core.session().resolved().ceiling, tool::Tier::Exec);
+        assert!(!core.session().workspace().fenced());
         assert!(
-            core.session()
+            !core
+                .session()
                 .resolved()
                 .brief
                 .system
                 .ends_with("Review carefully.")
         );
-        assert_eq!(core.session().model(), "test/gpt-4o");
 
         // Resuming an unroled session drops the reviewer restrictions.
         core.resume("plain-1").unwrap();
@@ -2539,9 +2568,9 @@ output_per_mtok = 5.0
         let before = core.sessions.len();
         core.builtin(Builtin::Session("@".into()));
         assert_eq!(core.sessions.len(), before + agent_count);
-        let roles: Vec<Option<String>> = core.sessions.iter().map(|s| s.role()).collect();
-        assert!(roles.contains(&Some("coder".into())));
-        assert!(roles.contains(&Some("reviewer".into())));
+        let titles: Vec<Option<String>> = core.sessions.iter().map(|s| s.title()).collect();
+        assert!(titles.contains(&Some("coder".into())));
+        assert!(titles.contains(&Some("reviewer".into())));
     }
 
     #[test]

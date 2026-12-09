@@ -28,7 +28,6 @@ pub struct FileEntry {
 pub struct MentionEntry {
     pub name: String,
     pub note: String,
-    pub online: bool,
 }
 
 fn prefixed<'a>(line: &'a str, cursor: usize, prefix: &str) -> Option<(usize, usize, &'a str)> {
@@ -126,7 +125,6 @@ pub fn mention_candidates(query: &str, active: &[Choice], agents: &[Choice]) -> 
             MentionEntry {
                 name: choice.name.clone(),
                 note,
-                online,
             },
         ));
     }
@@ -139,7 +137,6 @@ pub fn mention_candidates(query: &str, active: &[Choice], agents: &[Choice]) -> 
             MentionEntry {
                 name: "all".to_string(),
                 note: "broadcast to all teammates".to_string(),
-                online: false,
             },
         ));
     }
@@ -455,9 +452,7 @@ mod tests {
             got.iter().map(|e| e.name.as_str()).collect::<Vec<_>>(),
             vec!["reviewer", "coder", "all"]
         );
-        assert!(got[0].online);
         assert!(got[0].note.contains("idle"));
-        assert!(!got[1].online);
         assert!(mention_candidates("coder", &active, &agents).is_empty());
     }
 }

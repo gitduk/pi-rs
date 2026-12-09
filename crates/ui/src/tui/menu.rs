@@ -105,11 +105,7 @@ impl Ui {
                     .map(|m| MenuEntry::Mention {
                         start,
                         end,
-                        show: if m.online {
-                            format!("@{} ●", m.name)
-                        } else {
-                            format!("@{}", m.name)
-                        },
+                        show: format!("@{}", m.name),
                         name: m.name,
                         help: m.note,
                     })

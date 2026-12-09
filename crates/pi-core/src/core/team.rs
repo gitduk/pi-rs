@@ -15,7 +15,8 @@ use crate::input::mentions::Audience;
 pub const MAX_AUTO_HANDOFFS: usize = 6;
 
 const DELTA_LIMIT_ENTRIES: usize = 20;
-const DELTA_LIMIT_BYTES: usize = 3_200;
+const DELTA_LIMIT_BYTES: usize = 8_192;
+const UNREAD_LIMIT_BYTES: usize = 64_000;
 const TEAM_HISTORY_CAP: usize = 500;
 
 /// Who authored a public team message.
@@ -130,6 +131,11 @@ pub(crate) enum TeamRequest {
     },
     /// A member put a question to the person, so the feed shows it.
     Asked { session: String, question: String },
+    /// A member asked for the entries it has not seen, whole.
+    Unread {
+        caller_session: String,
+        reply: oneshot::Sender<Option<String>>,
+    },
 }
 
 #[derive(Clone)]
@@ -295,48 +301,80 @@ impl Team {
         *cursor = (*cursor).max(seq);
     }
 
-    /// Return a concise transcript of public team entries since `session_id`
-    /// last ran, without moving its cursor: [`Team::mark_seen`] follows once the
-    /// message is accepted. Own messages and internal system notices are omitted.
-    pub fn unseen_for(&self, session_id: &str) -> Option<String> {
+    /// Return the team entries `session_id` has not seen yet, without moving
+    /// its cursor: [`Team::mark_seen`] follows once the message is accepted.
+    /// Own messages and internal system notices are omitted. The budget is
+    /// bytes, not lines: the newest entries win under it, and a first entry
+    /// that alone is over it is cut to fit, so the summary never comes back
+    /// empty. `full` keeps each entry whole under the unread budget;
+    /// otherwise it is the wake preview — one collapsed line per entry, at
+    /// most [`DELTA_LIMIT_ENTRIES`] of them — pointing at the `unread` tool
+    /// when anything was left out.
+    pub fn unseen_for(&self, session_id: &str, full: bool) -> Option<String> {
         let after = self.seen.get(session_id).copied().unwrap_or(0);
         let latest = self.entries.last().map(|e| e.seq).unwrap_or(0);
         if latest <= after {
             return None;
         }
+        let byte_limit = if full {
+            UNREAD_LIMIT_BYTES
+        } else {
+            DELTA_LIMIT_BYTES
+        };
         let mut lines = Vec::new();
         let mut used = 0usize;
-        for entry in self
-            .entries
-            .iter()
-            .rev()
-            .filter(|e| {
-                e.seq > after
-                    && e.sender.session_id() != Some(session_id)
-                    && matches!(e.kind, TeamKind::Message | TeamKind::Handoff { .. })
-                    && !e.text.trim().is_empty()
-            })
-            .take(DELTA_LIMIT_ENTRIES)
-        {
-            let header = match &entry.target {
-                Some(to) => format!("[{} -> {to}]", entry.sender.label()),
-                None => format!("[{}]", entry.sender.label()),
-            };
-            let body = pi_store::text::collapsed(&entry.text);
-            let clipped = pi_store::text::clip(&body, 400);
-            let line = format!("- {header} {clipped}");
-            if used + line.len() > DELTA_LIMIT_BYTES && !lines.is_empty() {
+        let mut dropped = false;
+        let mut taken = 0usize;
+        for entry in self.entries.iter().rev().filter(|e| {
+            e.seq > after
+                && e.sender.session_id() != Some(session_id)
+                && matches!(e.kind, TeamKind::Message | TeamKind::Handoff { .. })
+                && !e.text.trim().is_empty()
+        }) {
+            taken += 1;
+            if !full && taken > DELTA_LIMIT_ENTRIES {
+                dropped = true;
                 break;
             }
-            used += line.len();
-            lines.push(line);
+            let prefix = match &entry.target {
+                Some(to) => format!("- [{} -> {to}] ", entry.sender.label()),
+                None => format!("- [{}] ", entry.sender.label()),
+            };
+            let mut body = if full {
+                entry.text.trim().replace('\n', "\n  ")
+            } else {
+                pi_store::text::collapsed(&entry.text)
+            };
+            if used + prefix.len() + body.len() > byte_limit {
+                if !lines.is_empty() {
+                    dropped = true;
+                    break;
+                }
+                // The first entry alone is over the budget: cut it at a
+                // grapheme boundary so the summary still leads with it.
+                dropped = true;
+                let room = byte_limit.saturating_sub(used + prefix.len());
+                let at = pi_store::text::floor_boundary(&body, room);
+                body.truncate(at);
+            }
+            used += prefix.len() + body.len();
+            lines.push(format!("{prefix}{body}"));
         }
         lines.reverse();
+        if dropped {
+            lines.push(if full {
+                "- …older entries were dropped".to_string()
+            } else {
+                "- …truncated — the `unread` tool returns these whole".to_string()
+            });
+        }
         (!lines.is_empty()).then(|| {
-            format!(
-                "Recent team messages since your last turn:\n{}",
-                lines.join("\n")
-            )
+            let head = if full {
+                "Unread team messages:"
+            } else {
+                "Recent team messages since your last turn:"
+            };
+            format!("{head}\n{}", lines.join("\n"))
         })
     }
 
@@ -454,12 +492,14 @@ mod tests {
             "Checking login.rs first".into(),
             None,
         );
-        let delta = team.unseen_for("coder-1").expect("coder sees team history");
+        let delta = team
+            .unseen_for("coder-1", false)
+            .expect("coder sees team history");
         assert!(delta.contains("[You] Let's add auth"), "{delta}");
         assert!(delta.contains("[pi] Checking login.rs first"), "{delta}");
         team.mark_seen("coder-1");
         assert!(
-            team.unseen_for("coder-1").is_none(),
+            team.unseen_for("coder-1", false).is_none(),
             "cursor advanced idempotently"
         );
 
@@ -474,14 +514,81 @@ mod tests {
             None,
         );
         assert!(
-            team.unseen_for("coder-1").is_none(),
+            team.unseen_for("coder-1", false).is_none(),
             "own messages are skipped"
         );
-        let leader_delta = team.unseen_for("leader").expect("leader sees coder reply");
+        let leader_delta = team
+            .unseen_for("leader", false)
+            .expect("leader sees coder reply");
         assert!(
             leader_delta.contains("[@coder] Done implementing"),
             "{leader_delta}"
         );
+    }
+
+    #[test]
+    fn full_unseen_keeps_each_entry_whole_and_preview_points_at_it() {
+        let mut team = Team::new();
+        team.push(
+            TeamSender::Member {
+                role: Some("reviewer".into()),
+                session: "reviewer-1".into(),
+            },
+            None,
+            TeamKind::Message,
+            "## Findings\n\n1. the delta clips\n2. this one is whole\n".into(),
+            None,
+        );
+        let full = team.unseen_for("leader", true).expect("leader sees it");
+        assert!(full.starts_with("Unread team messages:"), "{full}");
+        assert!(
+            full.contains("1. the delta clips\n  2. this one is whole"),
+            "{full}"
+        );
+        assert!(!full.contains("truncated"), "{full}");
+
+        let preview = team.unseen_for("leader", false).expect("preview exists");
+        assert!(preview.contains("Recent team messages"), "{preview}");
+        assert_eq!(
+            preview.lines().count(),
+            2,
+            "header plus one clipped line: {preview}"
+        );
+    }
+
+    #[test]
+    fn unseen_budget_is_bytes_and_cuts_the_first_entry_to_fit() {
+        let mut team = Team::new();
+        let long = format!("head {}", "字".repeat(6000));
+        team.push(
+            TeamSender::Member {
+                role: Some("coder".into()),
+                session: "coder-1".into(),
+            },
+            None,
+            TeamKind::Message,
+            long.clone(),
+            None,
+        );
+
+        let preview = team.unseen_for("leader", false).expect("preview exists");
+        assert!(
+            preview.len() < DELTA_LIMIT_BYTES + 200,
+            "{} bytes",
+            preview.len()
+        );
+        assert!(
+            preview.contains("the `unread` tool returns these whole"),
+            "{preview}"
+        );
+        assert!(preview.contains("head 字字字"), "{preview}");
+
+        let full = team.unseen_for("leader", true).expect("unread exists");
+        assert!(
+            full.contains(&long),
+            "whole under the unread budget: {full}"
+        );
+        assert!(!full.contains("dropped"), "{full}");
     }
 
     #[test]

@@ -69,6 +69,20 @@ Releases before 3.0.0 are recorded in the commit history, not here.
 
 ### Changed
 
+- A team member's wake summary keeps more of what was said: the summary is
+  bounded by bytes alone now — 8 KB in whole (was 3 KB), with no per-message
+  column clip (was 400) — and what does not fit says so, pointing at the new
+  `unread` tool, which returns the member's unread feed messages whole
+  without marking them seen.
+- A member's team message is its closing text now, not the whole turn: the
+  feed entry takes the last non-empty text block of the turn plus the tool
+  call count, so interim narration between tool calls stays off the feed
+  (the member's own transcript keeps it). This makes the stated discipline —
+  the closing text is what the team reads — a guarantee instead of a plea.
+- `/session <name>` no longer turns a name into a team role: it opens one
+  session per name, each labelled by that name as its title — a fresh window,
+  not a member. `@coder` in the prompt stays the way to wake a member; the
+  worktree form keeps its `@name` role.
 - Who runs next is the director's call alone: a turn that ends (and was not
   stopped) asks it once, and nothing reads `@role` out of a member's closing
   text any more — where a name sits is not a rule. With no `[team_director]`
@@ -83,6 +97,14 @@ Releases before 3.0.0 are recorded in the commit history, not here.
 
 ### Fixed
 
+- `/role` now completes agent presets (`/role co` offers `coder` from
+  `.pi/agents/`): its argument read as free text, so nothing was offered;
+  `/session` and `/focus` plain role names complete the same way, and a name
+  after the first completes on its own word.
+- The team dock says what a member is doing in one short word: `thinking…`,
+  `saying…` while the answer streams, `working…` while a tool call runs (it
+  read `thinking…` through a whole tool run), `stopping…`, `retry #n…`.
+- The mention menu no longer shows a `●` beside online roles.
 - The team feed no longer doubles the blank above and below a prompt: it
   spaces its own rows, so the shared section spacing stays off for it.
 - A rewind now reaches the group chat: the withdrawn prompt leaves the team

@@ -128,7 +128,7 @@ pub(crate) const BUILTIN: &[Command] = &[
                 values: Values::Roles,
             }),
         },
-        "open a session per name — a bare `@` opens one per agent preset — (or under `worktree`), close, or stop running sessions",
+        "open a session per name (named, without a role) — a bare `@` opens one per agent preset — (or under `worktree`), close, or stop running sessions",
         |_, rest| {
             Intent::Builtin(match rest.as_str() {
                 CLOSE_SESSION => Builtin::CloseSession,
@@ -150,7 +150,7 @@ pub(crate) const BUILTIN: &[Command] = &[
     ),
     Command::builtin(
         "/role",
-        Args::optional("text", Values::Text),
+        Args::optional("role", Values::Roles),
         "say what part this session plays in a team, or drop it",
         |_, rest| Intent::Builtin(Builtin::Role(rest)),
     ),

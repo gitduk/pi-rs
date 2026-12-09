@@ -4,15 +4,16 @@ Multiple `pi` sessions collaborate across tabs or separate terminals through one
 
 ## Topology & isolation
 
-- Open named teammates on shared code read-only (`reviewer`) in the same workspace:
-  `/session reviewer`
+- Wake a named teammate on shared code read-only (`reviewer`) in the same workspace:
+  `@reviewer` in the input opens it lazily (a bare `/session reviewer` only opens a
+  plain session titled `reviewer`, without a role)
 - Open parallel coding teammates in isolated git worktrees under `<repo>/.pi/worktrees/<name>`:
   `/session worktree @coder1 @coder2` (omit `@` to open a plain branch worktree such as `fix/bug` without setting a role)
 - Use `/peers` for a quick overview of teammates in this team and external `pi` instances (by session id).
 - Use `/tell <role|id|all> <message>` (`all` / `@role` stay within this team; pass an external session id from `/peers` to message another `pi` process).
 - Use `/session stop [all]` to stop the current session or every running session in this `pi`.
-- `/session @` plus Tab lists the agent presets a role can name; `/session @` with no name after it opens one session per preset, and `/session worktree @` gives each preset its own worktree.
-- A role that names an agent preset (`.pi/agents/<name>.md` or `~/.pi/agents/<name>.md`) dresses that session in it: `--role`, `/role` and `/session <name>` take the preset's instructions, tool allowlist, effort and tier cap, and its model unless `--model` named one. A role with no preset stays a plain label.
+- `/session @` plus Tab lists the agent presets; `/session @` with no name after it opens one session per preset (titled, without a role), and `/session worktree @` gives each preset its own worktree.
+- A role that names an agent preset (`.pi/agents/<name>.md` or `~/.pi/agents/<name>.md`) dresses that session in it: `--role`, `/role` and `/session worktree @name` take the preset's instructions, tool allowlist, effort and tier cap, and its model unless `--model` named one. A role with no preset stays a plain label.
 
 ## Coordination discipline (for models)
 

@@ -205,12 +205,14 @@ fn session_live_status(view: Option<&View>, queued: usize) -> String {
     let activity = if view.surface.stream.kind == StreamKind::Reasoning {
         THINKING.to_string()
     } else if !view.surface.stream.text().trim().is_empty() {
-        "writing…".to_string()
+        "saying…".to_string()
     } else if let Some(work) = &view.state.work {
         if work.stopping {
             "stopping…".to_string()
         } else if let Some(retry) = work.waiting_retry() {
             format!("retry #{}…", retry.attempt)
+        } else if super::call::running(&view.state.tools) {
+            "working…".to_string()
         } else {
             THINKING.to_string()
         }
