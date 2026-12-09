@@ -128,10 +128,14 @@ impl Tui {
             let shown = line
                 .clone()
                 .unwrap_or_else(|| admitted.prompt().shown_text().to_owned());
-            self.said_in_team(None, shown, &[session_id.as_str()]);
-            // A person's line is where the director's own chain starts over.
+            // Typed while a member is in front, the line was said to that
+            // member: the feed reads `You → @role`, the way a routed line does.
+            let target = self.core.session().role().map(|role| format!("@{role}"));
+            self.said_in_team(target, shown, &[session_id.as_str()]);
+            // A person's line is where the director's own chain starts over,
+            // and the member it went to is who runs next: no pick runs beside
+            // it, the chain resumes when that turn settles.
             self.core.director_reset();
-            self.core.ask_director(None);
         }
         self.deliver_admitted(admitted, request, line)
     }
@@ -410,13 +414,9 @@ impl Tui {
             }
         }
         self.said_in_team(target_label, plan.body, &delivered);
-        // The person named someone: the director's chain starts at their pick.
+        // The person named someone: that member is who runs next, and no pick
+        // runs beside it — the chain resumes when its turn settles.
         self.core.director_reset();
-        let named = match &plan.audience {
-            Audience::Roles(roles) => roles.first().cloned(),
-            _ => None,
-        };
-        self.core.ask_director(named);
         if !plan.notes.is_empty() {
             self.notice(plan.notes.join(pi_store::icons::PART_SEP));
         }

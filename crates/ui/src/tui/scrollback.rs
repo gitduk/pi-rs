@@ -347,15 +347,25 @@ impl<'a> DoubleEndedIterator for IndexedScrollbackRows<'a> {
 }
 
 impl<'a> ScrollbackRows<'a> {
-    /// The window's rows.
+    /// The window's rows, parted by the shared section spacing.
     pub(super) fn new(rows: &'a [Row], paint: &'a Paint, width: usize) -> Self {
+        Self::build(rows, paint, width, true)
+    }
+
+    /// Rows that already carry their separators in the data: the section
+    /// spacing would only double what they drew.
+    pub(super) fn self_spaced(rows: &'a [Row], paint: &'a Paint, width: usize) -> Self {
+        Self::build(rows, paint, width, false)
+    }
+
+    fn build(rows: &'a [Row], paint: &'a Paint, width: usize, spaced: bool) -> Self {
         let back = rows.len().saturating_sub(1);
         let lens: Vec<usize> = rows.iter().map(Row::len).collect();
         let mut separators = vec![false; rows.len()];
         let mut previous: Option<usize> = None;
         let mut spacing = super::spacing::Spacing::default();
         for (idx, row) in rows.iter().enumerate().filter(|(idx, _)| lens[*idx] > 0) {
-            let gap = spacing.push(row.section());
+            let gap = spaced && spacing.push(row.section());
             if let Some(prev) = previous {
                 separators[prev] = gap;
             }

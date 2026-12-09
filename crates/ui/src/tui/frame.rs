@@ -124,6 +124,15 @@ fn firefly_pos(work: &super::view::Work, width: usize, height: usize) -> (f64, f
 // comes next is in sight before the pick reaches it.
 const MENU_PADDING: usize = 2;
 
+// A surface that spaced itself takes no section spacing on top.
+fn scrollback_rows<'a>(view: &'a View, paint: &'a Paint, width: usize) -> ScrollbackRows<'a> {
+    if view.surface.unspaced {
+        ScrollbackRows::self_spaced(&view.surface.scrollback, paint, width)
+    } else {
+        ScrollbackRows::new(&view.surface.scrollback, paint, width)
+    }
+}
+
 impl Ui {
     pub(super) fn flush(&mut self, session: &Session, view: &mut View) {
         // The size the terminal has, not the one the last event reported: a
@@ -290,7 +299,7 @@ impl Ui {
             row.prepare_layout(&self.paint, width, transcript.history.height as usize);
         }
         if self.search_due() {
-            let laid: Vec<Laid> = ScrollbackRows::new(&view.surface.scrollback, &self.paint, width)
+            let laid: Vec<Laid> = scrollback_rows(view, &self.paint, width)
                 .indexed()
                 .map(|(piece, idx)| {
                     let line = match &piece {
@@ -366,7 +375,7 @@ impl Ui {
             }
             (Piece::Live(line), Target::Text(at))
         });
-        let scrollback = ScrollbackRows::new(&view.surface.scrollback, &self.paint, width)
+        let scrollback = scrollback_rows(view, &self.paint, width)
             .indexed()
             .map(|(item, idx)| {
                 let line = match &item {

@@ -27,6 +27,7 @@ pub(super) struct TeamView {
 impl TeamView {
     pub(super) fn sync(&mut self, core: &Core, views: &Views, ui: &Ui, width: usize) {
         self.active = !ui.zoomed && (core.sessions.len() > 1 || core.team.has_team_activity());
+        self.view.surface.unspaced = self.active;
         if !self.active {
             self.live.clear();
             return;
@@ -82,7 +83,13 @@ impl TeamView {
 }
 
 fn append_entry(view: &mut View, entry: &TeamEntry, paint: &Paint, blank_before: bool) {
-    if blank_before && !matches!(entry.kind, TeamKind::System) {
+    // A system note belongs to the member it names, so it never reads as part
+    // of the person's speech above it: it stands clear of an echoed prompt.
+    let after_prompt = matches!(
+        view.surface.scrollback.last().map(Row::section),
+        Some(super::spacing::Section::Prompt | super::spacing::Section::PromptContinuation)
+    );
+    if blank_before && (!matches!(entry.kind, TeamKind::System) || after_prompt) {
         view.surface.scrollback.push(Row::notice(Line::default()));
     }
     match (&entry.sender, &entry.kind) {

@@ -60,6 +60,9 @@ pub struct Surface {
     // Id of the last entry adopted into scrollback. Entries beyond it fold
     // in as they commit, so live doesn't wait on a rebuild.
     pub(super) tail: Option<EntryId>,
+    // This surface already placed its separators in the data; the renderer
+    // adds none.
+    pub(super) unspaced: bool,
 }
 
 // What this run is doing, as far as the screen knows; ends with the run, the

@@ -26,6 +26,8 @@ pub(super) fn background_command(
 }
 
 pub(super) fn drawn_rows(view: &View) -> Vec<String> {
+    // Sessions only: a self-spaced surface (the team feed) would need
+    // `self_spaced`, or its own blanks double.
     ScrollbackRows::new(&view.surface.scrollback, &Paint::new(false), 80)
         .map(text)
         .collect()

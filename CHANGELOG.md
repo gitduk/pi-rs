@@ -83,6 +83,8 @@ Releases before 3.0.0 are recorded in the commit history, not here.
 
 ### Fixed
 
+- The team feed no longer doubles the blank above and below a prompt: it
+  spaces its own rows, so the shared section spacing stays off for it.
 - A rewind now reaches the group chat: the withdrawn prompt leaves the team
   feed (so no member is handed it as news), and the group view is rebuilt from
   what is left instead of keeping the rows it drew before.
