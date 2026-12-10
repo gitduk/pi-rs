@@ -444,8 +444,12 @@ impl Team {
 }
 
 /// Put `delta` ahead of what the input itself says, where the model reads it.
-/// `shown` is untouched, so the person's screen does not change.
+/// What the input already said becomes `shown`, so the screen keeps the words
+/// the person typed rather than the team's news ahead of them.
 pub fn prepend_delta(prompt: &mut agent::session::Prompt, delta: String) {
+    if prompt.shown.is_none() {
+        prompt.shown = Some(prompt.text.clone());
+    }
     prompt.text = format!("{delta}\n\n{}", prompt.text);
 }
 
@@ -459,6 +463,29 @@ fn backup(path: &Path) -> std::path::PathBuf {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // The model reads the news ahead of the question; the person who reads
+    // the screen back — a rewind point, a resume, a title — reads their own
+    // words, not the whole summary in front of them.
+    #[test]
+    fn a_prepended_delta_leaves_the_persons_words_as_shown() {
+        let mut ask = agent::session::Prompt {
+            text: "改成 3.2.0".into(),
+            ..agent::session::Prompt::default()
+        };
+        prepend_delta(&mut ask, "Recent team messages: - [pi] ok".into());
+        assert!(ask.text.starts_with("Recent team messages"));
+        assert_eq!(ask.shown_text(), "改成 3.2.0");
+
+        // One the wire already presents keeps the label it was given.
+        let mut relayed = agent::session::Prompt {
+            text: "do it".into(),
+            shown: Some("@coder asked for it".into()),
+            ..agent::session::Prompt::default()
+        };
+        prepend_delta(&mut relayed, "Recent team messages: - [pi] ok".into());
+        assert_eq!(relayed.shown_text(), "@coder asked for it");
+    }
 
     #[test]
     fn unseen_for_delivers_only_new_other_member_messages_and_mark_seen_advances_cursor() {

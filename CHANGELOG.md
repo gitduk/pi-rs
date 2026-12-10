@@ -117,6 +117,9 @@ Releases before 3.0.0 are recorded in the commit history, not here.
 
 ### Fixed
 
+- Team news no longer lands in the prompt row as words the person typed: the
+  screen, the rewind points and the session's title read what was said, while
+  the model still reads the unread messages ahead of it.
 - A manual `/compact` reports the pass it ran the way an automatic one does:
   the status row drops its context figure until the next request counts one,
   `/status` names what went, and `/hooks` see the compaction.
