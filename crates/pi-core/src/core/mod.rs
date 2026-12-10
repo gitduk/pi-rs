@@ -1170,9 +1170,11 @@ impl Core {
             }
             team::TeamRequest::Unread {
                 caller_session,
+                before,
+                limit,
                 reply,
             } => {
-                let _ = reply.send(self.team.unseen_for(&caller_session, true));
+                let _ = reply.send(self.team.unread_page(&caller_session, before, limit));
             }
             team::TeamRequest::Asked { session, question } => {
                 let role = self
@@ -1273,7 +1275,7 @@ impl Core {
         target_session: &str,
         wire: message::WireMessage,
     ) -> Result<String, String> {
-        let delta = self.team.unseen_for(target_session, false);
+        let delta = self.team.unseen_for(target_session);
         match self.sessions[at].messages().admit_wire(wire) {
             Ok(crate::execution::messages::Admission::Accepted(mut admitted)) => {
                 if let Some(delta) = delta {

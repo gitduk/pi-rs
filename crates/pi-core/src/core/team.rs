@@ -16,8 +16,21 @@ pub const MAX_AUTO_HANDOFFS: usize = 6;
 
 const DELTA_LIMIT_ENTRIES: usize = 20;
 const DELTA_LIMIT_BYTES: usize = 8_192;
-const UNREAD_LIMIT_BYTES: usize = 64_000;
+/// The ceiling for one `unread` page, and its default.
+pub const UNREAD_LIMIT_BYTES: usize = 64_000;
 const TEAM_HISTORY_CAP: usize = 500;
+
+/// How one reader's page of the feed is taken: where it ends, how wide it may
+/// be, and whether each entry keeps its own line breaks.
+struct Page {
+    /// Entries older than this seq; `None` for the newest page.
+    before: Option<u64>,
+    /// Bytes the lines may take.
+    limit: usize,
+    /// Lines the page may hold; `None` lets the budget have the only say.
+    entries: Option<usize>,
+    whole: bool,
+}
 
 /// Who authored a public team message.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -130,9 +143,11 @@ pub(crate) enum TeamRequest {
     },
     /// A member put a question to the person, so the feed shows it.
     Asked { session: String, question: String },
-    /// A member asked for the entries it has not seen, whole.
+    /// A member asked for a page of the entries it has not seen, whole.
     Unread {
         caller_session: String,
+        before: Option<u64>,
+        limit: usize,
         reply: oneshot::Sender<Option<String>>,
     },
 }
@@ -289,81 +304,122 @@ impl Team {
         *cursor = (*cursor).max(seq);
     }
 
-    /// Return the team entries `session_id` has not seen yet, without moving
-    /// its cursor: [`Team::mark_seen`] follows once the message is accepted.
-    /// Own messages and internal system notices are omitted. The budget is
-    /// bytes, not lines: the newest entries win under it, and a first entry
-    /// that alone is over it is cut to fit, so the summary never comes back
-    /// empty. `full` keeps each entry whole under the unread budget;
-    /// otherwise it is the wake preview — one collapsed line per entry, at
-    /// most [`DELTA_LIMIT_ENTRIES`] of them — pointing at the `unread` tool
-    /// when anything was left out.
-    pub fn unseen_for(&self, session_id: &str, full: bool) -> Option<String> {
-        let after = self.seen.get(session_id).copied().unwrap_or(0);
-        let latest = self.entries.last().map(|e| e.seq).unwrap_or(0);
-        if latest <= after {
-            return None;
-        }
-        let byte_limit = if full {
-            UNREAD_LIMIT_BYTES
-        } else {
-            DELTA_LIMIT_BYTES
+    /// What a wake hands the member: the newest entries it has not seen, one
+    /// collapsed line each, under [`DELTA_LIMIT_BYTES`] and at most
+    /// [`DELTA_LIMIT_ENTRIES`] of them. What did not fit is a count plus the
+    /// `before` that reaches the rest; the cursor does not move here —
+    /// [`Team::mark_seen`] follows once the message is accepted.
+    pub fn unseen_for(&self, session_id: &str) -> Option<String> {
+        self.page(
+            session_id,
+            Page {
+                before: None,
+                limit: DELTA_LIMIT_BYTES,
+                entries: Some(DELTA_LIMIT_ENTRIES),
+                whole: false,
+            },
+        )
+    }
+
+    /// The `unread` tool's page: entries whole and in order, the newest page
+    /// when `before` is `None` and else the one just older than it. Reading
+    /// leaves the cursor alone.
+    pub fn unread_page(
+        &self,
+        session_id: &str,
+        before: Option<u64>,
+        limit: usize,
+    ) -> Option<String> {
+        self.page(
+            session_id,
+            Page {
+                before,
+                limit,
+                entries: None,
+                whole: true,
+            },
+        )
+    }
+
+    fn page(&self, session_id: &str, page: Page) -> Option<String> {
+        // A page asked for by `before` is a range, not the unread cursor: the
+        // summary that named it already moved the cursor past those entries.
+        let after = match page.before {
+            Some(_) => 0,
+            None => self.seen.get(session_id).copied().unwrap_or(0),
         };
+        let ceiling = page.before.unwrap_or(u64::MAX);
+        let candidates: Vec<&TeamEntry> = self
+            .entries
+            .iter()
+            .rev()
+            .filter(|e| {
+                e.seq > after
+                    && e.seq < ceiling
+                    && e.sender.session_id() != Some(session_id)
+                    && matches!(e.kind, TeamKind::Message | TeamKind::Handoff { .. })
+                    && !e.text.trim().is_empty()
+            })
+            .collect();
         let mut lines = Vec::new();
         let mut used = 0usize;
-        let mut dropped = false;
-        let mut taken = 0usize;
-        for entry in self.entries.iter().rev().filter(|e| {
-            e.seq > after
-                && e.sender.session_id() != Some(session_id)
-                && matches!(e.kind, TeamKind::Message | TeamKind::Handoff { .. })
-                && !e.text.trim().is_empty()
-        }) {
-            taken += 1;
-            if !full && taken > DELTA_LIMIT_ENTRIES {
-                dropped = true;
-                break;
-            }
+        let mut oldest = 0u64;
+        let mut cut = false;
+        for entry in candidates.iter().take(page.entries.unwrap_or(usize::MAX)) {
             let prefix = match &entry.target {
                 Some(to) => format!("- [{} -> {to}] ", entry.sender.label()),
                 None => format!("- [{}] ", entry.sender.label()),
             };
-            let mut body = if full {
+            let mut body = if page.whole {
                 entry.text.trim().replace('\n', "\n  ")
             } else {
                 pi_store::text::collapsed(&entry.text)
             };
-            if used + prefix.len() + body.len() > byte_limit {
+            if used + prefix.len() + body.len() > page.limit {
                 if !lines.is_empty() {
-                    dropped = true;
                     break;
                 }
                 // The first entry alone is over the budget: cut it at a
-                // grapheme boundary so the summary still leads with it.
-                dropped = true;
-                let room = byte_limit.saturating_sub(used + prefix.len());
+                // grapheme boundary so the page still leads with it.
+                cut = true;
+                let room = page.limit.saturating_sub(prefix.len());
                 let at = pi_store::text::floor_boundary(&body, room);
                 body.truncate(at);
             }
             used += prefix.len() + body.len();
             lines.push(format!("{prefix}{body}"));
+            oldest = entry.seq;
+        }
+        if lines.is_empty() {
+            return None;
         }
         lines.reverse();
-        if dropped {
-            lines.push(if full {
-                "- …older entries were dropped".to_string()
+        let older = candidates.len() - lines.len();
+        let head = match (page.whole, page.before) {
+            (true, None) => "Unread team messages:".to_string(),
+            (true, Some(before)) => format!("Team messages before {before}:"),
+            (false, _) => "Recent team messages since your last turn:".to_string(),
+        };
+        let mut out = format!("{head}\n{}", lines.join("\n"));
+        // A cut entry is not shown whole, so it is counted too, and the page
+        // back starts at it: `before` is exclusive.
+        let left = older + usize::from(cut);
+        let reach = if cut { oldest + 1 } else { oldest };
+        if left > 0 {
+            out.push_str(&if page.whole {
+                format!(
+                    "\n- …{left} more, whole: call `unread` with before={reach} for the next page"
+                )
             } else {
-                "- …truncated — the `unread` tool returns these whole".to_string()
+                format!("\n- …{left} more, whole: the `unread` tool pages back from before={reach}")
             });
         }
-        (!lines.is_empty()).then(|| {
-            let head = if full {
-                "Unread team messages:"
-            } else {
-                "Recent team messages since your last turn:"
-            };
-            format!("{head}\n{}", lines.join("\n"))
-        })
+        if cut && page.whole && page.limit >= UNREAD_LIMIT_BYTES {
+            out.push_str(&format!(
+                "\n- …the first entry is over the {UNREAD_LIMIT_BYTES}-byte page ceiling and is shown cut"
+            ));
+        }
+        Some(out)
     }
 
     /// Track `event`'s chain depth from `reply_to` and reject automatic loops
@@ -507,14 +563,12 @@ mod tests {
             "Checking login.rs first".into(),
             None,
         );
-        let delta = team
-            .unseen_for("coder-1", false)
-            .expect("coder sees team history");
+        let delta = team.unseen_for("coder-1").expect("coder sees team history");
         assert!(delta.contains("[You] Let's add auth"), "{delta}");
         assert!(delta.contains("[pi] Checking login.rs first"), "{delta}");
         team.mark_seen("coder-1");
         assert!(
-            team.unseen_for("coder-1", false).is_none(),
+            team.unseen_for("coder-1").is_none(),
             "cursor advanced idempotently"
         );
 
@@ -529,11 +583,11 @@ mod tests {
             None,
         );
         assert!(
-            team.unseen_for("coder-1", false).is_none(),
+            team.unseen_for("coder-1").is_none(),
             "own messages are skipped"
         );
         let front_delta = team
-            .unseen_for("front", false)
+            .unseen_for("front")
             .expect("the front session sees the reply");
         assert!(
             front_delta.contains("[@coder] Done implementing"),
@@ -555,7 +609,7 @@ mod tests {
             None,
         );
         let full = team
-            .unseen_for("front", true)
+            .unread_page("front", None, UNREAD_LIMIT_BYTES)
             .expect("the front session sees it");
         assert!(full.starts_with("Unread team messages:"), "{full}");
         assert!(
@@ -564,7 +618,7 @@ mod tests {
         );
         assert!(!full.contains("truncated"), "{full}");
 
-        let preview = team.unseen_for("front", false).expect("preview exists");
+        let preview = team.unseen_for("front").expect("preview exists");
         assert!(preview.contains("Recent team messages"), "{preview}");
         assert_eq!(
             preview.lines().count(),
@@ -588,24 +642,104 @@ mod tests {
             None,
         );
 
-        let preview = team.unseen_for("front", false).expect("preview exists");
+        let preview = team.unseen_for("front").expect("preview exists");
         assert!(
             preview.len() < DELTA_LIMIT_BYTES + 200,
             "{} bytes",
             preview.len()
         );
         assert!(
-            preview.contains("the `unread` tool returns these whole"),
+            preview.contains("1 more, whole: the `unread` tool pages back from before="),
             "{preview}"
         );
         assert!(preview.contains("head 字字字"), "{preview}");
 
-        let full = team.unseen_for("front", true).expect("unread exists");
+        let full = team
+            .unread_page("front", None, UNREAD_LIMIT_BYTES)
+            .expect("unread exists");
         assert!(
             full.contains(&long),
             "whole under the unread budget: {full}"
         );
         assert!(!full.contains("dropped"), "{full}");
+    }
+
+    #[test]
+    fn a_page_names_the_before_that_reaches_the_next_one() {
+        let mut team = Team::new();
+        for n in 1..=5 {
+            team.push(
+                TeamSender::User,
+                None,
+                TeamKind::Message,
+                format!("m{n}"),
+                None,
+            );
+        }
+
+        let first = team.unread_page("front", None, 24).expect("a page");
+        assert!(first.contains("- [You] m4\n- [You] m5"), "{first}");
+        assert!(first.contains("3 more, whole"), "{first}");
+        assert!(first.contains("before=4"), "{first}");
+
+        // The wake passes the cursor over it; only the `before` reaches back.
+        team.mark_seen("front");
+        assert!(
+            team.unread_page("front", None, 24).is_none(),
+            "nothing unread once the cursor passed"
+        );
+
+        let second = team
+            .unread_page("front", Some(4), 24)
+            .expect("an older page");
+        assert!(second.contains("- [You] m2\n- [You] m3"), "{second}");
+        assert!(second.contains("1 more, whole"), "{second}");
+
+        let third = team
+            .unread_page("front", Some(2), 24)
+            .expect("the last page");
+        assert!(third.contains("- [You] m1"), "{third}");
+        assert!(
+            !third.contains("more, whole"),
+            "nothing left behind: {third}"
+        );
+        assert!(
+            team.unread_page("front", Some(1), 24).is_none(),
+            "past the oldest entry there is nothing to page to"
+        );
+    }
+
+    #[test]
+    fn a_cut_entry_is_counted_and_the_page_back_starts_at_it() {
+        let mut team = Team::new();
+        let long = format!("head {}", "字".repeat(6000));
+        team.push(
+            TeamSender::User,
+            None,
+            TeamKind::Message,
+            "first".into(),
+            None,
+        );
+        team.push(
+            TeamSender::User,
+            None,
+            TeamKind::Message,
+            long.clone(),
+            None,
+        );
+
+        let preview = team.unseen_for("front").expect("preview exists");
+        assert!(preview.contains("2 more, whole"), "{preview}");
+        assert!(preview.contains("before=3"), "{preview}");
+
+        let whole = team
+            .unread_page("front", Some(3), UNREAD_LIMIT_BYTES)
+            .expect("the page the preview named");
+        assert!(
+            whole.contains(&long),
+            "the cut entry comes back whole: {whole}"
+        );
+        assert!(whole.contains("- [You] first"), "{whole}");
     }
 
     #[test]

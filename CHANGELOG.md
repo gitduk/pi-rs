@@ -89,11 +89,16 @@ Releases before 3.0.0 are recorded in the commit history, not here.
   gone from `/peers` and from what the `peers` tool reports. The team feed being
   one per repository, a second `pi` in any of its worktrees reads it read-only
   while the first holds it, and says so where a failed save is said.
-- A team member's wake summary keeps more of what was said: the summary is
-  bounded by bytes alone now — 8 KB in whole (was 3 KB), with no per-message
-  column clip (was 400) — and what does not fit says so, pointing at the new
-  `unread` tool, which returns the member's unread feed messages whole
-  without marking them seen.
+- A team member's wake summary is one window now: the newest entries it has
+  not seen, 8 KB and at most 20 of them (was 3 KB with a 400-column clip).
+  What the window leaves out it counts, and names the `before` that reaches
+  it, so a member woken for one small thing no longer reads a wall of
+  conversation that is not about it — and can still page back through the
+  rest with the `unread` tool, whole entries 64 KB at a time (`before`,
+  `limit`), without marking them read. An entry the window cuts to fit counts
+  with the rest and comes back whole on the page that follows it, and a
+  `before` or `limit` that is not a whole number in range is refused instead
+  of quietly answering with the newest page.
 - A member's team message is its closing text now, not the whole turn: the
   feed entry takes the last non-empty text block of the turn plus the tool
   call count, so interim narration between tool calls stays off the feed

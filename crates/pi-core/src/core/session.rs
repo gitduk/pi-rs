@@ -1871,7 +1871,7 @@ impl Core {
             .position_of(token)
             .ok_or_else(|| "target session is no longer open".to_string())?;
         let session_id = self.sessions[at].id().to_string();
-        if let Some(delta) = self.team.unseen_for(&session_id, false) {
+        if let Some(delta) = self.team.unseen_for(&session_id) {
             super::team::prepend_delta(&mut prompt, delta);
         }
         let admitted = self.sessions[at]

@@ -110,7 +110,7 @@ impl Tui {
     ) -> bool {
         let typed = request.origin == Origin::Typed;
         let session_id = self.core.session().id().to_string();
-        if typed && let Some(delta) = self.core.team.unseen_for(&session_id, false) {
+        if typed && let Some(delta) = self.core.team.unseen_for(&session_id) {
             pi_core::core::team::prepend_delta(&mut ask, delta);
         }
         let admitted = match self.core.session().messages().admit(request.origin, ask) {
