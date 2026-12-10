@@ -171,7 +171,7 @@ impl Ui {
         {
             self.copied = None;
         }
-        let partial = view.surface.stream.text();
+        let partial = view.surface.stream.reasoning();
         let mut live_thought = (self.show_thinking
             && view.surface.stream.kind == StreamKind::Reasoning
             && !partial.trim().is_empty())
@@ -1110,18 +1110,16 @@ impl Ui {
             }
         }
         // Reasoning streams inside the group holding its block; an answer
-        // streams whole until it closes, too long to draw anew every frame.
-        let content: std::sync::Arc<[Line<'static>]> = if thinking {
-            Vec::new().into()
-        } else {
+        // streams whole and stays up while thinking passes through it, drawn
+        // anew only when its own text moves.
+        let content: std::sync::Arc<[Line<'static>]> =
             (view.surface.stream)
-                .answer_lines(width, &self.paint, |text| body(text, width, &self.paint))
-        };
+                .answer_lines(width, &self.paint, |text| body(text, width, &self.paint));
         // The blank row parts the prompt from what answers it, and it stands
         // from the moment the run is on: adding it with the first byte moved
         // the screen a row when the byte came.
         let showing = content.first().is_some_and(|line| !line.spans.is_empty());
-        let section = if thinking {
+        let section = if thinking && !showing {
             super::spacing::Section::Other
         } else {
             super::spacing::Section::Prose

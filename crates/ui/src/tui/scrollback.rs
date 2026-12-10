@@ -72,22 +72,6 @@ impl Scrollback {
         self.0.retain(|r| !r.is_aside());
         self.0.len() != was
     }
-
-    // Where an answer's later part joins the one above, reasoning alone
-    // between them: the place its rows go in at, or none when what is above
-    // is not that part.
-    pub(super) fn answer_join(&self) -> Option<usize> {
-        let mut at = self.0.len();
-        while at > 0 && self.0[at - 1].is_reasoning_only() {
-            at -= 1;
-        }
-        (at > 0 && self.0[at - 1].is_answer()).then_some(at)
-    }
-
-    // Rows into the middle of the list, where a joined part goes.
-    pub(super) fn put(&mut self, at: usize, rows: Vec<Row>) {
-        self.0.splice(at..at, rows);
-    }
 }
 
 impl std::ops::Deref for Scrollback {

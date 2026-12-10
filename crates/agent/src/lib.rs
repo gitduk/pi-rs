@@ -643,12 +643,23 @@ impl Agent {
     pub async fn compact_now(
         &self,
         session: &mut Session,
+        tx: &Sender,
+        cancel: tokio_util::sync::CancellationToken,
         focus: Option<&str>,
         session_id: Option<&str>,
     ) -> Option<Report> {
         let budget = self.budget_within(self.window(), self.count_of(session));
+        // The same channel a run reports on: the meter, the hooks and the
+        // surface all read a compaction from one place, whichever asked.
+        let reporter = Reporter::new(tx.clone(), self.brief.hooks.clone()).with_cancel(cancel);
         self.compactor
-            .compact_now(session, self.working(None, session_id), budget, focus)
+            .compact_now(
+                session,
+                self.working(None, session_id),
+                budget,
+                focus,
+                &reporter,
+            )
             .await
     }
 

@@ -129,9 +129,11 @@ impl Tally {
             agent::Event::Compacted(report) => {
                 self.compactions += 1;
                 self.compacted = Some(*report);
-                // The last count is of a transcript that is no longer there;
-                // only the next request's count says what this one occupies.
+                // The last count stands for a transcript no longer there; only
+                // the next request's count says what this one occupies, in
+                // `self.ctx` as in `ended`, which a row reads between runs.
                 self.ctx = None;
+                self.ended.ctx = None;
                 self.push_context(ContextSample::Compacted);
             }
             agent::Event::Refit(why) => self.refits.push(why.clone()),

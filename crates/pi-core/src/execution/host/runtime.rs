@@ -261,13 +261,14 @@ impl Core {
         let cancel = session.ctx().cancel.child_token();
         let agent = session.agent().clone();
         let session_id = Some(session.id().to_owned());
+        let tx = session.sender().clone();
         session.begin_for(request, cancel.clone());
         self.runtime.spawn(
             Owner {
                 request,
                 kind: TaskKind::Compact,
             },
-            crate::execution::compact(request, chat, agent, focus, session_id, cancel),
+            crate::execution::compact(request, chat, agent, tx, focus, session_id, cancel),
         );
         Ok(())
     }

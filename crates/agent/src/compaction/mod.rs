@@ -202,6 +202,7 @@ impl Compactor for Summarizing {
         run: Working<'_>,
         budget: usize,
         focus: Option<&str>,
+        reporter: &Reporter,
     ) -> Option<Report> {
         let tail = self.tail_within(budget);
         let policy = Policy {
@@ -209,7 +210,13 @@ impl Compactor for Summarizing {
             ..self.policy
         };
         let pass = self.pass(session, run, tail, budget, &policy, focus).await;
-        pass.map(|(report, _)| report)
+        match pass {
+            Some((report, _)) => {
+                reporter.report(Event::Compacted(report)).await;
+                Some(report)
+            }
+            None => None,
+        }
     }
 
     fn kept_tokens(&self, budget: usize) -> usize {

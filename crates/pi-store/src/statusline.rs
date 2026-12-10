@@ -408,7 +408,8 @@ pub enum Field {
     Cost,
     /// What the run's last request occupied against the model's window.
     Ctx,
-    /// How many times the run's transcript was compacted.
+    /// How many times the transcript was compacted: the run's own, or a
+    /// `/compact` since.
     Compacted,
     /// Prompts typed while the run works and not yet sent.
     Queued,

@@ -117,6 +117,12 @@ Releases before 3.0.0 are recorded in the commit history, not here.
 
 ### Fixed
 
+- A manual `/compact` reports the pass it ran the way an automatic one does:
+  the status row drops its context figure until the next request counts one,
+  `/status` names what went, and `/hooks` see the compaction.
+- An answer that reasoning interrupts no longer lands as two blocks: the prose
+  stays open while thinking takes its turn, so a paragraph wraps at a word
+  rather than at the seam where the interruption fell.
 - `/role` now completes agent presets (`/role co` offers `coder` from
   `.pi/agents/`): its argument read as free text, so nothing was offered;
   `/session` and `/focus` plain role names complete the same way, and a name

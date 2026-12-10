@@ -945,8 +945,8 @@ fn a_long_argument_takes_no_rows_of_its_own() {
     }
 }
 
-// Reasoning interrupting an answer mid-turn does not split it in two: the
-// part after the thinking joins the part above, the thinking after them.
+// Reasoning interrupting an answer does not split it in two: the whole
+// answer lands as one block, and the thinking it took a turn for sits above.
 #[test]
 fn an_answer_reasoning_interrupted_stays_one_answer() {
     let mut ui = test_ui(80, 24);
@@ -965,30 +965,21 @@ fn an_answer_reasoning_interrupted_stays_one_answer() {
     ] {
         ui.on_event(&mut session, &mut view, event);
     }
-    let rows: Vec<&crate::tui::row::Row> = view.surface.scrollback.iter().collect();
-    let thinking: Vec<usize> = rows
-        .iter()
-        .enumerate()
-        .filter(|(_, r)| r.is_reasoning_only())
-        .map(|(at, _)| at)
-        .collect();
-    assert_eq!(thinking.len(), 1, "one thinking group: {thinking:?}");
-    let at = thinking[0];
-    assert_eq!(at, rows.len() - 1, "the thinking sits after the answer");
-    assert!(
-        rows[..at].iter().all(|r| r.is_answer()),
-        "the parts join, nothing else between"
-    );
     let paint = Paint::new(false);
-    let text: String = rows[..at]
+    let lines: Vec<String> = view
+        .surface
+        .scrollback
         .iter()
-        .filter_map(|r| {
-            let (line, _) = r.line(0, &paint, 80);
-            let said = plain(&line);
-            (!said.is_empty()).then_some(said)
-        })
-        .collect::<Vec<_>>()
-        .join("\n");
-    assert!(text.contains("first part"), "{text}");
-    assert!(text.contains("second part"), "{text}");
+        .map(|row| plain(&row.line(0, &paint, 80).0))
+        .collect();
+    let holding: Vec<usize> = (0..lines.len())
+        .filter(|&at| lines[at].contains("first part") || lines[at].contains("second part"))
+        .collect();
+    assert_eq!(holding.len(), 1, "one row holds the answer: {lines:?}");
+    let at = holding[0];
+    assert!(
+        lines[at].contains("first part") && lines[at].contains("second part"),
+        "both parts in one block: {lines:?}"
+    );
+    assert!(at > 0, "the thinking sits above it: {lines:?}");
 }

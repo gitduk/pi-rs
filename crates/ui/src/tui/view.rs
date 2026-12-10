@@ -201,22 +201,22 @@ pub(super) enum Doing {
     Compact,
 }
 
-// The stream still writing into the screen, tagged with which kind of
-// line it is completing — reasoning and answer deltas never interleave.
+// The stream still writing into the screen, and which kind of line it is
+// completing.
 #[derive(Default)]
 pub struct Stream {
     // Which pipeline a completed line uses: reasoning folds into blocks,
     // answer goes through markdown into scrollback.
     pub(super) kind: StreamKind,
-    // Model output with no trailing newline yet, kept live while still
-    // being written; a completed line goes straight to scrollback.
-    text: String,
+    // The answer still being written. Thinking taking a turn does not end it,
+    // or one sentence would land as two blocks, each wrapped on its own.
+    answer: String,
+    // The reasoning line with no newline yet; a completed one goes straight
+    // to scrollback.
+    reasoning: String,
     // The answer as last drawn: a frame with nothing new to draw, a spinner
     // tick, draws it again from here rather than from the markdown.
     drawn: std::cell::RefCell<Option<Drawn>>,
-    // Whether reasoning streamed since the answer's last part: the next part
-    // joins the one above rather than opening a new block.
-    pub(super) interlude: bool,
 }
 
 // The lines an answer drew, and what they were drawn from.
@@ -228,33 +228,53 @@ struct Drawn {
 }
 
 impl Stream {
+    /// The answer's text so far, as it would be said.
     pub(super) fn text(&self) -> &str {
-        &self.text
+        &self.answer
+    }
+
+    /// The reasoning line still being written.
+    pub(super) fn reasoning(&self) -> &str {
+        &self.reasoning
+    }
+
+    /// Whether neither half holds a byte: nothing is being written.
+    pub(super) fn is_empty(&self) -> bool {
+        self.answer.is_empty() && self.reasoning.is_empty()
     }
 
     pub(super) fn push(&mut self, delta: &str) {
         if delta.is_empty() {
             return;
         }
+        if self.kind == StreamKind::Reasoning {
+            self.reasoning.push_str(delta);
+            return;
+        }
         *self.drawn.get_mut() = None;
-        self.text.push_str(delta);
+        self.answer.push_str(delta);
     }
 
-    pub(super) fn take(&mut self) -> String {
+    /// The answer written since it last ended, for the row that draws it.
+    pub(super) fn take_answer(&mut self) -> String {
         *self.drawn.get_mut() = None;
-        std::mem::take(&mut self.text)
+        std::mem::take(&mut self.answer)
+    }
+
+    /// The reasoning line still open, for the block it lands in.
+    pub(super) fn take_reasoning(&mut self) -> String {
+        std::mem::take(&mut self.reasoning)
     }
 
     pub(super) fn take_line(&mut self) -> Option<String> {
-        let at = self.text.find('\n')?;
-        *self.drawn.get_mut() = None;
-        Some(self.text.drain(..=at).collect())
+        let at = self.reasoning.find('\n')?;
+        Some(self.reasoning.drain(..=at).collect())
     }
 
     #[cfg(test)]
     pub(super) fn replace(&mut self, text: String) {
         *self.drawn.get_mut() = None;
-        self.text = text;
+        self.answer = text;
     }
 
     // The answer's lines `draw` makes of the text at this width and paint,
@@ -276,7 +296,7 @@ impl Stream {
                 width,
                 color: paint.color,
                 theme: paint.theme.clone(),
-                lines: draw(&self.text).into(),
+                lines: draw(&self.answer).into(),
             });
         }
         drawn.as_ref().expect("drawn above").lines.clone()

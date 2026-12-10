@@ -450,7 +450,7 @@ fn state_of(work: Option<&Work>, view: &View) -> String {
         // works, so the transcript has no line to grow and take back. How long
         // it has waited is `elapsed`'s to say, not this word's.
         _ if matches!(work.doing, super::view::Doing::Turn { .. })
-            && view.surface.stream.text().is_empty()
+            && view.surface.stream.is_empty()
             && !super::call::running(&view.state.tools)
             && work.quiet.elapsed() >= crate::status::SHOWN =>
         {

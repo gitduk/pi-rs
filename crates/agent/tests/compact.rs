@@ -594,6 +594,20 @@ mod budget {
         let b = a.budget();
         assert!(b > 120_000 && b < 200_000, "{b}");
     }
+    // A manual compaction the way the host runs it: on a channel a meter
+    // could read.
+    async fn compact_by_hand(a: &Agent, s: &mut Session) -> Option<agent::Report> {
+        let (tx, _rx) = agent::event::channel();
+        a.compact_now(
+            s,
+            &tx,
+            tokio_util::sync::CancellationToken::new(),
+            None,
+            None,
+        )
+        .await
+    }
+
     #[tokio::test]
     async fn a_manual_compaction_runs_even_though_the_transcript_fits() {
         // The whole point of asking for it: the user knows a phase ended, and
@@ -604,10 +618,7 @@ mod budget {
         let before = llm::estimate::tokens(&s.context(), &spec());
         assert!(before < a.budget(), "the automatic pass would decline this");
 
-        let report = a
-            .compact_now(&mut s, None, None)
-            .await
-            .expect("something to do");
+        let report = compact_by_hand(&a, &mut s).await.expect("something to do");
         assert!(report.touched());
         let after = llm::estimate::tokens(&s.context(), &spec());
         assert!(after < before, "{before} -> {after}");
@@ -828,10 +839,7 @@ mod budget {
             let mut a = agent_with(1_000_000, 32_000);
             crate::common::compacting(&mut a, Some((Arc::new(Summary(stop)), spec())));
             let mut s = bulky_session();
-            let report = a
-                .compact_now(&mut s, None, None)
-                .await
-                .expect("something to do");
+            let report = compact_by_hand(&a, &mut s).await.expect("something to do");
             assert_eq!(report.summarized, kept, "{stop:?}");
         }
     }
@@ -871,7 +879,7 @@ mod budget {
         assert_eq!(record, agent::session::Compaction::default());
 
         let mut s = Session::with_prompt("hello");
-        assert!(a.compact_now(&mut s, None, None).await.is_none());
+        assert!(compact_by_hand(&a, &mut s).await.is_none());
     }
 }
 

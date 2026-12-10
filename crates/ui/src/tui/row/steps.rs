@@ -817,12 +817,6 @@ impl Group {
         !self.pending.is_empty() || self.steps.iter().any(|step| matches!(step, Step::Tool(_)))
     }
 
-    // Whether the group holds reasoning alone: the only thing an answer's
-    // later part may still sit between.
-    pub(super) fn reasoning_only(&self) -> bool {
-        !self.has_tools()
-    }
-
     // The step content line `i` falls in, head or not.
     fn page_step(&self, i: usize) -> Option<&Step> {
         walk(&self.steps, self.height(), self.show_thinking, i)

@@ -400,24 +400,6 @@ impl Row {
         matches!(&self.0, Kind::Said { .. } | Kind::Relayed(_))
     }
 
-    /// Whether this row is part of a model answer's text.
-    pub(super) fn is_answer(&self) -> bool {
-        matches!(
-            self.0,
-            Kind::Answer(..) | Kind::CodeLine(_) | Kind::Code(_) | Kind::Block(_)
-        )
-    }
-
-    /// Whether this row is the reasoning alone between an answer's parts, or
-    /// the place one left: what a later part of the same answer joins.
-    pub(super) fn is_reasoning_only(&self) -> bool {
-        match &self.0 {
-            Kind::Steps(g) => g.reasoning_only(),
-            Kind::Lines(lines) => lines.is_empty(),
-            _ => false,
-        }
-    }
-
     /// A turn pi sent on the model's behalf, folded under `label`, come in
     /// at `at` (wall-clock seconds).
     pub fn relayed(label: &str, text: &str, at: u64, paint: &Paint) -> Self {

@@ -56,42 +56,39 @@ impl Ui {
         surface.scrollback.push(Row::notice(painted));
     }
 
+    // Both halves out: what a call, a notice or the run's end does to a
+    // stream still open.
     pub(super) fn close(&mut self, view: &mut View) {
-        let reasoning = view.surface.stream.kind == StreamKind::Reasoning;
-        if !view.surface.stream.text().is_empty() {
-            let text = view.surface.stream.take();
-            if reasoning {
-                let painted = Row::reasoning_line(&text, &self.paint);
-                self.land(view, painted, reasoning);
-            } else {
-                // Reasoning streamed since the last part: the part joins it,
-                // when the rows above hold nothing else of this turn.
-                let join = match view.surface.stream.interlude {
-                    true if view.state.tools.is_empty() => view.surface.scrollback.answer_join(),
-                    _ => None,
-                };
-                match join {
-                    Some(at) => {
-                        view.surface
-                            .scrollback
-                            .put(at, Row::answer(&text, &self.paint));
-                    }
-                    None => view
-                        .surface
-                        .scrollback
-                        .extend(Row::answer(&text, &self.paint)),
-                }
-                view.surface.stream.interlude = false;
-            }
+        self.close_answer(view);
+        self.close_reasoning(view);
+    }
+
+    // The answer as one block. Thinking passing through it does not come
+    // here: a sentence split into two blocks wraps at the seam, not at a word.
+    fn close_answer(&mut self, view: &mut View) {
+        let text = view.surface.stream.take_answer();
+        if !text.is_empty() {
+            view.surface
+                .scrollback
+                .extend(Row::answer(&text, &self.paint));
         }
-        if reasoning {
+    }
+
+    // The reasoning line still open, into the group its block started.
+    fn close_reasoning(&mut self, view: &mut View) {
+        let text = view.surface.stream.take_reasoning();
+        if !text.is_empty() {
+            let painted = Row::reasoning_line(&text, &self.paint);
+            self.land(view, painted, true);
+        }
+        if view.surface.stream.kind == StreamKind::Reasoning {
             // The block is over: it stops taking lines, and its group stays
             // where it is.
             view.surface
                 .folds
                 .close_block(&mut view.surface.scrollback, &self.paint);
+            view.surface.stream.kind = StreamKind::Answer;
         }
-        view.surface.stream.kind = StreamKind::Answer;
     }
 
     pub(super) fn write(&mut self, view: &mut View, delta: &str, reasoning: bool) {
@@ -101,14 +98,14 @@ impl Ui {
             StreamKind::Answer
         };
         if view.surface.stream.kind != kind {
-            self.close(view);
-            view.surface.stream.kind = kind;
             if reasoning {
-                // `close` settled the previous block; this one joins the last
-                // group or starts one.
+                // The answer stays open: this takes a turn inside it, and the
+                // group it opens sits above the prose that goes on after it.
+                view.surface.stream.kind = kind;
                 view.surface.folds.show_thinking = self.show_thinking;
-                view.surface.stream.interlude = true;
                 view.surface.folds.start(&mut view.surface.scrollback);
+            } else {
+                self.close_reasoning(view);
             }
         }
 

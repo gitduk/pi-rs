@@ -169,15 +169,17 @@ pub trait Compactor: Send + Sync {
     }
 
     /// Shrink it now, at the user's word rather than the window's: no budget is
-    /// asked of it, and `focus` is what the person wants kept.
+    /// asked of it, and `focus` is what the person wants kept. Reports on
+    /// `reporter` what went, as the automatic pass does.
     async fn compact_now(
         &self,
         session: &mut Session,
         run: Working<'_>,
         budget: usize,
         focus: Option<&str>,
+        reporter: &Reporter,
     ) -> Option<Report> {
-        let _ = (session, run, budget, focus);
+        let _ = (session, run, budget, focus, reporter);
         None
     }
 
