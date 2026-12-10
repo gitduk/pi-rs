@@ -9,7 +9,7 @@ mod contrast;
 
 pub(crate) use contrast::readable;
 
-use pi_store::theme::{Attr, Bands, Color, PaletteColor, Style, Syntax, Theme};
+use pi_store::theme::{Attr, Color, PaletteColor, Style, Syntax, Theme};
 
 // Catppuccin Latte's counterparts of the default colours.
 const BLUE: Color = PaletteColor::Blue.color(Syntax::CatppuccinLatte);
@@ -116,12 +116,8 @@ fn for_background(theme: &Theme, bg: (u8, u8, u8)) -> Theme {
     if !light && theme.status.warn == defaults.status.warn {
         theme.status.warn = Style::color(Color::Basic(33)).adding(Attr::Bold);
     }
-    let bands = bands_for(bg);
     if theme.prompt.panel.input == defaults.prompt.panel.input {
-        theme.prompt.panel.input = bands.input;
-    }
-    if theme.prompt.panel.said == defaults.prompt.panel.said {
-        theme.prompt.panel.said = bands.said;
+        theme.prompt.panel.input = input_band(bg);
     }
     theme
 }
@@ -154,34 +150,28 @@ fn is_light((r, g, b): (u8, u8, u8)) -> bool {
     0.299 * f64::from(r) + 0.587 * f64::from(g) + 0.114 * f64::from(b) > 127.5
 }
 
-fn bands_for(bg: (u8, u8, u8)) -> Bands {
+fn input_band(bg: (u8, u8, u8)) -> Color {
     let (r, g, b) = (f64::from(bg.0), f64::from(bg.1), f64::from(bg.2));
     let lum = 0.299 * r + 0.587 * g + 0.114 * b;
     let dark = lum <= 127.5;
-    let band = {
-        let factor = 3.0 / 12.0;
-        let scaled = if dark && lum >= 10.0 {
-            let ratio = (lum + (255.0 - lum) * factor * 0.4) / lum;
-            (r * ratio, g * ratio, b * ratio)
-        } else if dark {
-            // So close to black that scaling it would leave it black: the
-            // band is the lift alone, with no hue of its own to keep.
-            let v = factor * 0.4 * 255.0;
-            (v, v, v)
-        } else if lum > 245.0 {
-            let v = 255.0 - factor * 0.4 * 255.0;
-            (v, v, v)
-        } else {
-            let ratio = 1.0 - factor * 0.4;
-            (r * ratio, g * ratio, b * ratio)
-        };
-        let byte = |v: f64| v.clamp(0.0, 255.0).floor() as u8;
-        Color::Rgb(byte(scaled.0), byte(scaled.1), byte(scaled.2))
+    let factor = 3.0 / 12.0;
+    let scaled = if dark && lum >= 10.0 {
+        let ratio = (lum + (255.0 - lum) * factor * 0.4) / lum;
+        (r * ratio, g * ratio, b * ratio)
+    } else if dark {
+        // So close to black that scaling it would leave it black: the band is
+        // the lift alone, with no hue of its own to keep.
+        let v = factor * 0.4 * 255.0;
+        (v, v, v)
+    } else if lum > 245.0 {
+        let v = 255.0 - factor * 0.4 * 255.0;
+        (v, v, v)
+    } else {
+        let ratio = 1.0 - factor * 0.4;
+        (r * ratio, g * ratio, b * ratio)
     };
-    Bands {
-        input: band.clone(),
-        said: band,
-    }
+    let byte = |v: f64| v.clamp(0.0, 255.0).floor() as u8;
+    Color::Rgb(byte(scaled.0), byte(scaled.1), byte(scaled.2))
 }
 
 #[cfg(test)]
@@ -193,10 +183,20 @@ mod tests {
         for bg in [(13, 17, 23), (240, 245, 250)] {
             let mut configured = Theme::default();
             configured.prompt.panel.input = Color::Rgb(1, 2, 3);
-            configured.prompt.panel.said = Color::Rgb(4, 5, 6);
             assert_eq!(
-                following_terminal(&configured, Some(bg), None).prompt.panel,
-                configured.prompt.panel
+                following_terminal(&configured, Some(bg), None)
+                    .prompt
+                    .panel
+                    .input,
+                configured.prompt.panel.input
+            );
+            assert_eq!(
+                following_terminal(&Theme::default(), Some(bg), None)
+                    .prompt
+                    .panel
+                    .said,
+                Color::Basic(49),
+                "the said band is never derived from the terminal"
             );
         }
     }

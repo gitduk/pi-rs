@@ -477,7 +477,9 @@ pub struct Prompt {
     /// The alternate prompt prefix. Both prefixes are blank by default.
     #[serde(default = "default_normal_icon")]
     pub normal: String,
-    /// The backgrounds for editable and submitted text, matching by default.
+    /// The background for editable text — a band. For submitted text it is
+    /// none by default (SGR 49): a said line is marked at its start, not
+    /// filled edge to edge.
     #[serde(default)]
     pub panel: Bands,
 }
@@ -487,7 +489,7 @@ pub struct Prompt {
 pub struct Bands {
     #[serde(default = "default_panel")]
     pub input: Color,
-    #[serde(default = "default_panel")]
+    #[serde(default = "default_said")]
     pub said: Color,
 }
 
@@ -495,9 +497,15 @@ impl Default for Bands {
     fn default() -> Self {
         Self {
             input: default_panel(),
-            said: default_panel(),
+            said: default_said(),
         }
     }
+}
+
+// The terminal's own background, which paints nothing: what the user said is
+// read in a marked line, not in a second input box.
+fn default_said() -> Color {
+    Color::Basic(49)
 }
 
 fn default_normal_icon() -> String {

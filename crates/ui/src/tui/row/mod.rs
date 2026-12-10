@@ -13,6 +13,7 @@ use crate::tui::browse::PageLine;
 use crate::tui::screen;
 use pi_core::core::resolve::Resolved;
 use pi_store::icons;
+use pi_store::theme::{PaletteColor, Style as ThemeStyle};
 
 mod banner;
 mod call;
@@ -885,42 +886,33 @@ impl Row {
         })
     }
 
-    /// A prompt's lines as the stream echoed them, with the input's alignment.
+    /// A prompt's lines as the stream echoed them, with the input's alignment:
+    /// the first line starts with its mark, the rest with the same column of
+    /// air.
     pub fn prompt(text: &str, at: u64, paint: &Paint) -> Vec<Self> {
         let bangs = pi_core::input::bangs(text);
-        if bangs > 0 {
-            let sigil = match bangs {
-                1 => icons::BANG_SIGIL,
-                _ => icons::BESIDE_SIGIL,
-            };
-            let bang = paint.span(&paint.theme.prompt.color, icons::bar(sigil));
-            let indent = Span::raw(" ".repeat(bang.width()));
-            let mut rows = Vec::new();
-            for (i, line) in text.lines().enumerate() {
+        // Every said line's mark leads only its first screen row, so every arm
+        // hangs.
+        let (sigil, style) = match bangs {
+            0 => (icons::SAID_RULE, said_mark(paint)),
+            1 => (icons::BANG_SIGIL, paint.theme.prompt.color.clone()),
+            _ => (icons::BESIDE_SIGIL, paint.theme.prompt.color.clone()),
+        };
+        let mark = paint.span(&style, icons::bar(sigil));
+        let indent = Span::raw(" ".repeat(mark.width()));
+        text.lines()
+            .enumerate()
+            .map(|(i, line)| {
                 let (prefix, body) = if i == 0 {
-                    (bang.clone(), &line[bangs..])
+                    (mark.clone(), &line[bangs..])
                 } else {
                     (indent.clone(), line)
                 };
-                rows.push(Self::said(
+                Self::said(
                     Line::from(prefix),
                     Line::from(paint.span(&paint.theme.input, body)),
                     (i == 0).then_some(at),
                     true,
-                ));
-            }
-            return rows;
-        }
-        let border =
-            Line::from(paint.span(&paint.theme.prompt.color, icons::bar(icons::SAID_RULE)));
-        text.lines()
-            .enumerate()
-            .map(|(i, line)| {
-                Self::said(
-                    border.clone(),
-                    Line::from(paint.span(&paint.theme.input, line)),
-                    (i == 0).then_some(at),
-                    false,
                 )
             })
             .collect()
@@ -1284,6 +1276,12 @@ impl From<crate::render::Rendered> for PageLine {
         }
         page
     }
+}
+
+// What marks a line the user said: the syntax's yellow, so a light theme gets
+// the darker one instead of a stroke that disappears into the background.
+fn said_mark(paint: &Paint) -> ThemeStyle {
+    ThemeStyle::color(PaletteColor::Yellow.color(paint.theme.syntax))
 }
 
 #[cfg(test)]

@@ -18,7 +18,7 @@ pub fn bar(icon: &str) -> String {
     }
 }
 
-pub const SAID_RULE: &str = PROMPT_BAR; // prefix beside a line the user said
+pub const SAID_RULE: &str = "❯"; // the mark a line the user said starts with
 pub const PI_MARK: &str = "π"; // what pi itself says, and the banner it opens on
 pub const PENDING_MARK: &str = "○"; // a call started, on a progress line that cannot animate
 pub const STOPPED_MARK: &str = "✘"; // a call made and never answered: stopped before it landed

@@ -225,10 +225,10 @@ impl Paint {
         }
     }
 
-    /// The band `color` paints on this surface, or `None` on a surface that
-    /// carries no colour at all — the two are the same decision.
+    /// The band `color` paints on this surface, or `None` when it paints
+    /// nothing: a surface with no colour, or SGR 49, the terminal's own.
     pub fn band(&self, color: &Color) -> Option<ratatui::style::Style> {
-        self.color.then(|| band_to_ratatui(color))
+        (self.color && *color != Color::Basic(49)).then(|| band_to_ratatui(color))
     }
 }
 
@@ -323,11 +323,22 @@ fn append_style_params(out: &mut String, style: ratatui::style::Style) {
 }
 
 /// A code block's head: its language on the prompt's band, and `note` muted
-/// after it.
+/// after it. The band keeps a real colour: a said band of nothing (49) falls
+/// back to the default panel colour rather than leaving the head bare.
 pub fn badge(lang: &str, note: &str, paint: &Paint) -> Line<'static> {
-    let band =
-        style_to_ratatui(&paint.theme.code).patch(band_to_ratatui(&paint.theme.prompt.panel.said));
+    let band = style_to_ratatui(&paint.theme.code).patch(
+        paint
+            .band(&paint.theme.prompt.panel.said)
+            .unwrap_or_else(badge_floor),
+    );
     badge_with(lang, note, band, style_to_ratatui(&paint.theme.muted))
+}
+
+// The badge's floor when the said band paints nothing: the input band's own
+// default, the neutral a theme starts from, so a code head never loses its
+// ground.
+fn badge_floor() -> ratatui::style::Style {
+    band_to_ratatui(&Theme::default().prompt.panel.input)
 }
 
 fn badge_with(
@@ -526,8 +537,11 @@ pub(crate) fn render_coded_at(text: &str, paint: &Paint, width: Option<usize>) -
     // Diagrams share the width budget of the surrounding Markdown.
     let drawn = crate::block::drawn(trimmed, width);
     let marked = crate::unit::mark(&drawn);
-    let badge =
-        style_to_ratatui(&paint.theme.code).patch(band_to_ratatui(&paint.theme.prompt.panel.said));
+    let badge = style_to_ratatui(&paint.theme.code).patch(
+        paint
+            .band(&paint.theme.prompt.panel.said)
+            .unwrap_or_else(badge_floor),
+    );
     let muted = style_to_ratatui(&paint.theme.muted);
     let options = paint.markdown.get_or_init(|| {
         crate::markdown::options(

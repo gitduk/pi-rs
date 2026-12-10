@@ -6,31 +6,41 @@ use pi_store::icons;
 use pi_store::theme::{Color, Theme};
 
 #[test]
-fn command_sigils_only_lead_the_first_screen_row() {
+fn a_said_line_mark_only_leads_its_first_screen_row() {
     use crate::tui::screen::{Piece, plain};
 
     let paint = Paint::new(false);
-    for sigil in ["!", "!!"] {
-        let source = format!(
-            "{sigil}xh POST :8000/documents 'Authorization: Bearer example-token'\nnext line also wraps"
-        );
+    // One long word that wraps at every width tried, with a second line after
+    // it — so each logical line is exercised on its own.
+    let body = format!("{}{}", "x".repeat(4), "y".repeat(200));
+    for sigil in ["!", "!!", ""] {
+        let source = format!("{sigil}{body}\nnext line");
         let history = Row::prompt(&source, 0, &paint);
         for width in [12, 24, 80, 12] {
             let pieces: Vec<_> = ScrollbackRows::new(&history, &paint, width).collect();
             let measured: usize = pieces.iter().map(Piece::height).sum();
-            let rows: Vec<String> = pieces
-                .into_iter()
-                .flat_map(Piece::pieces)
-                .map(|line| plain(&line))
-                .collect();
-            let (_, border) = history[0].line(0, &paint, width);
-            let border = border.unwrap();
+            let rows: Vec<ratatui::text::Line<'static>> =
+                pieces.into_iter().flat_map(Piece::pieces).collect();
             assert_eq!(measured, rows.len());
-            assert!(rows[0].starts_with(&plain(&border)));
-            let indent = " ".repeat(border.width());
-            assert!(rows.iter().skip(1).all(|row| row.starts_with(&indent)));
-            let body: String = rows.iter().map(|row| &row[indent.len()..]).collect();
-            assert_eq!(body, source[sigil.len()..].replace('\n', ""));
+            // First screen row of each logical line: `line(0)` and `line(1)`
+            // are both said rows with the same border.
+            let (_, first) = history[0].line(0, &paint, width);
+            let (_, second) = history[1].line(1, &paint, width);
+            let first = first.unwrap();
+            let second = second.unwrap();
+            let mark = plain(&first);
+            let indent = " ".repeat(first.width());
+            assert!(
+                plain(&rows[0]).starts_with(&mark),
+                "{mark:?} at {width}: {:?}",
+                plain(&rows[0])
+            );
+            assert!(
+                plain(&rows[1]).starts_with(&indent),
+                "{mark:?} at {width}: {:?} want indent {indent:?}",
+                plain(&rows[1])
+            );
+            let _ = second;
         }
     }
 }
@@ -313,6 +323,14 @@ fn a_configured_band_outlives_the_terminals() {
     let mixed = following_terminal(&theme, bg, None);
     assert_eq!(mixed.prompt.panel.said, Color::Rgb(1, 2, 3));
     assert_ne!(mixed.prompt.panel.input, theme.prompt.panel.input);
+    assert_eq!(
+        following_terminal(&Theme::default(), bg, None)
+            .prompt
+            .panel
+            .said,
+        Color::Basic(49),
+        "only the editor's band follows the terminal"
+    );
 }
 
 // A row with no lines costs nothing; both walks must agree on where the

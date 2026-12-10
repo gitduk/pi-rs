@@ -116,6 +116,10 @@ Releases before 3.0.0 are recorded in the commit history, not here.
   answers for a session, a tool, a script or a file, and configures a model
   provider or an MCP server. The provider, MCP and `settings.toml` pages moved
   with it; `/pi-setup` is gone.
+- What was typed comes back as a marked line, not a second input box: the
+  echo of a prompt keeps the terminal's own background and starts with a
+  yellow `❯`, so only the editor wears a band. `prompt.panel.said` still
+  fills it when a config names a colour.
 - A turn nobody typed (`◆`, a background result submitted on its own) now
   stands one blank row clear of the turn above it, the same gap a typed prompt
   gets, so its line no longer reads as part of the previous turn.
