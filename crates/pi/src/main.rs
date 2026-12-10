@@ -60,18 +60,12 @@ fn cancel_on_interrupt() -> tokio_util::sync::CancellationToken {
 
 // A different pi installed: this process becomes it, on the sessions just
 // left, each keeping its own model and name.
-fn restart(
-    core::Restart {
-        sessions,
-        front,
-        flags,
-    }: core::Restart,
-) -> Result<ExitCode> {
+fn restart(core::Restart { sessions, flags }: core::Restart) -> Result<ExitCode> {
     let launcher = core::update::launcher().context("cannot tell which pi to start again")?;
     let mut cmd = std::process::Command::new(launcher);
-    cmd.args(pi_core::args::restart(&sessions, front, &flags))
+    cmd.args(pi_core::args::restart(&sessions, &flags))
         .env(UPDATED_FROM, env!("CARGO_PKG_VERSION"));
-    let id = sessions[front].1.as_deref();
+    let id = sessions[0].1.as_deref();
     tracing::info!(target: "pi::session", path = %launcher.display(), session = ?id, sessions = sessions.len(), "restarting");
     #[cfg(unix)]
     let e = std::os::unix::process::CommandExt::exec(&mut cmd);
@@ -196,10 +190,10 @@ struct Start {
     title: Option<String>,
     // What part this session plays in a team: `--role`, else the session file's.
     role: Option<String>,
+    // The repository team this session belongs to, when it is a teammate.
+    team: Option<String>,
     created: u64,
     carried: agent::session::Session,
-    // Whether this run resumed an existing stored session (even if empty).
-    resumed_prior: bool,
     // How many messages the session came back with.
     resumed: usize,
     words: &'static [pi_core::input::commands::Command],
@@ -240,6 +234,7 @@ async fn start(args: Arc<Args>, interactive: bool) -> Result<Start> {
         .role
         .clone()
         .or_else(|| prior.as_ref().and_then(|p| p.role.clone()));
+    let team = prior.as_ref().and_then(|p| p.team.clone());
     pinned.skills = ui::skills::builtins();
     let from_project = settings.project_sets("model").is_some();
     let resume_model = prior.as_ref().map(|p| p.model.as_str());
@@ -342,7 +337,6 @@ async fn start(args: Arc<Args>, interactive: bool) -> Result<Start> {
         .as_ref()
         .map(|p| p.created)
         .unwrap_or_else(session::now);
-    let resumed_prior = prior.is_some();
     let carried = prior.map(|p| p.into_session()).unwrap_or_default();
     let resumed = carried.context().len();
 
@@ -359,9 +353,9 @@ async fn start(args: Arc<Args>, interactive: bool) -> Result<Start> {
         claim,
         title,
         role,
+        team,
         created,
         carried,
-        resumed_prior,
         resumed,
         words,
         ag,
@@ -441,6 +435,21 @@ fn no_model(args: &Args) -> anyhow::Error {
     )
 }
 
+// A session keeps the team its file names only when that team is this
+// repository's: the team lives by the main checkout, whichever session file
+// carried the name.
+fn kept_team(
+    store: &session::Store,
+    root: &std::path::Path,
+    team: Option<String>,
+) -> (std::path::PathBuf, Option<String>) {
+    let team_root = pi_core::core::worktree::main_root(root);
+    (
+        team_root.clone(),
+        team.filter(|team| team == &store.team_id(&team_root)),
+    )
+}
+
 async fn interactive(start: Start, updated_from: Option<String>) -> Result<Ended> {
     let Start {
         args,
@@ -455,9 +464,9 @@ async fn interactive(start: Start, updated_from: Option<String>) -> Result<Ended
         claim,
         title,
         role,
+        team,
         created,
         carried,
-        resumed_prior,
         words,
         ag,
         resolved,
@@ -468,12 +477,14 @@ async fn interactive(start: Start, updated_from: Option<String>) -> Result<Ended
         core::environment::Environment::new(config, settings, resolved.commands.clone(), mcp);
     // What the session's row last showed, filed beside its transcript.
     let kept = store.shown(workspace.root(), &id);
+    let (team_root, team) = kept_team(&store, workspace.root(), team);
     let ctx = tool::Ctx::new(workspace).with_session(&id, pi_store::spill_root());
     let mut first = open::Session::opened(open::Opening {
         id: id.clone(),
         created,
         title,
         role: role.clone(),
+        team,
         claim,
         kept,
         ..open::Opening::new(Arc::new(ag), resolved, ctx, environment)
@@ -498,6 +509,9 @@ async fn interactive(start: Start, updated_from: Option<String>) -> Result<Ended
         naming: keeps,
         surface: words,
         team: Default::default(),
+        team_root,
+        team_claim: Default::default(),
+        team_epoch: Default::default(),
         direction: Default::default(),
     };
     core.restore_messages()?;
@@ -507,7 +521,9 @@ async fn interactive(start: Start, updated_from: Option<String>) -> Result<Ended
     core.enable_background(drivers.background());
     core.enable_services(services);
     core.enable_team_bridge();
-    if keeps && resumed_prior {
+    // The team belongs to the repository, so every kept run reads it back,
+    // whichever checkout or session it happened to open on.
+    if keeps {
         core.load_team();
     }
     core.reopen(&args.sessions());
@@ -543,6 +559,7 @@ async fn once(start: Start, prompt: String) -> Result<Ended> {
         claim,
         title,
         role,
+        team,
         created,
         carried,
         resumed,
@@ -565,6 +582,7 @@ async fn once(start: Start, prompt: String) -> Result<Ended> {
         None => prompt.into(),
     };
 
+    let (team_root, team) = kept_team(&store, workspace.root(), team);
     let mut ctx = tool::Ctx::new(workspace).with_cancel(cancel_on_interrupt());
     // Every run names its conversation, kept or not; one that keeps nothing
     // leaves its spills in the temp dir rather than `~/.pi`.
@@ -589,6 +607,7 @@ async fn once(start: Start, prompt: String) -> Result<Ended> {
         created,
         title,
         role,
+        team,
         claim,
         ..open::Opening::new(
             Arc::new(ag),
@@ -614,6 +633,9 @@ async fn once(start: Start, prompt: String) -> Result<Ended> {
         naming: keeps,
         surface: words,
         team: Default::default(),
+        team_root,
+        team_claim: Default::default(),
+        team_epoch: Default::default(),
         direction: Default::default(),
     };
     core.restore_messages()?;

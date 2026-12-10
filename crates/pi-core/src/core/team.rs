@@ -104,7 +104,6 @@ pub struct TeamMemberSnapshot {
     pub workspace: PathBuf,
     pub state: &'static str,
     pub is_self: bool,
-    pub is_leader: bool,
 }
 
 /// Snapshot of an unspawned preset available to summon inside this Team.
@@ -192,10 +191,6 @@ impl Team {
         self.unsaved.clone()
     }
 
-    pub fn reset(&mut self) {
-        self.replace_with(Self::new());
-    }
-
     pub(crate) fn replace_with(&mut self, mut next: Self) {
         next.generation = self.generation.wrapping_add(1);
         *self = next;
@@ -225,13 +220,6 @@ impl Team {
                 workspace,
             });
         }
-    }
-
-    pub fn first_user_prompt(&self) -> Option<&str> {
-        self.entries
-            .iter()
-            .find(|e| matches!(e.sender, TeamSender::User) && !e.text.trim().is_empty())
-            .map(|e| e.text.as_str())
     }
 
     /// True once any team role or peer handoff has appeared in this team.
@@ -485,7 +473,7 @@ mod tests {
         team.push(
             TeamSender::Member {
                 role: None,
-                session: "leader".into(),
+                session: "front".into(),
             },
             None,
             TeamKind::Message,
@@ -517,12 +505,12 @@ mod tests {
             team.unseen_for("coder-1", false).is_none(),
             "own messages are skipped"
         );
-        let leader_delta = team
-            .unseen_for("leader", false)
-            .expect("leader sees coder reply");
+        let front_delta = team
+            .unseen_for("front", false)
+            .expect("the front session sees the reply");
         assert!(
-            leader_delta.contains("[@coder] Done implementing"),
-            "{leader_delta}"
+            front_delta.contains("[@coder] Done implementing"),
+            "{front_delta}"
         );
     }
 
@@ -539,7 +527,9 @@ mod tests {
             "## Findings\n\n1. the delta clips\n2. this one is whole\n".into(),
             None,
         );
-        let full = team.unseen_for("leader", true).expect("leader sees it");
+        let full = team
+            .unseen_for("front", true)
+            .expect("the front session sees it");
         assert!(full.starts_with("Unread team messages:"), "{full}");
         assert!(
             full.contains("1. the delta clips\n  2. this one is whole"),
@@ -547,7 +537,7 @@ mod tests {
         );
         assert!(!full.contains("truncated"), "{full}");
 
-        let preview = team.unseen_for("leader", false).expect("preview exists");
+        let preview = team.unseen_for("front", false).expect("preview exists");
         assert!(preview.contains("Recent team messages"), "{preview}");
         assert_eq!(
             preview.lines().count(),
@@ -571,7 +561,7 @@ mod tests {
             None,
         );
 
-        let preview = team.unseen_for("leader", false).expect("preview exists");
+        let preview = team.unseen_for("front", false).expect("preview exists");
         assert!(
             preview.len() < DELTA_LIMIT_BYTES + 200,
             "{} bytes",
@@ -583,7 +573,7 @@ mod tests {
         );
         assert!(preview.contains("head 字字字"), "{preview}");
 
-        let full = team.unseen_for("leader", true).expect("unread exists");
+        let full = team.unseen_for("front", true).expect("unread exists");
         assert!(
             full.contains(&long),
             "whole under the unread budget: {full}"

@@ -105,10 +105,10 @@ pub struct Peer {
     /// The part this pi plays in a team, when it was given one.
     #[serde(default)]
     pub role: String,
-    /// Leader session id of the pi instance that owns this session.
-    /// Empty for legacy/standalone callers; equals `session` for an instance leader.
+    /// Whether the team spawned this session, rather than it being a chat the
+    /// person opened in another pi.
     #[serde(default)]
-    pub team: String,
+    pub teammate: bool,
     /// Whether the terminal last said this session has the person's attention.
     #[serde(default)]
     pub focused: bool,
@@ -124,7 +124,7 @@ impl Peer {
     /// True when this peer is the top-level session of an external `pi` instance
     /// rather than an internal teammate spawned inside another instance's Team.
     pub fn is_external_root(&self) -> bool {
-        self.team.is_empty() || self.team == self.session
+        !self.teammate
     }
 }
 
@@ -369,10 +369,9 @@ impl Services {
         self.remark(session, |peer| peer.role = role);
     }
 
-    /// Update the owning team (leader session id) for a bound session.
-    pub fn set_team(&self, session: &str, team: &str) {
-        let team = team.to_string();
-        self.remark(session, |peer| peer.team = team);
+    /// Update whether this bound session is one of its teammates.
+    pub fn set_teammate(&self, session: &str, teammate: bool) {
+        self.remark(session, |peer| peer.teammate = teammate);
     }
 
     /// Record whether the terminal says this session has the person's
@@ -485,7 +484,7 @@ impl Services {
         session: &str,
         ingress: Arc<Ingress>,
         role: Option<String>,
-        team: &str,
+        teammate: bool,
     ) {
         let sessions = self.places.get().map(|places| places.sessions.clone());
         let Some(sessions) = sessions else {
@@ -505,7 +504,7 @@ impl Services {
             workspace: ingress.root.clone(),
             started,
             role: role.unwrap_or_default(),
-            team: team.to_string(),
+            teammate,
             // Until the terminal says otherwise: a session that never reports
             // focus or receives human input is still reachable, never the master.
             focused: false,
@@ -1071,12 +1070,16 @@ mod tests {
             messages,
             queue.clone(),
         ));
-        services.bind("svc-s1", ingress.clone(), None, "svc-s1");
+        services.bind("svc-s1", ingress.clone(), None, false);
         let meta = dir.path().join("svc-s1.json");
         assert!(
             meta.exists(),
             "bind must leave a peer meta beside the socket"
         );
+        services.set_teammate("svc-s1", true);
+        let peer: Peer = serde_json::from_slice(&std::fs::read(&meta).unwrap()).unwrap();
+        assert!(peer.teammate, "membership reaches other pi processes");
+        assert!(!peer.is_external_root());
 
         let sock = dir.path().join("svc-s1.sock");
         let stream = UnixStream::connect(&sock).await.unwrap();

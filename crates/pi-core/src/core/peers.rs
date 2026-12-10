@@ -49,10 +49,8 @@ async fn team_snapshot(bridge: &Option<TeamBridge>, caller: Option<&str>) -> Opt
 
 /// A peer is external when it is neither a session of this team nor an internal
 /// teammate of another one.
-fn is_external_peer(peer: &services::Peer, local: &HashSet<&str>, team: Option<&str>) -> bool {
-    !local.contains(peer.session.as_str())
-        && team.is_none_or(|team| peer.team != team)
-        && peer.is_external_root()
+fn is_external_peer(peer: &services::Peer, local: &HashSet<&str>) -> bool {
+    !local.contains(peer.session.as_str()) && peer.is_external_root()
 }
 
 fn format_external_section(heading: String, peers: &[&services::Peer], now: u64) -> String {
@@ -71,9 +69,6 @@ fn format_team_section(snapshot: &TeamSnapshot) -> String {
             None => "pi".to_string(),
         };
         let mut tags = vec![member.state];
-        if member.is_leader {
-            tags.push("leader");
-        }
         if member.is_self {
             tags.push("this session");
         }
@@ -181,10 +176,9 @@ impl Tool for Peers {
             .as_ref()
             .map(|snap| snap.members.iter().map(|m| m.session.as_str()).collect())
             .unwrap_or_else(|| mine.iter().map(String::as_str).collect());
-        let my_team = team.as_ref().map(|snap| snap.team_id.as_str());
         let external: Vec<&services::Peer> = peers
             .iter()
-            .filter(|peer| is_external_peer(peer, &local_ids, my_team))
+            .filter(|peer| is_external_peer(peer, &local_ids))
             .collect();
 
         let mut sections = Vec::new();
@@ -243,7 +237,6 @@ impl super::Core {
             location_label(dir, trees)
         };
 
-        let leader_id = self.team_id();
         let mut rows = Vec::new();
         let mut local_ids = HashSet::with_capacity(self.sessions.len());
         for (i, session) in self.sessions.iter().enumerate() {
@@ -251,24 +244,15 @@ impl super::Core {
             let mark = if i == front { "*" } else { " " };
             let role = session.role();
             let label = peer_label(mark, role.as_deref(), session.id());
-            let mut state = self.session_state(session).to_string();
-            if session.id() == leader_id {
-                state.push_str(",leader");
-            }
+            let state = self.session_state(session).to_string();
             let known_repo = (i == front).then_some(my_repo.as_path());
             let where_at = location_for(session.root(), known_repo);
-            rows.push(Row::new([
-                label,
-                state.to_string(),
-                where_at,
-                session.id().to_string(),
-            ]));
+            rows.push(Row::new([label, state, where_at, session.id().to_string()]));
         }
 
-        let my_team = self.team_id();
         let mut other_workspaces = 0usize;
         for peer in &all_peers {
-            if !is_external_peer(peer, &local_ids, Some(my_team)) {
+            if !is_external_peer(peer, &local_ids) {
                 continue;
             }
             if worktree::main_root(&peer.workspace) != my_repo {
@@ -301,5 +285,31 @@ impl super::Core {
             )]));
         }
         Listing::of(rows)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn peer(session: &str, teammate: bool) -> services::Peer {
+        services::Peer {
+            session: session.into(),
+            workspace: std::path::PathBuf::from("/repo"),
+            started: 0,
+            role: String::new(),
+            teammate,
+            focused: false,
+            seen: 0,
+            waiting: false,
+        }
+    }
+
+    #[test]
+    fn another_pis_chats_are_external_but_its_teammates_are_not() {
+        let local = HashSet::from(["local"]);
+        assert!(is_external_peer(&peer("other-chat", false), &local));
+        assert!(!is_external_peer(&peer("other-teammate", true), &local));
+        assert!(!is_external_peer(&peer("local", false), &local));
     }
 }

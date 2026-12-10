@@ -65,6 +65,7 @@ fn header(at: &Location, tx: &Transaction, end: u64) -> Option<Record> {
             created: 0,
             spent: Default::default(),
             parent: None,
+            team: None,
             touched: 0,
             rounds: 0,
             prompt: String::new(),

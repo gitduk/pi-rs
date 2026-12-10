@@ -124,6 +124,7 @@ impl Index {
             created: start.created,
             spent: start.spent.unwrap_or_default(),
             parent: start.parent.clone(),
+            team: start.team.clone(),
             touched: start.created,
             rounds: 0,
             prompt: String::new(),

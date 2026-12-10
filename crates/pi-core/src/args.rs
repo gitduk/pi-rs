@@ -101,14 +101,13 @@ pub fn session_arg(root: &std::path::Path, id: Option<&str>) -> String {
     format!("{}={}", id.unwrap_or_default(), root.display())
 }
 
-/// The command line a restart starts pi with: in `sessions[front]`, on its
-/// session, every other session carried as a `--session`, then `flags`.
+/// The command line a restart starts pi with: in the first session's checkout,
+/// on its session, every other session carried as a `--session`, then `flags`.
 pub fn restart(
     sessions: &[(std::path::PathBuf, Option<String>)],
-    front: usize,
     flags: &[String],
 ) -> Vec<std::ffi::OsString> {
-    let (root, id) = &sessions[front];
+    let (root, id) = &sessions[0];
     let mut out = vec!["-C".into(), root.into()];
     if let Some(id) = id {
         out.extend(["--resume".into(), id.into()]);

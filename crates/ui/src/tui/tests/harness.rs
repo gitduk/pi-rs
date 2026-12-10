@@ -162,6 +162,9 @@ pub(super) fn surface(dir: &std::path::Path) -> crate::tui::Tui {
         naming: false,
         surface: crate::tui::WORDS,
         team: Default::default(),
+        team_root: dir.to_path_buf(),
+        team_claim: Default::default(),
+        team_epoch: Default::default(),
         direction: Default::default(),
     };
     crate::tui::Tui::on_test_screen(core)

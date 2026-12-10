@@ -5,7 +5,7 @@ use std::collections::HashSet;
 /// Who a message is addressed to.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Audience {
-    /// Unmentioned message: delivered to the default leader session.
+    /// Unmentioned message: delivered as a normal prompt to the session in front.
     Default,
     /// Explicitly addressed `@role` targets (deduplicated, in mention order).
     Roles(Vec<String>),
@@ -16,7 +16,7 @@ pub enum Audience {
 /// Result of parsing `@mentions` out of a submitted line.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ParsedLine {
-    /// No `@` routing applies; deliver as a normal prompt to the leader session.
+    /// No `@` routing applies; deliver as a normal prompt to the session in front.
     Default,
     /// Only `@role` mentions with no message body (summon / ensure ready).
     Summon(Vec<String>),

@@ -87,9 +87,21 @@ pub(super) struct Metadata {
     pub created: u64,
     pub spent: llm::Totals,
     pub parent: Option<String>,
+    // The team this session is a teammate of, by the team's own id rather than
+    // any session's: the teammate outlives the chat it was started from.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub team: Option<String>,
     pub touched: u64,
     pub rounds: usize,
     pub prompt: String,
+}
+
+impl Metadata {
+    /// Whether resume lists and sweeps leave this session out: a child
+    /// transcript, or a teammate the team keeps for itself.
+    pub(super) fn unlisted(&self) -> bool {
+        self.parent.is_some() || self.team.is_some()
+    }
 }
 
 /// Derived in memory, never appended as a snapshot.
@@ -380,6 +392,7 @@ pub(super) fn write(
     header: Header<'_>,
     session: &Session,
     parent: Option<&str>,
+    team: Option<&str>,
 ) -> Result<()> {
     let entries = session.entries();
     let previous = tx.state.entries;
@@ -418,6 +431,7 @@ pub(super) fn write(
         created,
         spent: header.spent,
         parent: parent.map(str::to_owned),
+        team: team.map(str::to_owned),
         touched: entries.last().map_or(created, Entry::at),
         rounds: entries
             .iter()
@@ -457,6 +471,7 @@ pub fn read(at: &Location) -> Result<Stored> {
         created: metadata.created,
         title: metadata.title,
         role: metadata.role,
+        team: metadata.team,
         spent: metadata.spent,
         session,
     })

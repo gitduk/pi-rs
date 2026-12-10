@@ -18,6 +18,6 @@ Multiple `pi` sessions collaborate across tabs or separate terminals through one
 ## Coordination discipline (for models)
 
 1. **One team, one conversation**: you have no way to message a member privately — no `tell`. Your closing text *is* your message to the team, and every member (and the person) reads it. Say what you did or found there, once.
-2. **Leader vs teammates**: The leader session coordinates task breakdown, reviews, and escalates ambiguous requirements to the user via `ask`. Teammates stay within their assigned scope / worktree rather than editing sibling files unasked.
+2. **The person leads**: whoever is typing coordinates task breakdown, reviews, and asks themselves through `ask`. Teammates stay within their assigned scope / worktree rather than editing sibling files unasked. No session owns the team: the feed and its members belong to the repository's main checkout, shared by every worktree, so `/new` opens a fresh chat in the same one and `/new team` starts the team over.
 3. **Who runs next** is not yours to decide: the person names someone with `@role`, or the team's director picks the next member when a turn settles. If work should go to a teammate, say so in the team ("@reviewer, these numbers need checking") and end your turn — do not wait for an answer you cannot solicit.
 4. **No echo**: never restate a message that is already in the team, and never answer "got it", "thanks" or "understood". If a message says `No reply needed`, absorb it and end quietly.

@@ -118,7 +118,6 @@ fn carry_command(stopped: bool) {
         background::hand_over(&path, &table.carried(root)).unwrap();
         Ok(Ended::Restart(core::Restart {
             sessions: vec![(root.to_path_buf(), None)],
-            front: 0,
             flags: Vec::new(),
         }))
     })

@@ -684,6 +684,9 @@ max_output_tokens = 2048
             naming: false,
             surface: &[],
             team: Default::default(),
+            team_root: root.to_path_buf(),
+            team_claim: Default::default(),
+            team_epoch: Default::default(),
             direction: Default::default(),
         };
         core.try_reload().unwrap();

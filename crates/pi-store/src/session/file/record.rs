@@ -268,6 +268,8 @@ pub(in crate::session) struct Start {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub parent: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub team: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub spent: Option<llm::Totals>,
 }
 
@@ -453,6 +455,7 @@ impl Start {
             title: metadata.title.clone(),
             role: metadata.role.clone(),
             parent: metadata.parent.clone(),
+            team: metadata.team.clone(),
             spent: (metadata.spent != llm::Totals::default()).then_some(metadata.spent),
         }
     }

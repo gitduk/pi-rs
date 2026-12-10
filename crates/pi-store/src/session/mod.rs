@@ -36,6 +36,9 @@ pub struct Stored {
     /// The part this pi played in a team, so a resume keeps its name.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub role: Option<String>,
+    /// The repository team this session belongs to, when it is a teammate.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub team: Option<String>,
     /// What the session has cost so far; absent in a file older than it.
     #[serde(default)]
     pub spent: llm::Totals,
@@ -198,6 +201,8 @@ const TRANSCRIPT: &str = file::FILE;
 const LOCK: &str = ".lock";
 const BACKGROUND: &str = "background.json";
 const HISTORY: &str = "history";
+const TEAM: &str = "team.json";
+const TEAM_LOCK: &str = ".team.lock";
 
 /// One session held by this process; the system lets go if pi dies.
 pub struct Claim {
@@ -208,6 +213,20 @@ pub struct Claim {
 impl Drop for Claim {
     fn drop(&mut self) {
         discard_unsaved(&self.dir);
+    }
+}
+
+// Open and try to hold `path`; `None` when another process holds it.
+fn try_lock_file(path: &Path) -> Result<Option<std::fs::File>> {
+    let file = std::fs::OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .open(path)?;
+    match file.try_lock() {
+        Ok(()) => Ok(Some(file)),
+        Err(std::fs::TryLockError::WouldBlock) => Ok(None),
+        Err(std::fs::TryLockError::Error(e)) => Err(e.into()),
     }
 }
 
@@ -225,18 +244,11 @@ fn claim_dir(dir: PathBuf, id: &str) -> Result<Claim> {
     } else {
         made?;
     }
-    let file = std::fs::OpenOptions::new()
-        .create(true)
-        .truncate(false)
-        .write(true)
-        .open(dir.join(LOCK))?;
-    match file.try_lock() {
-        Ok(()) => Ok(Claim { _file: file, dir }),
-        Err(std::fs::TryLockError::WouldBlock) => {
-            anyhow::bail!("session {id} is already open, in this pi or another")
-        }
-        Err(std::fs::TryLockError::Error(e)) => Err(e.into()),
-    }
+    let file = match try_lock_file(&dir.join(LOCK))? {
+        Some(file) => file,
+        None => anyhow::bail!("session {id} is already open, in this pi or another"),
+    };
+    Ok(Claim { _file: file, dir })
 }
 
 /// A session directory never saved to leaves nothing behind: its lock goes,
@@ -291,6 +303,25 @@ impl Store {
     /// The directory holding this session and its diagnostic files.
     pub fn session_dir(&self, workspace: &Path, id: &str) -> PathBuf {
         self.dir_of(workspace).join(tool::state::file_stem(id))
+    }
+
+    /// The workspace's one team feed, beside the sessions it belongs to.
+    pub fn team_path(&self, workspace: &Path) -> PathBuf {
+        self.dir_of(workspace).join(TEAM)
+    }
+
+    /// The repository team's id: its main checkout's name, so the team
+    /// outlives every session that speaks in it — `/new` included.
+    pub fn team_id(&self, workspace: &Path) -> String {
+        key_of(workspace)
+    }
+
+    /// Hold this repository's team for this process. `None` when another pi
+    /// already holds it: one team has one writer.
+    pub fn claim_team(&self, workspace: &Path) -> Result<Option<std::fs::File>> {
+        let bucket = self.dir_of(workspace);
+        std::fs::create_dir_all(&bucket)?;
+        try_lock_file(&bucket.join(TEAM_LOCK))
     }
 
     /// What this session's row last showed, if anything ever did.
@@ -420,7 +451,7 @@ impl Store {
                 let Some(metadata) = state.metadata else {
                     continue;
                 };
-                if metadata.parent.is_some() {
+                if metadata.unlisted() {
                     continue;
                 }
                 self.move_family(&source, workspace)?;
@@ -448,22 +479,23 @@ impl Store {
         session: &Session,
         extra: impl FnOnce(&mut Transaction, &Location) -> Result<()>,
     ) -> Result<Location> {
-        self.save_with_parent(workspace, header, session, None, extra)
+        self.save_with_team(workspace, header, session, None, extra)
     }
 
     /// Conversation and request state become visible in the same commit; a
-    /// `parent` records the session as a child, which resume lists leave out.
-    pub fn save_with_parent(
+    /// `team` records the session as the repository team's teammate, which
+    /// resume lists leave out.
+    pub fn save_with_team(
         &self,
         workspace: &Path,
         header: Header<'_>,
         session: &Session,
-        parent: Option<&str>,
+        team: Option<&str>,
         extra: impl FnOnce(&mut Transaction, &Location) -> Result<()>,
     ) -> Result<Location> {
         let at = self.path_of(workspace, header.id);
         file::update(&at, |tx| {
-            file::write(tx, &at, workspace, header, session, parent)?;
+            file::write(tx, &at, workspace, header, session, None, team)?;
             extra(tx, &at)
         })?;
         self.changed();
@@ -510,6 +542,7 @@ impl Store {
                 },
                 session,
                 Some(parent),
+                None,
             )
         })
     }
@@ -520,7 +553,7 @@ impl Store {
             .filter_map(|at| {
                 let (state, _) = file::tail(&at).ok()??;
                 let metadata = state.metadata?;
-                if metadata.parent.is_some() {
+                if metadata.unlisted() {
                     return None;
                 }
                 Some(Progress {
@@ -596,7 +629,7 @@ impl Store {
             let Some(metadata) = state.metadata else {
                 continue;
             };
-            if metadata.parent.is_none()
+            if !metadata.unlisted()
                 && eligible(state.session.as_str(), &metadata)
                 && !held(&at.artifacts())
                 && now().saturating_sub(metadata.touched) >= keep.as_secs()
@@ -616,7 +649,7 @@ impl Store {
             let Some(metadata) = state.metadata else {
                 continue;
             };
-            if metadata.parent.is_none()
+            if !metadata.unlisted()
                 && Path::new(&metadata.workspace).starts_with(root)
                 && self
                     .remove(Path::new(&metadata.workspace), state.session.as_str())
@@ -634,7 +667,7 @@ impl Store {
             .filter_map(|at| {
                 let (state, end) = file::tail(&at).ok()??;
                 let metadata = state.metadata?;
-                if metadata.parent.is_some() || metadata.workspace != workspace.to_string_lossy() {
+                if metadata.unlisted() || metadata.workspace != workspace.to_string_lossy() {
                     return None;
                 }
                 Some(ResumeChoice {
@@ -678,6 +711,47 @@ mod tests {
         drop(held);
         let dir = store.session_dir(ws, "a");
         assert!(!dir.exists());
+    }
+
+    // One workspace, one team, one writer: the second pi to reach for it holds
+    // nothing and writes nothing over the first one's feed.
+    #[test]
+    fn a_workspace_team_has_one_writer() {
+        let tmp = tempfile::tempdir().unwrap();
+        let store = super::Store::new(tmp.path().join("s"));
+        let ws = std::path::Path::new("/w");
+        let held = store.claim_team(ws).unwrap().expect("first claim");
+        assert!(store.claim_team(ws).unwrap().is_none(), "second refused");
+        drop(held);
+        assert!(
+            store.claim_team(ws).unwrap().is_some(),
+            "let go, taken again"
+        );
+        assert_eq!(store.team_path(ws), store.dir_of(ws).join("team.json"));
+        assert_eq!(store.team_id(ws), super::key_of(ws));
+    }
+
+    #[test]
+    fn a_teammates_team_survives_the_transcript_round_trip() {
+        let tmp = tempfile::tempdir().unwrap();
+        let store = super::Store::new(tmp.path().join("s"));
+        let ws = std::path::Path::new("/w");
+        let session = Session::default();
+        let at = store
+            .save_with_team(
+                ws,
+                header("member", "m", None, 1),
+                &session,
+                Some("repo-team"),
+                |_, _| Ok(()),
+            )
+            .unwrap();
+        let stored = Store::read(&at).unwrap();
+        assert_eq!(stored.team.as_deref(), Some("repo-team"));
+        assert!(
+            store.choices(ws).is_empty(),
+            "a teammate is not a resume choice"
+        );
     }
 
     // The workspace's directory goes with the last session in it that was

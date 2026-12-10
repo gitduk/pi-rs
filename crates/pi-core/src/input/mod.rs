@@ -73,6 +73,8 @@ pub enum Builtin {
     // `/new` and whatever else the surface asks it by are one variant: a fresh
     // session, old one kept on disk, screen rebuilt empty — however expressed.
     New,
+    // `/new team`: the repository's team starts over — feed, roster and file.
+    NewTeam,
     // Leave now — `/exit`, `/quit`, or the surface's own way of asking — one
     // intent, so none can answer differently.
     Quit,
@@ -138,7 +140,7 @@ impl Intent {
             Intent::Builtin(Builtin::Mv(_)) => {
                 Fate::Refused("/mv would move the tree this run is working in — stop the run first")
             }
-            Intent::Builtin(Builtin::New) => Fate::Refused(
+            Intent::Builtin(Builtin::New | Builtin::NewTeam) => Fate::Refused(
                 "/new would replace the transcript this run is writing — stop the run first",
             ),
             Intent::Builtin(Builtin::Compact(_)) => Fate::Refused(

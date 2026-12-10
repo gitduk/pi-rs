@@ -51,10 +51,10 @@ use pi_store::session::Store;
 use pi_store::settings::Settings;
 
 /// What the next pi is started with: every session as `(root, filed session)`
-/// in order, `front` in front, with the flags in force now (`/effort` moves one).
+/// in order, the first in front, with the flags in force now (`/effort` moves
+/// one).
 pub struct Restart {
     pub sessions: Vec<(std::path::PathBuf, Option<String>)>,
-    pub front: usize,
     pub flags: Vec<String>,
 }
 
@@ -108,6 +108,15 @@ pub struct Core {
     pub surface: &'static [Command],
     /// Shared group-chat team timeline and incremental member context cursors.
     pub team: team::Team,
+    /// The repository's main checkout, fixed where the process started: a
+    /// session may move between worktrees without the team moving with it.
+    pub team_root: std::path::PathBuf,
+    /// The repository's team held for this process, taken on its first write.
+    /// `None` until then, and while another pi holds it.
+    pub team_claim: std::sync::Arc<std::sync::Mutex<Option<std::fs::File>>>,
+    /// Bumped when the feed is replaced or cleared, so a queued write of an
+    /// older snapshot cannot overwrite what replaced it.
+    pub team_epoch: std::sync::Arc<std::sync::atomic::AtomicU64>,
     /// The team director: where a pick reports, and how far its chain of
     /// wakes has run.
     pub direction: director::Direction,
@@ -280,17 +289,21 @@ impl Core {
     /// Serve each session's services from `services`, which the surface armed;
     /// sessions already open bind their sessions' sockets from their inputs.
     pub fn enable_services(&mut self, services: std::sync::Arc<crate::driver::services::Services>) {
-        let team = self.team_id();
         for session in self.sessions.iter() {
             if let Some(ingress) = session.ingress() {
-                services.bind(session.id(), ingress, session.role(), team);
+                services.bind(
+                    session.id(),
+                    ingress,
+                    session.role(),
+                    session.is_team_child(),
+                );
             }
         }
         self.services = Some(services);
     }
 
-    pub(super) fn team_id(&self) -> &str {
-        self.sessions.all()[0].id()
+    pub(super) fn team_id(&self) -> String {
+        self.store.team_id(&self.team_root)
     }
 
     pub(super) fn arm_host(&self) -> session::ArmHost {
@@ -298,17 +311,15 @@ impl Core {
             executions: self.executions.clone(),
             services: self.services.clone(),
             team: self.runtime.team_bridge(),
-            team_id: Some(self.team_id().to_string()),
         }
     }
 
-    pub(super) fn sync_service_teams(&self) {
+    pub(super) fn sync_service_teammates(&self) {
         let Some(services) = &self.services else {
             return;
         };
-        let team = self.team_id();
         for session in self.sessions.iter() {
-            services.set_team(session.id(), team);
+            services.set_teammate(session.id(), session.is_team_child());
         }
     }
 
@@ -330,15 +341,16 @@ impl Core {
     }
 
     fn team_path(&self) -> std::path::PathBuf {
-        let leader = &self.sessions.all()[0];
-        self.store
-            .session_dir(leader.root(), leader.id())
-            .join("team.json")
+        self.store.team_path(&self.team_root)
     }
 
     pub fn load_team(&mut self) {
         match team::Team::load(&self.team_path()) {
-            Ok(loaded) => self.team.replace_with(loaded),
+            Ok(loaded) => {
+                self.team.replace_with(loaded);
+                self.team_epoch
+                    .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            }
             Err(why) => {
                 tracing::warn!(target: "pi::team", error = %why, "team file unreadable");
                 // A resumed team may hold nothing yet; only a feed already in
@@ -357,41 +369,21 @@ impl Core {
     }
 
     fn prepare_team_save(&mut self) {
-        let leader_id = self.team_id().to_string();
-        let member_count = self.sessions.len();
-        for idx in 1..member_count {
+        let team_id = self.team_id();
+        for idx in 0..self.sessions.len() {
             let role = self.sessions[idx].role();
             if role.is_some() || self.sessions[idx].is_team_child() {
                 let id = self.sessions[idx].id().to_string();
                 let root = self.sessions[idx].root().to_path_buf();
-                self.sessions
-                    .at_mut(idx)
-                    .set_parent(Some(leader_id.clone()));
+                self.sessions.at_mut(idx).set_team(Some(team_id.clone()));
                 self.team.upsert_member(&id, role, root);
             }
         }
-        if self.has_team()
-            && let Some(first_prompt) = self.team.first_user_prompt()
-        {
-            let clipped = pi_store::text::clip(
-                &pi_store::text::collapsed(first_prompt),
-                pi_store::session::RESUME_WIDTH,
-            );
-            if !clipped.is_empty() {
-                self.sessions.at_mut(0).set_title_if_empty(clipped);
-            }
-        }
-    }
-
-    fn has_team(&self) -> bool {
-        self.team.has_team_activity() || self.sessions.len() > 1
+        self.sync_service_teammates();
     }
 
     pub fn save_team_behind(&mut self) {
         self.prepare_team_save();
-        if self.naming && self.has_team() {
-            self.save_session_behind(0);
-        }
         let write = self.team_write();
         crate::core::saves::behind(move || {
             let _ = write();
@@ -400,20 +392,45 @@ impl Core {
 
     pub fn save_team(&mut self) {
         self.prepare_team_save();
-        if self.naming && self.has_team() {
-            let _ = self.save_session(0);
-        }
         // The write reports its own failure into `/status`.
         let _ = crate::core::saves::now(self.team_write());
     }
 
-    /// The team file's write, recording its failure on the thread that runs it.
+    /// The team file's write, recording its failure on the thread that runs it;
+    /// a team with nothing in it leaves no file to be mistaken for a team.
     fn team_write(&self) -> impl FnOnce() -> std::io::Result<()> + Send + 'static {
         let path = self.team_path();
         let snapshot = self.team.clone();
         let unsaved = self.team.unsaved_cell();
+        let store = self.store.clone();
+        let root = self.team_root.clone();
+        let claim = self.team_claim.clone();
+        let epoch = std::sync::Arc::clone(&self.team_epoch);
+        let mine = epoch.load(std::sync::atomic::Ordering::Relaxed);
         move || {
-            let saved = snapshot.save(&path);
+            // Superseded while this write waited: the feed was replaced or
+            // cleared, and the older snapshot must not come back over it.
+            if epoch.load(std::sync::atomic::Ordering::Relaxed) != mine {
+                return Ok(());
+            }
+            if snapshot.entries().is_empty() && snapshot.members().is_empty() {
+                return Ok(());
+            }
+            let mut held = claim
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if held.is_none() {
+                *held = store.claim_team(&root).map_err(std::io::Error::other)?;
+            }
+            let saved = if held.is_some() {
+                snapshot.save(&path)
+            } else {
+                // Said where a failed save is said, since nothing is written.
+                Err(std::io::Error::new(
+                    std::io::ErrorKind::WouldBlock,
+                    "this repository's team is open in another pi — read-only here",
+                ))
+            };
             if let Err(e) = &saved {
                 tracing::warn!(target: "pi::session", path = %path.display(), error = %e, "team not saved");
             }
@@ -425,39 +442,15 @@ impl Core {
         }
     }
 
-    fn close_team_teammates(&mut self) {
-        let teammates: Vec<(usize, u64)> = self
-            .sessions
-            .all()
-            .iter()
-            .enumerate()
-            .skip(1)
-            .filter(|(_, s)| s.is_team_child())
-            .map(|(idx, s)| (idx, s.token()))
-            .collect();
-        for (idx, _) in teammates.iter().rev() {
-            if self.naming {
-                let _ = self.save_session(*idx);
-            }
-        }
-        for (_, token) in teammates {
-            if let Some(pos) = self.position_of(token) {
-                self.sessions.at_mut(pos).cancel();
-            }
-            let _ = self.take_session(token);
-        }
-    }
-
     fn reopen_team_members(&mut self) {
         let members = self.team.members().to_vec();
         if members.is_empty() {
             return;
         }
-        let leader_id = self.team_id().to_string();
+        let team_id = self.team_id();
         let was_front = self.sessions.ahead().token();
         for member in members {
-            if member.session == leader_id || self.sessions.iter().any(|s| s.id() == member.session)
-            {
+            if self.sessions.iter().any(|s| s.id() == member.session) {
                 continue;
             }
             let who = member
@@ -495,7 +488,7 @@ impl Core {
                 continue;
             }
             let role = member.role.clone().or_else(|| self.session().role());
-            self.session_mut().set_parent(Some(leader_id.clone()));
+            self.session_mut().set_team(Some(team_id.clone()));
             if self.session().role() != role {
                 self.grant_role(role);
             }
@@ -506,7 +499,7 @@ impl Core {
         if let Some(pos) = self.sessions.position_of(was_front) {
             self.sessions.show(pos);
         }
-        self.sync_service_teams();
+        self.sync_service_teammates();
     }
 
     /// The checkout in front. Always one: `Sessions` keeps a session in front even
@@ -560,18 +553,16 @@ impl Core {
                 )
             })
             .collect();
-        let front = self.sessions.front();
         let mut flags = self.pinned.args();
-        if sessions[front].1.is_none()
-            && let Some(role) = self.session().role()
+        // The chat in front is where the person was typing, not what they come
+        // back to: the team belongs to the repository, so the first session is
+        // the one the next pi opens on.
+        if sessions[0].1.is_none()
+            && let Some(role) = self.sessions.all()[0].role()
         {
             flags.push(format!("--role={role}"));
         }
-        Some(Restart {
-            sessions,
-            front,
-            flags,
-        })
+        Some(Restart { sessions, flags })
     }
 
     /// Leave each saved session's executions beside its transcript, for the pi that
@@ -682,6 +673,10 @@ impl Core {
             Builtin::Mcp(arg) => self.mcp().command(&arg),
             Builtin::New => match self.new_session() {
                 Ok(()) => Step::Swap(String::new()),
+                Err(why) => Step::Notice(why),
+            },
+            Builtin::NewTeam => match self.new_team() {
+                Ok(said) => Step::Swap(said),
                 Err(why) => Step::Notice(why),
             },
             Builtin::Resume(name) if name.is_empty() => {
@@ -1200,14 +1195,12 @@ impl Core {
         let members = self
             .sessions
             .iter()
-            .enumerate()
-            .map(|(idx, session)| team::TeamMemberSnapshot {
+            .map(|session| team::TeamMemberSnapshot {
                 session: session.id().to_string(),
                 role: session.role(),
                 workspace: session.root().to_path_buf(),
                 state: self.session_state(session),
                 is_self: session.id() == caller_session,
-                is_leader: idx == 0,
             })
             .collect();
         let presets = self
@@ -1227,7 +1220,7 @@ impl Core {
             })
             .collect();
         team::TeamSnapshot {
-            team_id: self.team_id().to_string(),
+            team_id: self.team_id(),
             members,
             presets,
         }
@@ -1523,7 +1516,7 @@ impl Core {
             }
             _ => "You are next in the team chat.".to_string(),
         };
-        let source = self.team_id().to_string();
+        let source = self.team_id();
         let wire = wake_wire(&target, &source, "director", &note);
         self.enqueue_peer_wire(at, token, &target, wire)
             .map(|_| ())
@@ -2292,6 +2285,9 @@ mod tests {
             naming: false,
             surface: &[],
             team: Default::default(),
+            team_root: root.to_path_buf(),
+            team_claim: Default::default(),
+            team_epoch: Default::default(),
             direction: Default::default(),
         }
     }
@@ -2642,9 +2638,11 @@ output_per_mtok = 5.0
     }
 
     #[test]
-    fn separate_pi_instances_in_same_workspace_use_independent_team_files() {
+    fn the_team_belongs_to_the_workspace_whichever_session_opens_it() {
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path().canonicalize().unwrap();
+        let other = dir.path().join("other");
+        std::fs::create_dir_all(&other).unwrap();
         let transport = std::sync::Arc::new(Recording::default());
 
         let mut first = a_repl(&root, transport.clone(), "model-a");
@@ -2657,14 +2655,71 @@ output_per_mtok = 5.0
         );
         first.save_team();
 
-        let mut second = a_repl(&root, transport, "model-a");
+        // Another session, even `/new`, reads the workspace's one feed back.
+        let mut second = a_repl(&root, transport.clone(), "model-a");
         second.builtin(Builtin::New);
+        second.load_team();
+        assert_eq!(second.team.entries().len(), 1, "one feed per repository");
+        assert_eq!(first.team_path(), second.team_path());
+
+        let mut elsewhere = a_repl(&other, transport, "model-a");
+        elsewhere.load_team();
+        assert!(
+            elsewhere.team.entries().is_empty(),
+            "another checkout's sessions are not this team"
+        );
+        assert_ne!(first.team_path(), elsewhere.team_path());
+    }
+
+    #[test]
+    fn a_new_team_starts_the_feed_roster_and_file_over() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let transport = std::sync::Arc::new(Recording::default());
+        let mut first = a_repl(&root, transport.clone(), "model-a");
+        first.team.push(
+            super::team::TeamSender::User,
+            None,
+            super::team::TeamKind::Message,
+            "start".into(),
+            None,
+        );
+        first.save_team();
+        assert!(first.team_path().exists());
+
+        first.builtin(Builtin::NewTeam);
+        assert!(
+            first.team.entries().is_empty() && first.team.members().is_empty(),
+            "the feed and roster start empty"
+        );
+        assert!(!first.team_path().exists(), "no team file left to reload");
+
+        let mut second = a_repl(&root, transport, "model-a");
         second.load_team();
         assert!(
             second.team.entries().is_empty(),
-            "fresh pi session must not load another pi session's team"
+            "the reset survives the next open"
         );
-        assert_ne!(first.team_path(), second.team_path());
+    }
+
+    #[test]
+    fn worktrees_share_the_main_checkouts_team_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let worktree = dir.path().join("worktree");
+        std::fs::create_dir_all(root.join(".git")).unwrap();
+        std::fs::create_dir_all(&worktree).unwrap();
+        std::fs::write(
+            worktree.join(".git"),
+            format!("gitdir: {}/.git/worktrees/worktree\n", root.display()),
+        )
+        .unwrap();
+
+        let store = pi_store::session::Store::new(root.join("state"));
+        let main = super::worktree::main_root(&worktree);
+        assert_eq!(main, root);
+        assert_eq!(store.team_path(&main), store.team_path(&root));
+        assert_eq!(store.team_id(&main), store.team_id(&root));
     }
 
     #[test]
@@ -2695,7 +2750,7 @@ output_per_mtok = 5.0
     }
 
     #[test]
-    fn resuming_team_with_empty_leader_restores_team_feed_and_teammate_sessions() {
+    fn a_workspace_team_comes_back_whichever_session_opens_it() {
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path().canonicalize().unwrap();
         for name in ["qa", "coder"] {
@@ -2709,19 +2764,20 @@ output_per_mtok = 5.0
         }
         let transport = std::sync::Arc::new(Recording::default());
         let drivers = crate::driver::Drivers::default();
-        let leader_id = {
+        let (team_id, member_id) = {
             let mut first = a_repl(&root, transport.clone(), "model-a");
             first.naming = true;
             first.enable_background(drivers.background());
             first.builtin(Builtin::New);
             let _ = first.reload();
-            let leader_id = first.team_id().to_string();
+            let team_id = first.team_id();
             let crate::input::Step::Route(plan) = first.dispatch(Intent::Prompt(
                 "我们来玩成语接龙，@qa 先，@coder 第二，我最后".into(),
             )) else {
                 panic!("expected routed plan");
             };
             assert_eq!(plan.local.len(), 2);
+            let member_id = plan.local[0].session_id.clone();
             let qa_pos = first.position_of(plan.local[0].token).unwrap();
             let qa_tools = &first.sessions[qa_pos].agent().brief.registry;
             assert!(
@@ -2750,30 +2806,97 @@ output_per_mtok = 5.0
             first.save_team();
 
             let choices = first.store.choices(&root);
-            assert_eq!(
-                choices.len(),
-                1,
-                "only the leader session belongs in resume choices"
+            assert!(
+                choices.is_empty(),
+                "a teammate is not a chat you resume by itself"
             );
-            assert_eq!(choices[0].id, leader_id);
-            assert_eq!(
-                choices[0].title.as_deref(),
-                Some("我们来玩成语接龙，@qa 先，@coder 第二，我最后")
-            );
-            leader_id
+            (team_id, member_id)
         };
 
-        let mut resumed = a_repl(&root, transport, "model-a");
-        resumed.resume(&leader_id).expect("resume team leader");
+        // No `--resume` needed: the repository's team is what a session opens on.
+        let mut resumed = a_repl(&root, transport.clone(), "model-a");
+        resumed.load_team();
         assert!(resumed.team.has_team_activity());
-        assert_eq!(resumed.sessions.len(), 3, "leader + @qa + @coder reopened");
-        assert_eq!(resumed.sessions.front(), 0);
+        assert_eq!(resumed.sessions.len(), 3, "the feed reopens @qa and @coder");
+        assert_eq!(resumed.team_id(), team_id);
         assert!(
             resumed
                 .team
                 .entries()
                 .iter()
                 .any(|e| e.target.as_deref() == Some("@qa, @coder"))
+        );
+        drop(resumed);
+
+        let mut explicit = a_repl(&root, transport, "model-a");
+        explicit.resume(&member_id).expect("resume the teammate");
+        assert!(
+            explicit.session().is_team_child(),
+            "resume keeps membership"
+        );
+        explicit.load_team();
+        assert_eq!(
+            explicit.sessions.len(),
+            2,
+            "the teammate and the rest of the team reopen"
+        );
+    }
+
+    #[test]
+    fn closing_a_teammate_ends_its_part_in_the_team() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        for name in ["qa", "coder"] {
+            preset(
+                &root,
+                name,
+                &format!(
+                    "---
+name: {name}
+description: {name} helper
+tools: [read, grep, glob, bash]
+---
+You are @{name}.
+"
+                ),
+            );
+        }
+        let transport = std::sync::Arc::new(Recording::default());
+        let drivers = crate::driver::Drivers::default();
+        {
+            let mut first = a_repl(&root, transport.clone(), "model-a");
+            first.naming = true;
+            first.enable_background(drivers.background());
+            first.builtin(Builtin::New);
+            let _ = first.reload();
+            let crate::input::Step::Route(plan) = first.dispatch(Intent::Prompt(
+                "我们来玩成语接龙，@qa 先，@coder 第二，我最后".into(),
+            )) else {
+                panic!("expected routed plan");
+            };
+            assert_eq!(plan.local.len(), 2);
+            let qa = first.position_of(plan.local[0].token).unwrap();
+            first.sessions.show(qa);
+            first.close_session().expect("close @qa");
+            assert!(
+                !first
+                    .team
+                    .members()
+                    .iter()
+                    .any(|m| m.role.as_deref() == Some("qa")),
+                "@qa left the team"
+            );
+        }
+
+        let mut resumed = a_repl(&root, transport, "model-a");
+        resumed.load_team();
+        assert_eq!(resumed.sessions.len(), 2, "only @coder comes back");
+        assert!(
+            resumed
+                .team
+                .members()
+                .iter()
+                .all(|m| m.role.as_deref() != Some("qa"))
         );
     }
 }

@@ -7,7 +7,23 @@ session store or the tool script protocol changed shape.
 
 Releases before 3.0.0 are recorded in the commit history, not here.
 
-## Unreleased
+## 3.2.0 - 2026-12-09
+
+### Breaking
+
+- **The team belongs to the repository, not to a session or worktree.** Its
+  feed is one file under the main checkout's workspace bucket,
+  `<store>/<main-workspace>/team.json`, and a teammate is recorded by that
+  team's id rather than by the leader session that spawned it. Opening any
+  session in the main checkout or a linked worktree — bare `pi`, `pi -c`,
+  `pi --resume <id>`, a restart — reads the same feed and reopens the same
+  members; `/new` opens a fresh chat inside the team instead of a new one, and
+  `/new team` starts the team over — the feed and roster clear and the team
+  file goes, so the next open starts empty. A
+  `team.json` left in an old session directory is ignored, not migrated.
+- Closing a teammate's session ends its part in the team: it is no longer a
+  member, and it comes back as a plain chat rather than being reopened with the
+  team. A restart now opens on the first session, not the one in front.
 
 ### Added
 
@@ -32,9 +48,9 @@ Releases before 3.0.0 are recorded in the commit history, not here.
   `reply_to` chains pause past 6 consecutive auto-handoffs, cross-member `ask`
   prompts surface inline with `@role` ownership labels, agent presets support
   `workspace: shared | worktree`, `/session stop @role` stops a single member,
-  and each leader session persists its own `team.json` (plus teammate roster,
-  grouping child teammates under the leader session so `-c` / `/resume` restores
-  the full team conversation and teammates).
+  and the workspace's `team.json` keeps the feed and the teammate roster, so
+  any session opened in the checkout — `-c` / `/resume` included — restores the
+  full team conversation and its teammates.
 - Team vs. cross-process peer isolation: `@role`, `@all`, `/tell all`,
   `/tell @role`, and `/role` stay strictly scoped to the current `pi` instance's
   team; cross-process `tell` / `/tell` and `peers` / `/peers` separate in-team
@@ -69,6 +85,10 @@ Releases before 3.0.0 are recorded in the commit history, not here.
 
 ### Changed
 
+- There is no leader session: whoever is typing leads, and the `leader` tag is
+  gone from `/peers` and from what the `peers` tool reports. The team feed being
+  one per repository, a second `pi` in any of its worktrees reads it read-only
+  while the first holds it, and says so where a failed save is said.
 - A team member's wake summary keeps more of what was said: the summary is
   bounded by bytes alone now — 8 KB in whole (was 3 KB), with no per-message
   column clip (was 400) — and what does not fit says so, pointing at the new
