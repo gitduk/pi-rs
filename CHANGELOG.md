@@ -17,10 +17,10 @@ Releases before 3.0.0 are recorded in the commit history, not here.
   team's id rather than by the leader session that spawned it. Opening any
   session in the main checkout or a linked worktree — bare `pi`, `pi -c`,
   `pi --resume <id>`, a restart — reads the same feed and reopens the same
-  members; `/new` opens a fresh chat inside the team instead of a new one, and
-  `/new team` starts the team over — the feed and roster clear and the team
-  file goes, so the next open starts empty. A
-  `team.json` left in an old session directory is ignored, not migrated.
+  members; `/new` starts the team over — a fresh chat on a fresh team, so the
+  feed and roster clear and the team file goes, and the next open starts
+  empty. A `team.json` left in an old session directory is ignored, not
+  migrated.
 - Closing a teammate's session ends its part in the team: it is no longer a
   member, and it comes back as a plain chat rather than being reopened with the
   team. A restart now opens on the first session, not the one in front.

@@ -2,7 +2,7 @@
 
 | Input                              | Does                                          |
 | ---------------------------------- | --------------------------------------------- |
-| `/new`, `/resume [id]`, `/title`   | start, switch, name a session; an untitled one is titled from its first question; the team belongs to the repository, so `/new` leaves it running; `/new team` starts it over |
+| `/new`, `/resume [id]`, `/title`   | start, switch, name a session; an untitled one is titled from its first question; `/new` also starts this repository's team over, since a new session is a new team |
 | `/rewind <said>`, `esc esc`        | go back to something you said                 |
 | `/model [name]`                    | list the models, or move the session to one   |
 | `/model refresh`                   | refresh model lists from providers           |

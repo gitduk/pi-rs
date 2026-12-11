@@ -1317,18 +1317,24 @@ impl Core {
             format!("still on this session — {}", super::not_saved(&why))
         })
     }
-    /// `/new`: leave the session in front for a fresh one, refused when the
-    /// one being left cannot be saved.
-    pub(super) fn new_session(&mut self) -> Result<(), String> {
+    /// `/new`: leave the session in front for a fresh one on a fresh team,
+    /// refused when the one being left cannot be saved.
+    pub(super) fn new_session(&mut self) -> Result<String, String> {
         self.leave("new")?;
+        let said = self.clear_team()?;
         self.fresh_session();
-        Ok(())
+        Ok(said)
     }
 
-    /// `/new team`: the repository's team starts over — feed, roster and file.
-    /// Open members become plain chats; a roled one rejoins when it next
-    /// speaks, since its role is still who it is.
-    pub(super) fn new_team(&mut self) -> Result<String, String> {
+    /// The repository's team starts over — feed, roster and file — and what
+    /// that did is said. Open members become plain chats; a roled one rejoins
+    /// when it next speaks, since its role is still who it is. A team another
+    /// pi holds is that pi's, and is left as it is.
+    fn clear_team(&mut self) -> Result<String, String> {
+        let empty = self.team.entries().is_empty() && self.team.members().is_empty();
+        if empty && !self.team_path().exists() {
+            return Ok(String::new());
+        }
         {
             let mut held = self
                 .team_claim
@@ -1339,12 +1345,20 @@ impl Core {
                     .store
                     .claim_team(&self.team_root)
                     .map_err(|e| format!("cannot hold the team: {e}"))?;
-                if held.is_none() {
-                    return Err(
-                        "this repository's team is open in another pi — close it first".into(),
-                    );
-                }
             }
+            if held.is_none() {
+                return Ok(
+                    "new session — this repository's team is open in another pi, left as it is"
+                        .into(),
+                );
+            }
+        }
+        // The file goes first: a failure here leaves the team as it was,
+        // where clearing the memory first would report one team and keep none.
+        match std::fs::remove_file(self.team_path()) {
+            Ok(()) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(format!("cannot clear the team file: {e}")),
         }
         self.team.replace_with(super::team::Team::new());
         self.team_epoch
@@ -1356,13 +1370,9 @@ impl Core {
                 detached += 1;
             }
         }
-        self.sync_service_teammates();
-        match std::fs::remove_file(self.team_path()) {
-            Ok(()) => {}
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-            Err(e) => return Err(format!("cannot clear the team file: {e}")),
+        if detached > 0 {
+            self.sync_service_teammates();
         }
-        self.fresh_session();
         let said = match detached {
             0 => "new team — the feed and roster start empty".to_string(),
             n => format!("new team — the feed and roster start empty, {n} open member(s) detached"),

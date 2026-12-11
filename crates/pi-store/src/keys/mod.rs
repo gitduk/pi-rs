@@ -338,7 +338,7 @@ const BINDINGS: &[Binding] = &[
         action: A::SessionNew,
         when: LINE.empty(),
         keys: &["ctrl+l ctrl+l"],
-        note: "this one kept on disk",
+        note: "a fresh session and a fresh team; this one kept on disk",
     },
     Binding {
         id: "menu.accept",

@@ -672,10 +672,6 @@ impl Core {
             Builtin::Effort(arg) => Step::Notice(notice(self.effort(&arg))),
             Builtin::Mcp(arg) => self.mcp().command(&arg),
             Builtin::New => match self.new_session() {
-                Ok(()) => Step::Swap(String::new()),
-                Err(why) => Step::Notice(why),
-            },
-            Builtin::NewTeam => match self.new_team() {
                 Ok(said) => Step::Swap(said),
                 Err(why) => Step::Notice(why),
             },
@@ -2657,9 +2653,9 @@ output_per_mtok = 5.0
         );
         first.save_team();
 
-        // Another session, even `/new`, reads the workspace's one feed back.
+        // Another session in the same checkout reads the workspace's one feed
+        // back.
         let mut second = a_repl(&root, transport.clone(), "model-a");
-        second.builtin(Builtin::New);
         second.load_team();
         assert_eq!(second.team.entries().len(), 1, "one feed per repository");
         assert_eq!(first.team_path(), second.team_path());
@@ -2673,8 +2669,37 @@ output_per_mtok = 5.0
         assert_ne!(first.team_path(), elsewhere.team_path());
     }
 
+    // One team has one writer: the pi that does not hold it leaves it, and
+    // still opens a session.
     #[test]
-    fn a_new_team_starts_the_feed_roster_and_file_over() {
+    fn a_new_session_leaves_the_team_another_pi_holds() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let transport = std::sync::Arc::new(Recording::default());
+        let mut first = a_repl(&root, transport.clone(), "model-a");
+        first.team.push(
+            super::team::TeamSender::User,
+            None,
+            super::team::TeamKind::Message,
+            "start".into(),
+            None,
+        );
+        first.save_team();
+
+        let mut second = a_repl(&root, transport, "model-a");
+        second.load_team();
+        let was = second.session().id().to_string();
+        let crate::input::Step::Swap(said) = second.builtin(Builtin::New) else {
+            panic!("a new session opens even when the team is elsewhere");
+        };
+        assert!(said.contains("left as it is"), "{said}");
+        assert_eq!(second.team.entries().len(), 1, "the held team is untouched");
+        assert!(second.team_path().exists());
+        assert_ne!(second.session().id(), was, "a fresh session all the same");
+    }
+
+    #[test]
+    fn a_new_session_starts_the_feed_roster_and_file_over() {
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path().canonicalize().unwrap();
         let transport = std::sync::Arc::new(Recording::default());
@@ -2689,7 +2714,7 @@ output_per_mtok = 5.0
         first.save_team();
         assert!(first.team_path().exists());
 
-        first.builtin(Builtin::NewTeam);
+        first.builtin(Builtin::New);
         assert!(
             first.team.entries().is_empty() && first.team.members().is_empty(),
             "the feed and roster start empty"

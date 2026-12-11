@@ -86,21 +86,9 @@ const REFRESH_MODELS: &str = "refresh";
 pub(crate) const BUILTIN: &[Command] = &[
     Command::builtin(
         "/new",
-        Args::Subcommands {
-            commands: &[Subcommand {
-                word: "team",
-                help: "start this repository's team over: an empty feed and roster",
-                args: Args::None,
-            }],
-            fallback: None,
-        },
-        "start a fresh session, keeping this one on disk — `/new team` starts the team over too",
-        |_, rest| {
-            Intent::Builtin(match rest.as_str() {
-                "team" => Builtin::NewTeam,
-                _ => Builtin::New,
-            })
-        },
+        Args::None,
+        "start this repository's team over: an empty feed and roster, in a fresh session",
+        |_, _| Intent::Builtin(Builtin::New),
     ),
     Command::builtin(
         "/resume",

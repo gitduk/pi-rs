@@ -310,8 +310,8 @@ impl Store {
         self.dir_of(workspace).join(TEAM)
     }
 
-    /// The repository team's id: its main checkout's name, so the team
-    /// outlives every session that speaks in it — `/new` included.
+    /// The repository team's id: its main checkout's name, so every session
+    /// and worktree that speaks in the team shares one feed.
     pub fn team_id(&self, workspace: &Path) -> String {
         key_of(workspace)
     }
