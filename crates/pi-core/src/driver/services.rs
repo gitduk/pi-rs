@@ -993,7 +993,7 @@ impl Conn {
         match submitted {
             Ok(receipt) => match id {
                 Some(id) => {
-                    self.send(wire::accepted(id, receipt.request.message().as_str()))
+                    self.send(wire::accepted(id, Some(receipt.request.message().as_str())))
                         .await
                 }
                 None => true,

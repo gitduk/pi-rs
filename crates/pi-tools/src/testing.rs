@@ -120,13 +120,14 @@ impl crate::runtime::channel::Channel for Handle {
             .unwrap()
             .push(format!("result {}", text.trim()));
     }
-    fn input(&self, text: String, note: String) {
+    fn input(&self, text: String, note: String) -> bool {
         let said = if note.is_empty() {
             format!("input {text}")
         } else {
             format!("input {text} ({note})")
         };
         self.said.lock().unwrap().push(said);
+        true
     }
     fn task(
         &self,

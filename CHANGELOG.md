@@ -126,6 +126,11 @@ Releases before 3.0.0 are recorded in the commit history, not here.
 
 ### Fixed
 
+- A background command's `send` is now acknowledged as soon as the host holds
+  the line (`{"accepted":true}`, advertised as `send:accepted`), and the turn's
+  own reply still follows. A bridge such as the Telegram or WeChat one confirms
+  its transport offset only after that acknowledgement, instead of replaying
+  the same message after a restart; it means queued in this process, not done.
 - Team news no longer lands in the prompt row as words the person typed: the
   screen, the rewind points and the session's title read what was said, while
   the model still reads the unread messages ahead of it.

@@ -158,8 +158,9 @@ pub trait Channel: Send + Sync {
     fn answer_text(&self, question: u64, text: String);
     fn status(&self, text: String);
     fn result(&self, text: String);
-    /// A line to submit, and what the model should know about it first.
-    fn input(&self, text: String, note: String);
+    /// A line to submit, and what the model should know about it first:
+    /// whether the execution took it, since it drops what it cannot hold.
+    fn input(&self, text: String, note: String) -> bool;
     /// A machine's words: an automatic input carrying where it came from, and
     /// the `event` it answers when it answers one.
     fn task(

@@ -8,7 +8,7 @@ session; `PI_REQUEST_ID`, when set, names the model request that launched it.
 
 | Line | Shape | Rule |
 |---|---|---|
-| Request | `{"id":7,"op":"send", …}` | answered exactly once |
+| Request | `{"id":7,"op":"send", …}` | answered once (`send` over `fd 3` says it took the line first) |
 | Notice | `{"op":"status", …}` | never answered |
 | Reply | `{"id":7,"result":{…}}` / `{"id":7,"error":{"code":…,"message":…}}` | — |
 
@@ -23,7 +23,7 @@ with the same `id` (or `key`) and payload does not do the work twice.
 |---|---|---|
 | `initialize` | required, handshake + capabilities | — |
 | `info` | required, session + workspace + `busy` | — |
-| `send` | waited for (`fd 3`: how the turn ended; `service`: admitted) | sent and let go |
+| `send` | waited for (`fd 3`: `{"accepted":true}` once the line is held, then how the turn ended; `service`: admitted) | sent and let go |
 | `event` | answered `{"accepted":true,"message":…}` | sent and let go |
 | `reply` | answered `{"accepted":true,"message":…}` | sent and let go |
 | `ask` | waited for: the answer comes back | put up; the pick becomes the person's next line |
@@ -43,7 +43,7 @@ with the same `id` (or `key`) and payload does not do the work twice.
     "mode": "background",
     "session": "…",
     "workspace": "/path/to/repo",
-    "capabilities": ["initialize", "info", "send", "event", "event:reply_to", "reply", "ask", "listen:session", "listen:questions", "status", "stop"]
+    "capabilities": ["initialize", "info", "send", "send:accepted", "event", "event:reply_to", "reply", "ask", "listen:session", "listen:questions", "status", "stop"]
   }
 }
 ```
@@ -76,12 +76,20 @@ whether a turn is currently running or queued (`busy`). Available in all modes.
 | `note` | no | Prose the model reads in the person's voice, filed ahead of the turn (`fd 3` only). |
 | `more` | no | More turns follow: hold the checkout open between them. Dies with the script (`fd 3` only). |
 
-Over `fd 3`, with an `id`, the reply arrives when the turn ends:
+Over `fd 3`, with an `id`, the host answers twice: first that it holds the
+line, then how the turn ended.
 
 ```json
+{"id":7,"result":{"accepted":true}}
 {"id":7,"result":{"turn":19,"state":"done","text":"…","message":"m-42"}}
 {"id":7,"result":{"turn":19,"state":"failed","text":"…","message":null}}
 ```
+
+The first frame means queued, not done: a host that cannot hold the line
+answers `{"id":7,"error":{"code":"busy","message":"…"}}` instead and never
+opens the turn, so a sender that keeps a transport offset may drop the line
+only once it has seen `accepted`. A host older than this frame omits the
+`send:accepted` capability.
 
 `state` is `done`, `stopped` or `failed`; `text` is the answer's tail, `message`
 the id of the message holding it. Over a `service` socket, `send` admits the
@@ -254,7 +262,8 @@ execution's row. `reply`,
 
 ## Lifecycle
 
-- `send` opens a turn; over `fd 3` with an `id`, its reply is how that turn ended.
+- `send` opens a turn; over `fd 3` with an `id`, it is answered twice — once when
+  the host holds the line, then how that turn ended.
 - `more:true` holds the checkout open between turns: its session reads working and
   the session waits for this script's next line. It dies with the process.
 - Nothing is retried across a host restart: resend with the same `id` (from a

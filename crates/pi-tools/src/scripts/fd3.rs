@@ -1,6 +1,8 @@
-//! fd 3: one request or notice per line, one reply per request.
+//! fd 3: one request or notice per line, no unasked reply.
 //!
-//! A line carrying `id` is answered exactly once; one without it never is.
+//! A line carrying `id` is answered, and one without it never is. `send` is
+//! the exception worth naming: it says it took the line, then how the turn
+//! ended, so the two frames are told apart by `result.accepted`.
 use crate::process::{Exited, Group, MAX_RUN, Streams, past, put_down, reap, spawn};
 use crate::runtime::background::{OutputMode, RunHandle, Scope};
 use crate::runtime::channel::{Answer, Ask, Asked, Observation, Receipt, Receiver, Sender, Told};
@@ -31,6 +33,7 @@ const BACKGROUND_CAPABILITIES: &[&str] = &[
     "initialize",
     "info",
     "send",
+    "send:accepted",
     "event",
     "event:reply_to",
     "reply",
@@ -437,8 +440,20 @@ async fn handle_frame(
                 return;
             }
             execution.channel().drive(more);
-            holding.sends.lock().unwrap().push_back(id);
-            execution.channel().input(text, note);
+            let queued = execution.channel().input(text, note);
+            if queued {
+                holding.sends.lock().unwrap().push_back(id.clone());
+            }
+            match id {
+                // Taken, not done: the line is queued here, and its reply follows.
+                Some(id) if queued => out.value(&wire::accepted(&id, None)),
+                Some(id) => out.fail(
+                    Some(&id),
+                    "busy",
+                    "this execution is not taking lines right now",
+                ),
+                None => {}
+            }
         }
         Incoming::Event {
             id,
@@ -544,7 +559,10 @@ fn reply_receipt(out: &Output, id: Option<Id>, result: Result<Receipt, String>) 
     match result {
         Ok(receipt) => {
             if let Some(id) = id {
-                out.value(&wire::accepted(&id, receipt.request.message().as_str()));
+                out.value(&wire::accepted(
+                    &id,
+                    Some(receipt.request.message().as_str()),
+                ));
             }
         }
         Err(why) => out.fail(id.as_ref(), "internal", why),
@@ -903,8 +921,10 @@ echo '{"op":"ask","text":"the task changed","options":["summarize","go on"]}' >&
 echo '{"id":3,"op":"listen","to":"questions"}' >&3
 echo '{"op":"status","text":"working"}' >&3
 echo '{"op":"stop"}' >&3
-read -r a <&3; read -r b <&3; read -r c <&3
-printf '%s\n%s\n%s\n' "$a" "$b" "$c" > heard"#,
+while read -r line <&3; do
+  printf '%s\n' "$line" >> heard
+  case "$line" in *'"state":"done"'*) break;; esac
+done"#,
         );
         let ended = sink.ended.notified();
         Bash::new(sink.clone())
@@ -964,6 +984,10 @@ printf '%s\n%s\n%s\n' "$a" "$b" "$c" > heard"#,
             "{heard:?}"
         );
         assert!(heard.contains(&json!({"id":3,"result":{}})), "{heard:?}");
+        assert!(
+            heard.contains(&json!({"id":2,"result":{"accepted":true}})),
+            "{heard:?}"
+        );
         assert!(
             heard.contains(&json!({"id":2,"result":{"turn":7,"state":"done","text":"parse.rs:40","message":null}})),
             "{heard:?}"

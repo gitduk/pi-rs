@@ -243,15 +243,14 @@ pub fn info(id: &Id, session: Option<&str>, workspace: &Path, busy: bool) -> Val
     )
 }
 
-/// Reply to an accepted `send`, `event`, or `reply` request with its message id.
-pub fn accepted(id: &Id, message: &str) -> Value {
-    reply(
-        id,
-        json!({
-            "accepted": true,
-            "message": message,
-        }),
-    )
+/// Reply to a request the host took, with the message it became. A `send` is
+/// taken before it has one, and says so by leaving `message` out.
+pub fn accepted(id: &Id, message: Option<&str>) -> Value {
+    let mut result = json!({ "accepted": true });
+    if let Some(message) = message {
+        result["message"] = json!(message);
+    }
+    reply(id, result)
 }
 
 /// Line-delimited JSON frame reader, bounded to [`MAX_FRAME_BYTES`].

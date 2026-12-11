@@ -591,12 +591,14 @@ impl Item {
         Peek::text(texts.join("\n"))
     }
 
-    fn wait(&mut self, back: Back) {
+    fn wait(&mut self, back: Back) -> bool {
         if self.waiting.len() >= MAX_WAITING {
             tracing::warn!(target: "pi::background", execution = self.id, "over the waiting cap, dropped");
             self.dropped += 1;
+            false
         } else {
             self.waiting.push_back(back);
+            true
         }
     }
 }
@@ -2061,11 +2063,11 @@ impl ::execution::channel::Channel for Handle {
 
     // Writing instead of picking answers every question that does not wait:
     // what they wrote is the answer.
-    fn input(&self, text: String, note: String) {
+    fn input(&self, text: String, note: String) -> bool {
         tracing::info!(target: "pi::background", execution = self.id, bytes = text.len(), "input");
         let mut inner = self.table.lock();
         let Some(at) = inner.mine(self.id, self.run) else {
-            return;
+            return false;
         };
         let root = inner.items[at].root.clone();
         let session = inner.items[at]
@@ -2083,9 +2085,12 @@ impl ::execution::channel::Channel for Handle {
         for id in lapsed {
             inner.void(id, "the person wrote instead");
         }
-        inner.items[at].wait(Back::Input { text, note });
+        let queued = inner.items[at].wait(Back::Input { text, note });
         drop(inner);
-        self.table.wake();
+        if queued {
+            self.table.wake();
+        }
+        queued
     }
 
     fn choose(&self, asked: Asked) {
