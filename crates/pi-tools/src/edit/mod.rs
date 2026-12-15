@@ -56,40 +56,23 @@ const SHAPE: &str = r#"Replace text in one file by specifying its existing text.
 Use this tool when existing text identifies the change.
 Examples include a particular line, function, or matching text.
 
-Use `path` to name the file.
-Use `edits` for the list of changes.
+An anchor is that existing text: it must match exactly once
+unless `replace_all` is true.
+The tool refuses multiple matches and lists their locations.
 Each change matches against the file before this call.
-Changes match independently of other changes in the list.
 The tool writes only if every change succeeds.
 A refusal leaves the file unchanged.
-
-An anchor is existing text that identifies where to change the file.
-Specify exactly one anchor per change.
-
-- Use `old_string` for literal text to replace, not a regex.
-- Use `insert_after` to insert new content immediately after the literal anchor text.
-- Use `insert_before` to insert new content immediately before the literal anchor text.
-
-Use `new_string` for the replacement or inserted content.
-For an insertion, include only the new content.
-Do not repeat the anchor.
-An empty `new_string` deletes the text matched by `old_string`.
-To delete complete lines, include their newlines in `old_string`.
-Otherwise, the line breaks remain as blank lines.
-
-The anchor must match exactly once unless `replace_all` is true.
-The tool refuses multiple matches and lists their locations.
 If an anchor is not unique, include surrounding lines to identify it.
 If an anchor ends with a newline, the insertion starts on the next line.
 Otherwise, the insertion stays within the line.
 
-Set `whole_block: true` to select a complete block by its first line.
-Supported blocks include functions, classes, and Markdown sections.
-You do not need to quote the block's body.
+To delete complete lines, include their newlines in `old_string`.
+Otherwise, the line breaks remain as blank lines.
+
+With `whole_block`, you do not need to quote the block's body.
 The result reports the selected line range.
 
 Use an available shell tool when a pattern or position alone selects the change.
-Examples include regex substitutions, line ranges, and character translations.
 Use `write` when the file does not exist.
 "#;
 
@@ -248,7 +231,7 @@ impl Tool for Edit {
                             },
                             "replace_all": {
                                 "type": "boolean",
-                                "description": "Apply the change to every match. If false, the anchor must match exactly once. The default is false.",
+                                "description": "Apply the change to every match. The default is false.",
                             },
                             "whole_block": {
                                 "type": "boolean",

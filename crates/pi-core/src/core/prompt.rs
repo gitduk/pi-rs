@@ -60,13 +60,8 @@ impl Block {
 pub struct Standing {
     /// The directory the run works in.
     pub workspace: PathBuf,
-    /// The project tool directory read by the tool registry, even before it
-    /// exists; set only when the run may write tools to it.
-    pub project_tools: Option<PathBuf>,
     /// Whether write and edit are held to the workspace and pi's home.
     pub fenced: bool,
-    /// pi's home, set only when the run may add tools and skills to it.
-    pub pi_home: Option<PathBuf>,
     /// Instructions files by path, most general first.
     pub instructions: Vec<(PathBuf, String)>,
     /// Memory files by name.
@@ -91,22 +86,6 @@ impl Standing {
                 "workspace",
                 self.workspace.display().to_string(),
                 Self::workspace as fn(&Self, &mut String),
-            ),
-            (
-                "project_tools",
-                self.project_tools
-                    .as_ref()
-                    .map(|p| p.display().to_string())
-                    .unwrap_or_default(),
-                Self::project_tools,
-            ),
-            (
-                "pi_home",
-                self.pi_home
-                    .as_ref()
-                    .map(|p| p.display().to_string())
-                    .unwrap_or_default(),
-                Self::pi_home,
             ),
             (
                 "instructions",
@@ -145,33 +124,9 @@ impl Standing {
         if self.fenced && tool::Tier::Write.under(self.tier) {
             out.push_str(
                 "\n\nThe `write` and `edit` tools can change files only inside the workspace. \
-They can also change files in pi's home when a `<pi_home>` block specifies it.",
+They can also change files in pi's home.",
             );
         }
-    }
-
-    fn project_tools(&self, out: &mut String) {
-        let Some(dir) = &self.project_tools else {
-            return;
-        };
-        out.push_str(&format!(
-            "\n\n<project_tools path=\"{}\">\nDefault directory for project-specific tools. \
-Write boundaries still apply.\n</project_tools>",
-            escaped(dir.display())
-        ));
-    }
-
-    fn pi_home(&self, out: &mut String) {
-        let Some(home) = &self.pi_home else {
-            return;
-        };
-        out.push_str(&format!(
-            "\n\n<pi_home path=\"{}\">\nUse this directory for tools and skills shared across projects only when requested. \
-Do not store task files here. \
-New tools and skills appear in the next request to the model.\n\n\
-Read `tool-creator` for tools, or `pi-usage` for skills, model connections and MCP servers.\n</pi_home>",
-            escaped(home.display())
-        ));
     }
 
     // Tagged rather than headed: the content is arbitrary markdown with
@@ -244,35 +199,4 @@ fn escaped(path: impl std::fmt::Display) -> String {
         .replace('<', "&lt;")
         .replace('>', "&gt;")
         .replace('"', "&quot;")
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    fn standing() -> Standing {
-        Standing {
-            workspace: "/w".into(),
-            project_tools: Some("/w/.pi/tools".into()),
-            fenced: true,
-            pi_home: Some("/h/.pi".into()),
-            instructions: vec![("/w/AGENTS.md".into(), "be terse\n".into())],
-            memory: vec![("user.md".into(), "- likes rust\n".into())],
-            day: "2026-10-07".into(),
-            tier: tool::Tier::Exec,
-        }
-    }
-
-    #[test]
-    fn the_project_tool_path_is_escaped_and_does_not_require_a_global_home() {
-        let mut standing = standing();
-        standing.project_tools = Some("/repo/a&b/\"tools\"".into());
-        standing.pi_home = None;
-        let text = standing.render();
-        assert!(text.contains("<project_tools path=\"/repo/a&amp;b/&quot;tools&quot;\">"));
-        assert!(!text.contains("<pi_home path="));
-
-        standing.project_tools = None;
-        assert!(!standing.render().contains("<project_tools path="));
-    }
 }

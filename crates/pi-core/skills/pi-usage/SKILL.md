@@ -34,8 +34,7 @@ Every connection lives in `settings.toml`.
 Read this skill's own copy before writing a key it does not already show:
 `skill(name: "pi-usage", file: "settings.toml")`.
 
-The `<pi_home>` block specifies pi's home.
-pi uses `$PI_HOME` if you set it, or `~/.pi` otherwise.
+In these pages `<pi_home>` is pi's home: `$PI_HOME` when set, otherwise `~/.pi`.
 
 ### Choose the configuration file
 

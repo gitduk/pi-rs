@@ -62,7 +62,7 @@ const DESCRIPTION: &str = "When the call passes `cwd`, the command runs in that 
     Use `bash` for substitutions by pattern or position (`sed`, `perl`, `awk`). \
     Use `bash` to move files (`mv`) or delete files (`rm`).";
 
-// The default and the cap, said once for the description and the schema field.
+// The default and the cap, said once for the description.
 fn foreground_limit() -> String {
     format!(
         "A foreground command stops after {} unless the call sets `timeout_ms`, \
@@ -238,20 +238,16 @@ impl Bash {
                  Stop the run to cancel the command. \
                  {} \
                  The user can move a running foreground command to the background; \
-                 the call then returns its command ID. \
-                 Use `background=true` to start in the background immediately.\n\n\
+                 the call then returns its command ID.\n\n\
                  With `background=true`, the command runs independently of this turn. \
                  The call returns its command ID immediately. \
                  Its results, including a failure at startup, open a later turn. \
                  {} \
-                 Continue independent work or end this turn. \
-                 Do not wait for the background result. \
-                 Leave output unredirected so it can be read while the command runs. \
+                 Continue other work instead of waiting; do not `sleep` or poll. \
                  Report the result when it arrives instead of asking the user to inspect it. \
-                 Do not use `sleep` to wait for a result; sleep only guesses how long a command takes. \
+                 Leave output unredirected so it can be read while the command runs. \
                  Do not change files a running background command uses; restart the command after the change. \
-                 To check that a server is ready, run one foreground command that waits for the ready condition, \
-                 such as a request with retries.",
+                 To check that a server is ready, run one foreground command that waits for the ready condition.",
                 foreground_limit(),
                 background_limit()
             ),
@@ -357,11 +353,7 @@ impl Tool for Bash {
         schema["properties"]["timeout_ms"] = json!({
             "type": "integer",
             "minimum": 1,
-            "description": format!(
-                "Set the runtime limit in milliseconds. {} {}",
-                foreground_limit(),
-                background_limit(),
-            ),
+            "description": "Set the runtime limit in milliseconds.",
         });
         if self.executions.is_none() {
             return schema;
@@ -369,10 +361,7 @@ impl Tool for Bash {
         schema["properties"]["background"] = json!({
             "type": "boolean",
             "description": "Run independently of this turn and return a command ID immediately. \
-                Results, exit status, and output arrive automatically, including after this run ends. \
-                Output remains readable while the command runs. Leave output unredirected to receive it. \
-                The command stops when this process exits. \
-                Use this option for commands that must continue after this turn.",
+                The command stops when this process exits.",
         });
         schema
     }

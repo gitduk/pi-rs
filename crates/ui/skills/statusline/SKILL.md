@@ -7,8 +7,7 @@ description: Configure pi's statusline layout, fields, colours, and script value
 
 The statusline is the rows above and under the input line.
 Its layout is a single JSON document kept at `<pi_home>/statusline.json`.
-Use the directory in the `<pi_home>` block.
-This directory is `$PI_HOME` when set, otherwise `~/.pi`.
+`<pi_home>` is `$PI_HOME` when set, otherwise `~/.pi`.
 Without that file, the default layout stands: `sessions`, `model` and `spent` on the
 left, `update` and `flash` on the right.
 

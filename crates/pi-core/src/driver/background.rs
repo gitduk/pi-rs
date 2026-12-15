@@ -2258,17 +2258,10 @@ impl Controls for Commands {
         "These controls manage background commands and tasks. \
              Tasks without restart support cannot be restarted. \
              Call without `command` to list background commands. \
-             Use `output` to read a command's latest output. \
-             Use `stop` to stop commands. \
-             Use `restart` to run a command again under its existing ID, instead of starting a duplicate. \
-             A restart stops the previous run first. \
-             Each control accepts one command ID, a list of IDs, or \"all\".\n\n\
-             Results arrive automatically before the next model request. \
-             If the run ended, results open a new turn. \
-             Continue independent work, or report progress and end this turn. \
-             Do not poll background work. \
-             Read `output` only when your next action needs a running command's current output. \
-             If that output is not there yet, add `wait: true` instead of reading again."
+             `output` reads a command's latest output; \
+             `stop` stops commands; \
+             `restart` runs a command again under its existing ID, stopping the previous run first, \
+             instead of starting a duplicate."
     }
 
     fn parameters(&self) -> serde_json::Map<String, Value> {

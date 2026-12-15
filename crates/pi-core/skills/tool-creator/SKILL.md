@@ -16,8 +16,8 @@ For a reusable interface, define its purpose, inputs, and output before you writ
 Pass the current task's data as arguments.
 Do not embed that data in the implementation.
 
-The `<pi_home>` block specifies pi's home.
-pi uses `$PI_HOME` if you set it, or `~/.pi` otherwise.
+`<pi_home>` is pi's home: `$PI_HOME` when set, otherwise `~/.pi`.
+pi uses that directory.
 pi reads tool directories during the session.
 A new or updated tool appears in the next request to the model.
 You do not need to restart pi.
@@ -38,8 +38,8 @@ The references include interface rules and examples.
 ## Implement a tool with a script
 
 Choose the tool directory before creating the file.
-The `<project_tools>` and `<pi_home>` blocks identify the tool directories in the system instructions.
-These blocks specify which directory to use for each tool.
+The project tool directory is the checkout's `.pi/tools/`; the global one is `<pi_home>/tools/`.
+Use the project directory by default.
 In the examples below, `<tools-dir>` means the directory you chose.
 
 pi scans supported files in a tool directory for tool interfaces.

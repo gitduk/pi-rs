@@ -137,7 +137,6 @@ Repeated script execution does not require a new tool.
 Reserve the home and project `tools/` directories for registered tools.
 New project tools belong in the project's `.pi/tools/` by default.
 This includes tools that depend on project code, data, paths, or configuration.
-The model receives the resolved path in `<project_tools>`.
 Use the global directory only when the user requests a tool shared across
 projects. If the write boundary blocks the project directory, do not use the
 global directory instead.

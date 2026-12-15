@@ -337,11 +337,6 @@ pub fn resolve(
     // Read live: a script written while pi runs is a tool from the next turn,
     // the checkout's directory too, though it is not there yet.
     let dirs = super::tools::dirs(root, "tools");
-    // Where a checkout's own tools belong, as the prompt names it: nothing
-    // when that directory is pi's own, which the prompt already says.
-    let project_tools = (dirs.iter())
-        .find(|(_, project)| *project)
-        .map(|(dir, _)| dir.clone());
     let script_dirs: Vec<(Arc<pi_tools::scripts::Dir>, bool)> = dirs
         .into_iter()
         .map(|(dir, project)| {
@@ -431,24 +426,12 @@ pub fn resolve(
     let mut system = prompt_files.system.clone();
     // Everything the run needs to know about pi rides here rather than in the
     // system prompt, so that a replaced or empty one loses none of it.
-    // Said only where skills are offered and the home may be written; the
-    // write tool's own check, so a symlinked home is judged as it is.
-    let pi_home = pi_store::dir().filter(|home| {
-        shelf.is_some()
-            && tool::Tier::Write.under(tier)
-            && home
-                .to_str()
-                .is_some_and(|h| workspace.resolve(h, tool::Tier::Write).is_ok())
-    });
     notes.extend(prompt_files.left_out(root));
     // Appended rather than sent as a message: standing instructions don't
     // change within a run, and the system prompt is what a provider caches.
     let facts = crate::core::prompt::Standing {
         workspace: root.to_path_buf(),
-        // Only a run that may write is told to put tools there.
-        project_tools: project_tools.filter(|_| tool::Tier::Write.under(tier)),
         fenced: workspace.fenced(),
-        pi_home,
         instructions: prompt_files.instructions.clone(),
         memory: prompt_files.memory.clone(),
         day: prompt_files.day.clone(),
@@ -484,15 +467,7 @@ pub fn resolve(
         ));
         system.push_str(&block_text);
     }
-    // A child stands on the same tree, machine and tier, but not on the blocks
-    // that address a run serving a user: nobody can ask it for a tool, and it
-    // has no next turn for one to appear in.
-    let for_child = crate::core::prompt::Standing {
-        project_tools: None,
-        pi_home: None,
-        ..facts
-    }
-    .render();
+    let for_child = facts.render();
 
     let mut registry = registry.within(tier);
     let role_tools = preset.and_then(|p| p.tools.clone());
@@ -922,7 +897,7 @@ mod tests {
     }
 
     #[test]
-    fn the_prompt_names_the_project_directory_used_for_discovery() {
+    fn the_project_directory_is_read_for_discovery() {
         let temp = tempfile::tempdir().unwrap();
         let repo = temp.path().join("repo");
         let root_tools = repo.join(".pi/tools");
@@ -966,37 +941,12 @@ mod tests {
                 None,
             )
             .unwrap();
-            let block = format!("<project_tools path=\"{}\">", dir.display());
-            assert!(
-                resolved.brief.system.contains(&block),
-                "{}",
-                resolved.brief.system
-            );
-            // Nobody can ask a child for a tool, so it is not told where to put one.
-            assert!(!resolved.standing.contains("<project_tools"));
-            assert!(!resolved.standing.contains("<pi_home"));
             assert_eq!(
                 resolved.brief.registry.get("project_tool").is_some(),
                 create
             );
             assert_eq!(dir.exists(), create);
         }
-        let read_only = crate::args::Pinned {
-            tier: Some(pi_store::args::TierArg::Read),
-            ..pinned
-        };
-        let resolved = super::resolve(
-            &read_only,
-            &workspace,
-            &Default::default(),
-            &settings,
-            Some(files),
-            &[],
-            &crate::core::mcp::Live::default(),
-            None,
-        )
-        .unwrap();
-        assert!(!resolved.brief.system.contains("<project_tools"));
     }
 
     // A checkout's skill or script of a name an already-known one holds must

@@ -85,6 +85,13 @@ Releases before 3.0.0 are recorded in the commit history, not here.
 
 ### Changed
 
+- The `edit` and `bash` tool descriptions say each rule once: `edit` leaves
+  its parameter rules to the schema instead of repeating them in the
+  description, and `bash` states the background rules once rather than in the
+  description, the field descriptions and the background controls alike.
+- The system prompt no longer carries the `<project_tools>` and `<pi_home>`
+  blocks; the built-in skills now state the tool directories and pi's home
+  directly (`$PI_HOME` when set, otherwise `~/.pi`).
 - There is no leader session: whoever is typing leads, and the `leader` tag is
   gone from `/peers` and from what the `peers` tool reports. The team feed being
   one per repository, a second `pi` in any of its worktrees reads it read-only
