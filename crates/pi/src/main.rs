@@ -208,7 +208,6 @@ async fn start(args: Arc<Args>, interactive: bool) -> Result<Start> {
 
     let store = session::Store::default();
     let (prior, mut claim) = take_prior(&args, &store, workspace.root())?;
-    pi_store::memory::Memory::default().lift_projects();
     sweep(&store, config.keep(), prior.as_ref().map(|p| p.id.clone()));
 
     let keeps = prior.is_some() || interactive;

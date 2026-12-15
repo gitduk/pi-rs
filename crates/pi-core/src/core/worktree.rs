@@ -423,8 +423,8 @@ mod tests {
         assert_eq!(tree.path, home(dir.path()).join("feature-one"));
     }
 
-    // Memory is keyed by this: a worktree answering for itself would get a
-    // memory of its own, and nobody would notice the split.
+    // A worktree answering for itself would split the repository's team and
+    // peers into two.
     #[test]
     fn a_worktree_and_a_subdirectory_answer_with_the_main_checkout() {
         let dir = repo();

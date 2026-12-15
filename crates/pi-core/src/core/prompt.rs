@@ -64,8 +64,8 @@ pub struct Standing {
     pub fenced: bool,
     /// Instructions files by path, most general first.
     pub instructions: Vec<(PathBuf, String)>,
-    /// Memory files by name.
-    pub memory: Vec<(String, String)>,
+    /// Memory text, with paths that are gone marked.
+    pub memory: String,
     /// The day the run started, `YYYY-MM-DD`.
     pub day: String,
     pub tier: tool::Tier,
@@ -96,15 +96,7 @@ impl Standing {
                     .join(", "),
                 Self::instructions,
             ),
-            (
-                "memory",
-                self.memory
-                    .iter()
-                    .map(|(name, _)| name.as_str())
-                    .collect::<Vec<_>>()
-                    .join(", "),
-                Self::memory,
-            ),
+            ("memory", "memory".to_string(), Self::memory),
             ("env", "runtime".to_string(), Self::env),
         ] {
             let mut text = String::new();
@@ -158,7 +150,7 @@ The user's current request takes precedence over standing instructions.",
         out.push_str(&format!(
             "\n\n<memory_context>\nNotes from earlier sessions may be outdated. \
 Current user instructions take precedence.\n{}\n</memory_context>",
-            files(&self.memory)
+            self.memory.trim_end()
         ));
     }
 
@@ -174,21 +166,6 @@ Current user instructions take precedence.\n{}\n</memory_context>",
             env!("CARGO_PKG_VERSION"),
         ));
     }
-}
-
-/// Named files as `<file name="…">` blocks, one after another.
-pub fn files(files: &[(String, String)]) -> String {
-    files
-        .iter()
-        .map(|(name, body)| {
-            format!(
-                "<file name=\"{}\">\n{}\n</file>",
-                escaped(name),
-                body.trim_end()
-            )
-        })
-        .collect::<Vec<_>>()
-        .join("\n")
 }
 
 // An XML reader ends a node where a quote or a `<` says it does, so a path

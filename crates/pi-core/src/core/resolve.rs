@@ -95,9 +95,9 @@ pub struct PromptFiles {
     system: String,
     prompts: Vec<(PathBuf, String)>,
     instructions: Vec<(PathBuf, String)>,
-    memory: Vec<(String, String)>,
-    // Memory files past the budget, by name: not in the prompt.
-    left_out: Vec<String>,
+    memory: String,
+    // Memory is past the budget: not in the prompt.
+    left_out: bool,
     day: String,
 }
 
@@ -122,11 +122,11 @@ impl PromptFiles {
             })
             .collect::<Result<_>>()?;
         let (instructions, (memory, left_out)) = if pinned.no_context_files {
-            (Vec::new(), (Vec::new(), Vec::new()))
+            (Vec::new(), (String::new(), false))
         } else {
             (
                 instructions::load(root, pi_store::dir().as_deref()).files,
-                crate::core::memory::kept(&pi_store::memory::Memory::default(), root),
+                crate::core::memory::kept(&pi_store::memory::Memory::default()),
             )
         };
         let stamp = text::rfc3339(std::time::SystemTime::now());
@@ -191,30 +191,27 @@ impl PromptFiles {
                 .chain(changed(&self.instructions, &now.instructions))
                 .map(|p| instructions::short(p, root)),
         );
-        moved.extend(changed(&self.memory, &now.memory).map(|name| memory_path(name, root)));
+        if self.memory != now.memory {
+            moved.push(memory_path(root));
+        }
         moved
     }
 
-    /// What to tell a person of the memory past the budget, if any is: a
+    /// What to tell a person of the memory past the budget, if it is: a
     /// fact the model stops seeing would otherwise look forgotten.
     pub fn left_out(&self, root: &Path) -> Option<String> {
-        let names: Vec<String> = self.left_out.iter().map(|n| memory_path(n, root)).collect();
-        (!names.is_empty()).then(|| {
+        self.left_out.then(|| {
             format!(
                 "memory left out — over the prompt's budget: {}",
-                names.join(", ")
+                memory_path(root)
             )
         })
     }
 }
 
-// A memory file named as a person would, from `root`.
-fn memory_path(name: &str, root: &Path) -> String {
-    let main = crate::core::worktree::main_root(root);
-    instructions::short(
-        &pi_store::memory::Memory::default().path_of(name, &main),
-        root,
-    )
+// Memory's path as a person would read it, from `root`.
+fn memory_path(root: &Path) -> String {
+    instructions::short(pi_store::memory::Memory::default().path(), root)
 }
 
 // The files that differ between `was` and `now`, added and removed ones included.
@@ -779,19 +776,12 @@ pub fn editable(pinned: &Pinned, root: &Path) -> Vec<Editable> {
                     (path, Group::Instructions, scope, about)
                 }),
         );
-        let memory = pi_store::memory::Memory::default();
-        let main = crate::core::worktree::main_root(root);
-        let project = memory.project_path(&main);
-        let mut paths = memory.paths(&main);
-        paths.sort_by_key(|p| *p != project);
-        files.extend(paths.into_iter().map(|path| {
-            let about = if path == project {
-                "Project memory"
-            } else {
-                "Shared across projects"
-            };
-            (path, Group::Memory, "[MEM]", about.into())
-        }));
+        files.push((
+            pi_store::memory::Memory::default().path().to_path_buf(),
+            Group::Memory,
+            "[MEM]",
+            "For all projects".into(),
+        ));
     }
     files.extend(system_file(pinned).map(|path| {
         let (scope, about) = if pinned.system.is_some() {

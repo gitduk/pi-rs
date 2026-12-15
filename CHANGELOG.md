@@ -11,6 +11,11 @@ Releases before 3.0.0 are recorded in the commit history, not here.
 
 ### Breaking
 
+- **Memory is global only, in one file.** Memory lives in `~/.pi/MEMORY.md`;
+  the `memory` tool's `changes` items are `{add?, remove?}` with no `file`
+  field, and it records only the user's habits and preferences, never a
+  project's facts. There is no per-project memory and no migration: anything
+  under `~/.pi/memory/` is not read.
 - **The team belongs to the repository, not to a session or worktree.** Its
   feed is one file under the main checkout's workspace bucket,
   `<store>/<main-workspace>/team.json`, and a teammate is recorded by that
@@ -85,6 +90,10 @@ Releases before 3.0.0 are recorded in the commit history, not here.
 
 ### Changed
 
+- A memory line starts with the date it was recorded, `- [YYYY-MM-DD] note`,
+  instead of a `[type]` prefix; measured results use their measurement date.
+- A path in memory is marked possibly stale only when it is absolute or
+  starts with `~/`; with no project in hand a relative path is left as written.
 - The `edit` and `bash` tool descriptions say each rule once: `edit` leaves
   its parameter rules to the schema instead of repeating them in the
   description, and `bash` states the background rules once rather than in the
