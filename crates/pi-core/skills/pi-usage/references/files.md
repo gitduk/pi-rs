@@ -36,23 +36,16 @@ Complete conversations and tool content stay in session archives.
 
 ## Memory
 
-pi records memory without a request.
-When you state a preference, correct a habit, or settle a decision, the model
-writes a line with `memory`.
 Memory is one global file, `~/.pi/MEMORY.md`: it holds the user's habits and
 preferences, never one project's facts, and there is no per-project memory.
-pi shows each line as the model writes it.
-The next session or compaction includes that memory.
+The next session or compaction includes that memory in the system prompt.
 
 Write one line per entry, starting with `[YYYY-MM-DD]` — the date it was
 recorded — then a natural-language note. A measured result uses its measurement
 date and names the environment. Say when to recheck a result that may change.
 For conditional behavior, state when it applies and what to do.
 
-Memory has a total limit of 16 KiB.
-pi refuses a change that would increase memory beyond this limit until the model
-combines or removes lines. The file is plain Markdown.
+The prompt carries memory only up to a total of 16 KiB; past that the file is
+left out of the prompt rather than truncated. The file is plain Markdown.
 `/edit` lists its path.
-You can edit or delete it.
-Subagents and runs with `--tier read`, `--tier net`, or `--no-context-files`
-never write memory.
+You can edit or delete it by hand.

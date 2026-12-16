@@ -8,12 +8,12 @@
 use std::hash::{Hash, Hasher};
 use std::path::PathBuf;
 
-/// The role-specific part of the default main-agent prompt.
+/// The default main-agent system prompt.
 pub const DEFAULT_SYSTEM: &str = include_str!("../../prompts/system.md");
 
-/// The default role and shared execution policy. A replacement file replaces both.
+/// The default main-agent prompt. A replacement file replaces it whole.
 pub fn default_system() -> String {
-    format!("{DEFAULT_SYSTEM}\n\n{}", agent::EXECUTION)
+    DEFAULT_SYSTEM.trim().to_string()
 }
 
 /// Build a complete built-in prompt.
@@ -58,10 +58,6 @@ impl Block {
 /// The facts a run's blocks are drawn from. Empty fields leave their block out.
 #[derive(Debug, Clone)]
 pub struct Standing {
-    /// The directory the run works in.
-    pub workspace: PathBuf,
-    /// Whether write and edit are held to the workspace and pi's home.
-    pub fenced: bool,
     /// Instructions files by path, most general first.
     pub instructions: Vec<(PathBuf, String)>,
     /// Memory text, with paths that are gone marked.
@@ -83,18 +79,13 @@ impl Standing {
         let mut blocks = Vec::new();
         for (name, source, render) in [
             (
-                "workspace",
-                self.workspace.display().to_string(),
-                Self::workspace as fn(&Self, &mut String),
-            ),
-            (
                 "instructions",
                 self.instructions
                     .iter()
                     .map(|(p, _)| p.display().to_string())
                     .collect::<Vec<_>>()
                     .join(", "),
-                Self::instructions,
+                Self::instructions as fn(&Self, &mut String),
             ),
             ("memory", "memory".to_string(), Self::memory),
             ("env", "runtime".to_string(), Self::env),
@@ -106,19 +97,6 @@ impl Standing {
             }
         }
         blocks
-    }
-
-    fn workspace(&self, out: &mut String) {
-        out.push_str(&format!(
-            "\n\nThe workspace is {}. Relative paths resolve from it, and commands start there.",
-            escaped(self.workspace.display())
-        ));
-        if self.fenced && tool::Tier::Write.under(self.tier) {
-            out.push_str(
-                "\n\nThe `write` and `edit` tools can change files only inside the workspace. \
-They can also change files in pi's home.",
-            );
-        }
     }
 
     // Tagged rather than headed: the content is arbitrary markdown with

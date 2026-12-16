@@ -1,7 +1,7 @@
 # Tools
 
 The built-in tools are `read`, `write`, `edit`, `glob`, `grep`, `bash`, `fetch`,
-`skill`, `subagent`, `models`, `memory`, and `peers`; a team session also gets
+`skill`, `subagent`, `models`, and `peers`; a team session also gets
 `ask` and `unread`.
 MCP servers and scripts can add tools.
 
@@ -304,7 +304,5 @@ version.
 The built-in `tool-creator` skill teaches the model to write tools.
 `pi-usage` holds these pages: what a session, a tool, a script or a file does,
 and how to add a model provider or an MCP server.
-`architecture` guides the model to review a project's structure, or to design
-structure before it builds a change.
 `statusline` sets what the row above and under the input line shows.
 A skill with the same name on disk replaces the built-in.

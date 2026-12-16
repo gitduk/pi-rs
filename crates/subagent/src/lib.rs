@@ -163,7 +163,7 @@ impl Subagent {
     /// Build the subagent from the one that will call it: same transport, same
     /// model, its own prompt, and no `subagent` in its registry.
     ///
-    /// `standing` is the checkout's workspace anchor and instructions files.
+    /// `standing` is the child's instructions files, memory and runtime.
     /// `brief` is passed in, not read off `parent`, so the caller can arm
     /// both from one value while the parent's own brief is still the old one.
     pub fn new(
@@ -319,17 +319,10 @@ fn tell(caller: &Ctx, heard: &Heard, said: &mut String, prefix: &str) {
 }
 
 const BASE_DESCRIPTION: &str = "Delegate a self-contained task in the same checkout with a separate context. \
-         Supply the necessary context, tool limits, skills, and required result. \
-         The subagent cannot ask questions or receive follow-up instructions. \
-         It inherits your model and tools unless you override them. \
-         Skills require explicit preloading.\n\n\
-         With background support, the call returns a task ID and delivers the result automatically. \
-         Continue other work or end the turn instead of polling. \
-         Set `background: false` when the next action needs the result. \
-         Without background support, the call waits for the result.\n\n\
-         You receive only the final response. \
-         Use `verify` to run a check after the task and receive its exit status. \
-         Changed-path tracking covers `write` and `edit` calls only.";
+         It cannot ask questions or receive follow-up instructions; you get only its final response. \
+         It inherits your model and tools unless overridden; preload skills explicitly. \
+         Use `verify` for a post-task check; changed-path tracking covers `write` and `edit` only.\n\n\
+         With background support the call returns a task ID and delivers the result; otherwise it waits.";
 
 // Team the preset list gets in a description that rides every request.
 const PRESETS_LIMIT: usize = 8_000;
@@ -339,7 +332,7 @@ fn build_description(agents: &[Preset]) -> Cow<'static, str> {
         return Cow::Borrowed(BASE_DESCRIPTION);
     }
     let mut out = String::from(BASE_DESCRIPTION);
-    out.push_str("\n\nAvailable agent presets (pass `agent` to apply defaults):\n");
+    out.push_str("\n\nAgent presets:\n");
     let start = out.len();
     let mut shown = 0;
     for agent in agents {
@@ -349,7 +342,6 @@ fn build_description(agents: &[Preset]) -> Cow<'static, str> {
             out.push_str(" (");
             let mut sep = "";
             if !agent.models.is_empty() {
-                out.push_str("model: ");
                 for (i, model) in agent.models.iter().enumerate() {
                     if i > 0 {
                         out.push_str(" | ");
@@ -369,7 +361,7 @@ fn build_description(agents: &[Preset]) -> Cow<'static, str> {
             }
             out.push(')');
         }
-        let _ = writeln!(out, ": {}", agent.description);
+        out.push('\n');
         if out.len() - start > PRESETS_LIMIT {
             out.truncate(before);
             break;
@@ -403,43 +395,43 @@ impl Tool for Subagent {
                 "background": {
                     "type": "boolean",
                     "default": true,
-                    "description": "Defaults to true. Return a task ID immediately and deliver the conclusion to the originating session automatically. Use background execution for independent tasks even when you have no other work: dispatch them and end your turn. Set false only when the next action immediately requires the conclusion or the user explicitly requests synchronous execution. The task stops when this process exits."
+                    "description": "Defaults to true: return a task ID and deliver the result automatically; continue other work or end your turn instead of polling. Set false only when the next action needs the result or the user asks to wait. Stops when this process exits."
                 },
                 "description": {
                     "type": "string",
-                    "description": "Name the task in three to six words. Examples: \"find every caller of spans\" or \"run the test suite\". The user sees this label while the task runs. The subagent does not receive it.",
+                    "description": "Three-to-six-word task name shown to the user while it runs."
                 },
                 "prompt": {
                     "type": "string",
-                    "description": "Describe the complete task. Specify what to do, where to search, and what to report. The subagent does not receive this conversation.",
+                    "description": "Describe the complete task: what to do, where to search, what to report. The child does not see this conversation.",
                 },
                 "verify": {
                     "type": "string",
-                    "description": "Supply a shell command to check the task, such as tests, a build, or a linter. The command runs in the workspace root after the subagent stops. Its exit status accompanies the result. Omit `verify` when the task has no check.",
+                    "description": "Shell command to check the task (tests, build, linter) after the child stops; exit status accompanies the result. Omit if none.",
                 },
                 "model": {
                     "type": "string",
                     "minLength": 1,
-                    "description": "Model to use for this task, optionally qualified by provider. Omit to inherit the caller's model. The connection must already be configured.",
+                    "description": "Model for this task; provider-qualified allowed. Omit to inherit the caller's. Must be configured.",
                 },
                 "tools": {
                     "type": "array",
                     "items": { "type": "string", "minLength": 1 },
                     "uniqueItems": true,
-                    "description": "Exact names of tools the child may call. Omit to inherit tools; an empty list disables all tools. Preloaded skills do not grant tools. This restricts tool access, not the side effects of an allowed tool. verify runs separately with the caller's permissions.",
+                    "description": "Exact tool names the child may call. Omit to inherit; [] disables all. Preloaded skills grant no tools; verify runs separately with caller permissions. Restricts access, not side effects.",
                 },
                 "skills": {
                     "type": "array",
                     "items": { "type": "string", "minLength": 1 },
                     "uniqueItems": true,
-                    "description": "Skill names whose full instructions and sources are loaded before the task starts. Missing or unreadable skills fail the call. Omit or pass [] to preload none of your own; an agent preset's `skills` still load. Preloading does not require the skill tool; allow that tool if the child needs supporting files or additional skills.",
+                    "description": "Skill names loaded in full before the task; missing/unreadable skills fail the call. Omit or [] for none of your own; preset skills still load. Needs no `skill` tool; allow it for supporting files or more skills.",
                 },
                 "timeout_ms": {
                     "type": "integer",
                     "minimum": 1,
                     "maximum": tool::limit::MAX_CALL.as_millis(),
                     "default": tool::limit::DEFAULT_CALL.as_millis(),
-                    "description": "Total child runtime budget in milliseconds, including periods with progress. Reaching the budget cancels the child and returns an unfinished result after cleanup. Verification runs separately.",
+                    "description": "Runtime budget in milliseconds; reaching it cancels the child after cleanup. Verification runs separately."
                 },
             },
             "required": ["description", "prompt"],
@@ -460,7 +452,7 @@ impl Tool for Subagent {
                 json!({
                     "type": "string",
                     "enum": names,
-                    "description": "Preconfigured agent preset to apply. Explicit `model`, `tools`, and `skills` override or extend the preset.",
+                    "description": "Agent preset to apply. Explicit `model`, `tools`, `skills` override or extend it.",
                 }),
             );
         }

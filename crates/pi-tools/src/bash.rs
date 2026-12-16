@@ -57,24 +57,20 @@ pub const SHELL: &str = "bash";
 
 const ARGS_HINT: &str = "`bash` requires `command`. Use optional `cwd` for the working directory. Use optional `stdin` for input text.";
 
-const DESCRIPTION: &str = "When the call passes `cwd`, the command runs in that directory; \
-    otherwise it runs in the workspace root.\n\n\
-    Use `bash` for substitutions by pattern or position (`sed`, `perl`, `awk`). \
+const DESCRIPTION: &str = "Use `bash` for substitutions by pattern or position (`sed`, `perl`, `awk`). \
     Use `bash` to move files (`mv`) or delete files (`rm`).";
 
 // The default and the cap, said once for the description.
 fn foreground_limit() -> String {
     format!(
-        "A foreground command stops after {} unless the call sets `timeout_ms`, \
-         which may name up to {}.",
+        "A foreground command stops after {} unless `timeout_ms` is set (up to {}).",
         llm::figures::elapsed(tool::limit::DEFAULT_CALL),
         llm::figures::elapsed(tool::limit::MAX_CALL),
     )
 }
 
 fn background_limit() -> &'static str {
-    "A background command has no deadline unless the call sets `timeout_ms`, \
-     which then stops it the same way."
+    "A background command has no deadline unless `timeout_ms` is set."
 }
 
 /// Run a written command to completion under the workspace's checks and rewrite.
@@ -240,13 +236,11 @@ impl Bash {
                  The user can move a running foreground command to the background; \
                  the call then returns its command ID.\n\n\
                  With `background=true`, the command runs independently of this turn. \
-                 The call returns its command ID immediately. \
-                 Its results, including a failure at startup, open a later turn. \
+                 Its results, including a startup failure, open a later turn. \
                  {} \
                  Continue other work instead of waiting; do not `sleep` or poll. \
-                 Report the result when it arrives instead of asking the user to inspect it. \
-                 Leave output unredirected so it can be read while the command runs. \
-                 Do not change files a running background command uses; restart the command after the change. \
+                 Report the result when it arrives; leave output unredirected so it can be read while running. \
+                 Do not change files a running background command uses; restart it after the change. \
                  To check that a server is ready, run one foreground command that waits for the ready condition.",
                 foreground_limit(),
                 background_limit()
@@ -337,8 +331,8 @@ impl Tool for Bash {
             "type": "object",
             "properties": {
                 "command": { "type": "string" },
-                "stdin": {"type":"string", "description":"Send this text to the command on standard input. The tool then closes standard input."},
-                "cwd": { "type": "string", "description": "Set the working directory for this call. Use a path relative to the workspace root or an absolute path. If you omit `cwd`, the command runs in the workspace root." },
+                "stdin": {"type":"string", "description":"Send this text to the command on standard input, then close standard input."},
+                "cwd": { "type": "string", "description": "Working directory for this call, relative to the workspace root or absolute. Defaults to the workspace root." },
             },
             "required": ["command"],
             "additionalProperties": false,
@@ -353,7 +347,7 @@ impl Tool for Bash {
         schema["properties"]["timeout_ms"] = json!({
             "type": "integer",
             "minimum": 1,
-            "description": "Set the runtime limit in milliseconds.",
+            "description": "Runtime limit in milliseconds.",
         });
         if self.executions.is_none() {
             return schema;

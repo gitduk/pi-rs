@@ -306,11 +306,6 @@ trait Fold {
     }
     // What a page reads for line `i`: the row's lines whole.
     fn opening(&self, i: usize, paint: &Paint) -> Option<Opening>;
-    // Whether it draws its own rows inside the budget, in place of the slice
-    // a layout is otherwise measured and cut to.
-    fn lays_out(&self) -> bool {
-        false
-    }
     // The rows it takes once opened, its own line included.
     fn opened_rows(&self) -> usize {
         1
@@ -961,7 +956,7 @@ impl Row {
         // the page. There is no slice for the fold to cut, and nothing in it
         // moves but the budget — its paint and its measured rows stay for the
         // next frame, which is what kept redrawing a call's whole text.
-        if self.fold().is_some_and(Fold::lays_out) {
+        if matches!(self.0, Kind::Call(_)) {
             if moved {
                 self.1.clear();
             }

@@ -90,6 +90,15 @@ Releases before 3.0.0 are recorded in the commit history, not here.
 
 ### Changed
 
+- The `bash` and `subagent` tool descriptions and parameter texts are
+  shorter; agent presets in `subagent`'s description are listed by name with
+  model and tier only, since the system prompt already lists them.
+- The built-in system prompt is one text — scope, authorization, editing,
+  and verification rules in a few lines — with no separate shared execution
+  block appended. The subagent prompt keeps the shared execution policy,
+  including the background-execution rule the main prompt no longer carries.
+- The system prompt no longer names the workspace or says that `write` and
+  `edit` are confined to it; the write boundary itself is unchanged.
 - A memory line starts with the date it was recorded, `- [YYYY-MM-DD] note`,
   instead of a `[type]` prefix; measured results use their measurement date.
 - A path in memory is marked possibly stale only when it is absolute or
@@ -140,8 +149,18 @@ Releases before 3.0.0 are recorded in the commit history, not here.
   stands one blank row clear of the turn above it, the same gap a typed prompt
   gets, so its line no longer reads as part of the previous turn.
 
+### Removed
+
+- The `memory` tool is gone. `~/.pi/MEMORY.md` is still read into the system
+  prompt (up to 16 KiB) and is edited by hand or through `/edit`.
+- The built-in `architecture` skill is gone; only `tool-creator` and `pi-usage`
+  stay built in.
+
 ### Fixed
 
+- The system prompt's leading and trailing whitespace is trimmed before the
+  standing blocks are appended, so a prompt file's stray newlines leave one
+  blank line instead of two.
 - A background command's `send` is now acknowledged as soon as the host holds
   the line (`{"accepted":true}`, advertised as `send:accepted`), and the turn's
   own reply still follows. A bridge such as the Telegram or WeChat one confirms

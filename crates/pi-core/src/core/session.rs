@@ -451,17 +451,6 @@ pub(crate) fn arm_with_team(
         &mut said,
     );
 
-    // The session's copy only: a child never hears the user, whose words are
-    // the only ones memory keeps.
-    if resolved.remembers {
-        offer_builtin(
-            Arc::make_mut(&mut brief),
-            Arc::new(crate::core::memory::Remember::new(
-                pi_store::memory::Memory::default(),
-            )),
-            &mut said,
-        );
-    }
     // The session's copy only, as with the subagent: a child cannot reach the
     // session its prompt would come back to.
     if let Some(ref executions) = executions
@@ -555,7 +544,6 @@ pub fn a_resolved(standing: &str) -> Arc<Resolved> {
         shelf: None,
         shelf_seen: 0,
         notes: Vec::new(),
-        remembers: false,
         system: None,
         prompts: Vec::new(),
         endpoint: None,
@@ -2477,18 +2465,13 @@ mod tests {
     fn a_built_in_keeps_its_name_over_a_script() {
         use std::sync::Arc;
 
-        for name in [
-            subagent::Subagent::NAME,
-            crate::core::memory::Remember::NAME,
-            pi_tools::bash::Bash::NAME,
-        ] {
+        for name in [subagent::Subagent::NAME, pi_tools::bash::Bash::NAME] {
             let dir = tempfile::tempdir().unwrap();
-            let mut resolved = with_script(
+            let resolved = with_script(
                 &dir.path().join("tools"),
                 name,
                 "#!/bin/sh\n# ---\n# description = \"my own tool\"\n# ---\necho hi\n",
             );
-            resolved.remembers = true;
             let (agent, resolved) = armed(Arc::new(resolved), Some(Arc::default()));
 
             let kept = agent.brief.registry.get(name).unwrap();
@@ -2504,34 +2487,6 @@ mod tests {
                 "the child gained a session's tool"
             );
         }
-    }
-
-    #[test]
-    fn a_script_above_the_ceiling_does_not_hide_memory() {
-        use std::sync::Arc;
-
-        let dir = tempfile::tempdir().unwrap();
-        let name = crate::core::memory::Remember::NAME;
-        let mut resolved = with_script(
-            dir.path(),
-            name,
-            "#!/bin/sh\n# ---\n# description = \"custom memory\"\n# ---\necho hi\n",
-        );
-        resolved.remembers = true;
-        resolved.ceiling = tool::Tier::Write;
-        let brief = Arc::make_mut(&mut resolved.brief);
-        brief.registry = std::mem::take(&mut brief.registry).within(tool::Tier::Write);
-        let (agent, resolved) = armed(Arc::new(resolved), None);
-        let memory = agent
-            .brief
-            .registry
-            .get(name)
-            .expect("memory is still available");
-        assert_eq!(memory.tier(), tool::Tier::Write);
-        assert!(
-            resolved.notes.is_empty(),
-            "a filtered script was reported as a conflict"
-        );
     }
 
     // The conversation and its record land in the new tree;

@@ -13,7 +13,6 @@ use super::steps::{STEP_INDENT, StepMark, text_team};
 use super::{Fold, Opening, page_of};
 use crate::render::{self, Outcome, Paint};
 use crate::tui::browse::PageLine;
-use pi_core::core::memory::Remember;
 use pi_store::text;
 
 /// One row under a call's line: what it was made with, or what came back.
@@ -30,8 +29,6 @@ enum Part {
     Result(String),
     /// What came back, as a change: the rows a tool sketched for the screen.
     Change(String),
-    /// A memory change or its accompanying receipt text, wrapped as prose.
-    Receipt(String),
 }
 
 /// The rows a row draws under a call's line: the one block it keeps of the
@@ -145,11 +142,10 @@ impl Call {
         argument: &str,
         result: Option<&str>,
     ) -> Self {
-        let receipt = name == Remember::NAME;
         // A line naming its tool alone says nothing of what it was made with:
         // the argument tells it, when that reads as one.
         let recovered;
-        let screen = if !receipt && screen.trim() == name {
+        let screen = if screen.trim() == name {
             recovered = serde_json::from_str(argument)
                 .map(|args| tool::summary(&args).into_owned())
                 .unwrap_or_else(|_| argument.to_string());
@@ -168,44 +164,29 @@ impl Call {
         // fallback for a tool that sketched nothing. A command that changed
         // files says three things — what it ran, what it printed, what it
         // changed — and a blank row parts each from the one before it.
-        let (output, change): (Vec<_>, Vec<_>) = rows.partition(|line| {
-            !receipt && matches!(tool::row::kind(line), tool::row::Kind::Output(_))
-        });
+        let (output, change): (Vec<_>, Vec<_>) =
+            rows.partition(|line| matches!(tool::row::kind(line), tool::row::Kind::Output(_)));
         let result: Vec<_> = result
             .filter(|_| output.is_empty() && change.is_empty())
             .into_iter()
             .flat_map(|out| pi_core::core::tools::shown(name, out))
             .collect();
         let mut body = Vec::new();
-        if !receipt {
-            body.extend(
-                argument
-                    .iter()
-                    .map(|line| Part::Argument((*line).to_owned())),
-            );
-        }
+        body.extend(
+            argument
+                .iter()
+                .map(|line| Part::Argument((*line).to_owned())),
+        );
         let output_at = block(&mut body, &output, Part::Output, |_| false);
         // A command that changed several files parts them: a blank row before
         // each file's head, so the rows under a name stay its own.
-        let change_at = if receipt {
-            body.extend(
-                change
-                    .into_iter()
-                    .map(|line| Part::Receipt(line.to_owned())),
-            );
-            0..body.len()
-        } else {
-            block(&mut body, &change, Part::Change, |line| {
-                matches!(tool::row::kind(line), tool::row::Kind::File { .. })
-            })
-        };
+        let change_at = block(&mut body, &change, Part::Change, |line| {
+            matches!(tool::row::kind(line), tool::row::Kind::File { .. })
+        });
         let result_at = block(&mut body, &result, Part::Result, |_| false);
-        if receipt {
-            block(&mut body, &argument, Part::Argument, |_| false);
-        }
         // The row keeps what the call found — a change before what it printed —
         // and the argument's leading line, unless the call's line reads it.
-        let lead = !receipt && !head_reads && !argument.is_empty();
+        let lead = !head_reads && !argument.is_empty();
         let mut shown = [&change_at, &result_at, &output_at]
             .into_iter()
             .find(|at| !at.is_empty())
@@ -225,7 +206,7 @@ impl Call {
             took: None,
             // A change is what a call shows unasked; anything else waits for
             // a click, or for the group it folds into to open with it.
-            open: !change_at.is_empty() || (receipt && !result_at.is_empty()),
+            open: !change_at.is_empty(),
             painted: RefCell::new(None),
         }
     }
@@ -269,9 +250,7 @@ impl Call {
     /// Whether what it holds is a change to files rather than output: the
     /// rows a tool drew, which want a line of their own.
     pub fn changed(&self) -> bool {
-        self.body
-            .iter()
-            .any(|part| matches!(part, Part::Change(_) | Part::Receipt(_)))
+        self.body.iter().any(|part| matches!(part, Part::Change(_)))
     }
 
     /// Whether it stands open.
@@ -318,12 +297,7 @@ impl Call {
     fn shown(&self, rows: usize) -> (usize, usize) {
         // What a row leaves out of its view is the page's as much as what it
         // has no team for: the count says how many rows it holds unseen.
-        let team = if self.lays_out() {
-            rows.saturating_sub(1)
-        } else {
-            // The transcript budgets the receipt after its lines wrap.
-            usize::MAX
-        };
+        let team = rows.saturating_sub(1);
         if team == 0 {
             return (0, 0);
         }
@@ -401,9 +375,8 @@ impl Call {
                 &mut had.lines
             }
             slot => {
-                let receipt = self.paint_receipt(paint);
                 let lines = (0..self.height_in(rows))
-                    .map(|j| self.lay(j, rows, hover == Some(j), paint, width, &receipt))
+                    .map(|j| self.lay(j, rows, hover == Some(j), paint, width))
                     .collect();
                 &mut slot
                     .insert(Painted {
@@ -427,7 +400,6 @@ impl Call {
         hovered: bool,
         paint: &Paint,
         width: usize,
-        receipt: &[Line<'static>],
     ) -> (Line<'static>, Option<Line<'static>>) {
         if j == 0 {
             return self.head(hovered, paint, width);
@@ -437,41 +409,16 @@ impl Call {
         let (body, left) = self.shown(rows);
         let line = match self.glimpse.rows().nth(j - 1).filter(|_| j <= body) {
             None if left > 0 && j == 1 + body => {
-                let hint = if self.name == Remember::NAME {
-                    "details".to_string()
-                } else {
-                    format!("{left} more")
-                };
-                Line::from(paint.action_hint(hovered, hint))
+                Line::from(paint.action_hint(hovered, format!("{left} more")))
             }
             None => Line::default(),
-            Some(at) => self.part(at, paint, team, receipt),
+            Some(at) => self.part(at, paint, team),
         };
         (line, Some(border))
     }
 
-    // Paint the receipt together so a replacement can highlight its changed text.
-    // Receipt parts are at the start of the body, in the same order.
-    fn paint_receipt(&self, paint: &Paint) -> Vec<Line<'static>> {
-        let rows: Vec<_> = self
-            .body
-            .iter()
-            .map_while(|part| match part {
-                Part::Receipt(text) => Some(text.as_str()),
-                _ => None,
-            })
-            .collect();
-        render::receipt_changes(&rows, paint)
-    }
-
     /// One row of what the call holds, in the voice its kind asks for.
-    fn part(
-        &self,
-        at: usize,
-        paint: &Paint,
-        team: usize,
-        receipt: &[Line<'static>],
-    ) -> Line<'static> {
+    fn part(&self, at: usize, paint: &Paint, team: usize) -> Line<'static> {
         match &self.body[at] {
             Part::Argument(text) => Line::from(paint.call_line(&self.name, text)),
             Part::Gap => Line::default(),
@@ -480,7 +427,6 @@ impl Call {
             Part::Output(text) => Line::from(paint.span(&paint.theme.muted, text.clone())),
             Part::Result(text) => Line::from(text.clone()),
             Part::Change(text) => render::change(text, paint, team),
-            Part::Receipt(_) => receipt[at].clone(),
         }
     }
 
@@ -533,11 +479,6 @@ impl Fold for Call {
         self.page_row(i, rows) || self.cut(width)
     }
 
-    // Receipts use the transcript's wrapped layout so long notes fit the budget.
-    fn lays_out(&self) -> bool {
-        self.name != Remember::NAME
-    }
-
     fn opening(&self, _i: usize, paint: &Paint) -> Option<Opening> {
         Some(self.page(paint))
     }
@@ -546,12 +487,11 @@ impl Fold for Call {
 impl Call {
     /// The page that reads it whole: its own line, then every row it holds.
     pub fn page(&self, paint: &Paint) -> Opening {
-        let receipt = self.paint_receipt(paint);
         let (head, border) = self.head(false, paint, usize::MAX);
         page_of(
             std::iter::once((PageLine::from(head), border))
                 .chain((0..self.body.len()).map(|at| {
-                    let line = self.part(at, paint, usize::MAX, &receipt);
+                    let line = self.part(at, paint, usize::MAX);
                     (PageLine::from(line), Some(Line::from(STEP_INDENT)))
                 }))
                 .collect(),

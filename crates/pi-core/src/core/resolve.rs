@@ -32,11 +32,8 @@ pub struct Resolved {
     /// The config's hooks, which the brief carries once armed: before then
     /// its hooks can ask no one.
     pub hooks: crate::core::hooks::Declared,
-    /// The tail of the prompt a child run stands on: the workspace anchor,
-    /// what the run is, and the instructions files. Rendered apart from the
-    /// session's own because the subagent has its own prompt and the same tree,
-    /// machine and tier, but is addressed by neither of the tool-authoring
-    /// blocks.
+    /// The tail of the prompt a child run stands on: its instructions, memory
+    /// and runtime, rendered apart from the session's own prompt.
     pub standing: std::sync::Arc<str>,
     /// Model connections available to child calls, from this configuration snapshot.
     pub subagent_models: Option<subagent::ModelResolver>,
@@ -69,8 +66,6 @@ pub struct Resolved {
     pub shelf_seen: u64,
     /// Worth saying once, at startup and at each reload.
     pub notes: Vec<String>,
-    /// Whether the run reads memory, and so may write it.
-    pub remembers: bool,
     /// The file that replaced the built-in system prompt, if one did.
     pub system: Option<PathBuf>,
     /// The files that replaced other built-in prompts.
@@ -109,7 +104,9 @@ impl PromptFiles {
             system_file(pinned).filter(|path| pinned.system.is_some() || path.is_file());
         let system = match &system_file {
             Some(path) => std::fs::read_to_string(path)
-                .with_context(|| format!("cannot read system prompt {}", path.display()))?,
+                .with_context(|| format!("cannot read system prompt {}", path.display()))?
+                .trim()
+                .to_string(),
             None => crate::core::prompt::default_system(),
         };
         let prompts = replacements()
@@ -160,21 +157,16 @@ impl PromptFiles {
     }
 
     fn system_blocks(&self) -> Vec<crate::core::prompt::Block> {
-        use crate::core::prompt::{Block, DEFAULT_SYSTEM, default_system};
+        use crate::core::prompt::{Block, default_system};
         match &self.system_file {
             Some(path) => vec![Block::new(
                 "system",
                 path.display().to_string(),
                 &self.system,
             )],
-            None if self.system == default_system() => vec![
-                Block::new("role", "built-in system", DEFAULT_SYSTEM),
-                Block::new(
-                    "execution",
-                    "built-in execution",
-                    &format!("\n\n{}", agent::EXECUTION),
-                ),
-            ],
+            None if self.system == default_system() => {
+                vec![Block::new("system", "built-in system", &self.system)]
+            }
             None => vec![Block::new("system", "provided system", &self.system)],
         }
     }
@@ -290,12 +282,9 @@ pub fn resolve(
     let skill_dirs: Vec<PathBuf> = shelf_dirs.into_iter().map(|(dir, _)| dir).collect();
     let shelf = (!pinned.no_skills).then(|| {
         let shelf = skills::Shelf::new(skill_dirs);
-        let builtins = [ARCHITECTURE];
         Arc::new(
-            builtins
+            [tool_creator(), pi_usage()]
                 .into_iter()
-                .filter_map(skills::Skill::builtin)
-                .chain([tool_creator(), pi_usage()])
                 .chain(pinned.skills.iter().cloned())
                 .fold(shelf, skills::Shelf::with_builtin),
         )
@@ -352,7 +341,7 @@ pub fn resolve(
         );
         let whose = if *project { "project" } else { "user" };
         // Offered tools win a name; between directories, the one read earlier.
-        // A tool offered after this (`bash`, `subagent`, `memory`) still keeps
+        // A tool offered after this (`bash`, `subagent`) still keeps
         // its name, and says so where it is offered.
         for script in tool::Source::tools(&**scripts) {
             let name = script.name();
@@ -427,8 +416,6 @@ pub fn resolve(
     // Appended rather than sent as a message: standing instructions don't
     // change within a run, and the system prompt is what a provider caches.
     let facts = crate::core::prompt::Standing {
-        workspace: root.to_path_buf(),
-        fenced: workspace.fenced(),
         instructions: prompt_files.instructions.clone(),
         memory: prompt_files.memory.clone(),
         day: prompt_files.day.clone(),
@@ -501,7 +488,6 @@ pub fn resolve(
         shelf,
         shelf_seen,
         notes,
-        remembers: !pinned.no_context_files,
         system: prompt_files.system_file.clone(),
         prompts: prompt_files
             .prompts
@@ -569,7 +555,6 @@ fn tool_creator() -> skills::Skill {
                 .collect(),
         )
 }
-const ARCHITECTURE: &str = include_str!("../../skills/architecture/SKILL.md");
 
 // What a session, a tool, a script or a file does: the pages the README no
 // longer carries, so the model can answer for them.
@@ -973,7 +958,7 @@ mod tests {
     }
 
     #[test]
-    fn defaults_share_execution_rules_but_replacements_replace_them_whole() {
+    fn replacements_replace_prompts_whole_and_subagent_shares_execution_rules() {
         let dir = tempfile::tempdir().unwrap();
         let workspace = tool::Workspace::new(dir.path()).unwrap();
         let settings = pi_store::settings::Settings::new(toml::Table::new().into(), None);
@@ -1003,10 +988,6 @@ mod tests {
             .unwrap();
             assert!(resolved.brief.system.starts_with(&files.system));
             assert_eq!(
-                resolved.brief.system.matches(agent::EXECUTION).count(),
-                usize::from(custom.is_none())
-            );
-            assert_eq!(
                 resolved
                     .prompt_blocks
                     .iter()
@@ -1034,7 +1015,6 @@ mod tests {
         for (name, text) in [
             ("tool-creator", super::TOOL_CREATOR),
             ("pi-usage", super::PI_USAGE),
-            ("architecture", super::ARCHITECTURE),
         ] {
             let skill = skills::Skill::builtin(text).expect("a valid built-in skill");
             assert_eq!(skill.name, name);
@@ -1108,7 +1088,7 @@ mod tests {
                     vec![("example.txt".into(), "example")]
                 );
             }
-            for name in ["tool-creator", "architecture", "caller-skill"] {
+            for name in ["tool-creator", "caller-skill"] {
                 assert_eq!(
                     resolved
                         .commands
@@ -1191,12 +1171,6 @@ mod tests {
         .unwrap();
         assert_eq!(resolved.ceiling, tool::Tier::Write);
         assert_eq!(resolved.brief.effort, llm::request::Effort::Low);
-        assert!(
-            resolved
-                .brief
-                .system
-                .contains("can change files only inside the workspace")
-        );
         assert!(resolved.brief.system.ends_with("Review carefully."));
         let block_bytes: usize = resolved.prompt_blocks.iter().map(|b| b.bytes).sum();
         assert_eq!(block_bytes, resolved.brief.system.len());

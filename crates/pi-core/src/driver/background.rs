@@ -2255,13 +2255,10 @@ impl ::execution::channel::Channel for Handle {
 #[async_trait]
 impl Controls for Commands {
     fn description(&self) -> &str {
-        "These controls manage background commands and tasks. \
-             Tasks without restart support cannot be restarted. \
-             Call without `command` to list background commands. \
-             `output` reads a command's latest output; \
-             `stop` stops commands; \
-             `restart` runs a command again under its existing ID, stopping the previous run first, \
-             instead of starting a duplicate."
+        "Background controls: call without `command` to list. \
+             `stop` stops commands; `restart` reruns one under its existing ID, \
+             stopping the previous run first; `output` reads a command's latest output. \
+             Tasks without restart support cannot be restarted."
     }
 
     fn parameters(&self) -> serde_json::Map<String, Value> {
@@ -2286,9 +2283,8 @@ impl Controls for Commands {
             json!({
                 "type": "boolean",
                 "description": format!(
-                    "With `output`: wait until each named command prints something new, \
-                     sends a result, or ends, then read only what is new. \
-                     The wait ends after {} at most.",
+                    "With `output`: wait until each named command prints new output, \
+                     sends a result, or ends; read only what is new. At most {}.",
                     llm::figures::elapsed(tool::limit::MAX_CALL),
                 ),
             }),
