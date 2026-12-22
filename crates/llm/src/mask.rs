@@ -4,21 +4,24 @@
 //! the way in, so a run that reads a key out of a file and pastes it into a
 //! command still works while the vendor only ever sees the token.
 
+mod replay;
+mod request;
+
+pub use replay::{ReplayText, Restorations, RestoredRange};
+
+use request::RequestMask;
 use std::borrow::Cow;
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::ops::Range;
 use std::pin::Pin;
-use std::sync::{Arc, LazyLock, Mutex, PoisonError, RwLock};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, PoisonError, RwLock};
 use std::task::{Context, Poll};
 
 use async_trait::async_trait;
 use futures::stream::{BoxStream, Stream, StreamExt};
-use serde_json::Value;
 use sha2::{Digest, Sha256};
 
-use crate::message::{
-    AssistantContent, Image, Message, ReasoningContent, ToolResultContent, UserContent,
-};
 use crate::model::ModelSpec;
 use crate::request::Request;
 use crate::stream::{BlockKind, StreamEvent};
@@ -27,60 +30,6 @@ use crate::{LlmError, Result};
 
 type Buckets = [Vec<usize>; 256];
 
-// Discovery borrows the request. Rewriting visits the same fields mutably.
-// Both leave signatures and encoded image data untouched.
-macro_rules! visit_request_text {
-    ($req:ident, $text:expr, $json:expr $(, $mutable:tt)?) => {{
-        if let Some(system) = &$($mutable)? $req.system {
-            ($text)(system);
-        }
-        for message in &$($mutable)? $req.messages {
-            match message {
-                Message::System { content } => ($text)(content),
-                Message::User { content } => {
-                    for part in content {
-                        match part {
-                            UserContent::Text(part) => ($text)(&$($mutable)? part.text),
-                            UserContent::ToolResult(result) => {
-                                for part in &$($mutable)? result.content {
-                                    match part {
-                                        ToolResultContent::Text(part) => {
-                                            ($text)(&$($mutable)? part.text);
-                                        }
-                                        ToolResultContent::Json { value } => ($json)(value),
-                                        ToolResultContent::Image(_) => {}
-                                    }
-                                }
-                            }
-                            UserContent::Image(Image::Url { url }) => ($text)(url),
-                            UserContent::Image(Image::Base64 { .. }) => {}
-                        }
-                    }
-                }
-                Message::Assistant { content } => {
-                    for part in content {
-                        match part {
-                            AssistantContent::Text(part) => ($text)(&$($mutable)? part.text),
-                            AssistantContent::ToolCall(call) => ($json)(&$($mutable)? call.args),
-                            AssistantContent::Reasoning(reasoning) => {
-                                for part in &$($mutable)? reasoning.content {
-                                    if let ReasoningContent::Text { text, .. } = part {
-                                        ($text)(text);
-                                    }
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-        }
-        for tool in &$($mutable)? $req.tools {
-            ($text)(&$($mutable)? tool.description);
-            ($json)(&$($mutable)? tool.input_schema);
-        }
-    }};
-}
-
 #[derive(Clone, Debug)]
 pub struct Mask {
     key: [u8; 32],
@@ -88,6 +37,7 @@ pub struct Mask {
     entries: Vec<Entry>,
     token_buckets: Buckets,
     value_buckets: Buckets,
+    restorations: Option<Restorations>,
 }
 
 #[derive(Clone, Debug)]
@@ -95,28 +45,8 @@ struct Entry {
     token: String,
     name: Option<String>,
     value: String,
-}
-
-// How many times each token has left, across every set this process built: a
-// wire may hold an older set than the one armed now, and the count is about
-// what the vendor saw, not about which instance saw it.
-static HITS: LazyLock<Mutex<HashMap<String, u64>>> = LazyLock::new(|| Mutex::new(HashMap::new()));
-
-fn counted(token: &str) -> u64 {
-    HITS.lock()
-        .unwrap_or_else(PoisonError::into_inner)
-        .get(token)
-        .copied()
-        .unwrap_or(0)
-}
-
-fn count(token: &str) {
-    let mut hits = HITS.lock().unwrap_or_else(PoisonError::into_inner);
-    if let Some(count) = hits.get_mut(token) {
-        *count += 1;
-    } else {
-        hits.insert(token.to_owned(), 1);
-    }
+    // A request can still be using an older snapshot of this entry.
+    hits: Arc<AtomicU64>,
 }
 
 /// A masked value's source, abbreviated display, and replacement count.
@@ -141,8 +71,23 @@ const HEAD: usize = 4;
 
 fn head_chars(len: usize) -> usize {
     match len {
-        0..12 => 1,
+        0..4 => 0,
+        4..12 => 1,
         _ => HEAD,
+    }
+}
+
+impl Entry {
+    fn footprint(&self) -> Footprint {
+        let len = self.value.chars().count();
+        let shown = head_chars(len);
+        Footprint {
+            name: self.name.clone(),
+            head: crate::slice::head_chars(&self.value, shown).to_owned(),
+            tail: crate::slice::tail_chars(&self.value, shown).to_owned(),
+            len,
+            hits: self.hits.load(Ordering::Relaxed),
+        }
     }
 }
 
@@ -155,6 +100,7 @@ impl Mask {
             entries: Vec::new(),
             token_buckets: std::array::from_fn(|_| Vec::new()),
             value_buckets: std::array::from_fn(|_| Vec::new()),
+            restorations: None,
         }
     }
 
@@ -169,22 +115,30 @@ impl Mask {
     }
 
     fn insert(&mut self, name: Option<&str>, value: &str, pending: &HashSet<&str>) -> Result<()> {
-        let Some(&first) = value.as_bytes().first() else {
-            return Ok(());
-        };
-        if self.contains_value(value, first) {
+        if value.is_empty() || self.contains(value) {
             return Ok(());
         }
         let token = self.allocate(value, pending)?;
-        let index = self.entries.len();
-        self.token_buckets[token.as_bytes()[0] as usize].push(index);
-        self.value_buckets[first as usize].push(index);
-        self.entries.push(Entry {
+        self.push(Entry {
             token,
             name: name.map(str::to_string),
             value: value.to_string(),
+            hits: Arc::default(),
         });
         Ok(())
+    }
+
+    fn push(&mut self, entry: Entry) {
+        let index = self.entries.len();
+        self.token_buckets[entry.token.as_bytes()[0] as usize].push(index);
+        self.value_buckets[entry.value.as_bytes()[0] as usize].push(index);
+        self.entries.push(entry);
+    }
+
+    fn entry(&self, value: &str) -> Option<&Entry> {
+        let first = *value.as_bytes().first()?;
+        self.entries_in(&self.value_buckets[first as usize])
+            .find(|entry| entry.value == value)
     }
 
     /// Every value in `text` as its token. Nothing else is touched.
@@ -203,7 +157,7 @@ impl Mask {
                 from = start + 1;
                 continue;
             };
-            count(&entry.token);
+            entry.hits.fetch_add(1, Ordering::Relaxed);
             let out = out.get_or_insert_with(|| String::with_capacity(text.len()));
             out.push_str(&text[copied..start]);
             out.push_str(&entry.token);
@@ -213,22 +167,13 @@ impl Mask {
         finish_rewrite(text, out, copied)
     }
 
-    fn cover_field(&self, text: &mut String) {
-        rewrite_field(text, |text| self.covered(text));
-    }
-
     /// The same request with every text it carries covered: this is what a
     /// wire is handed. An opaque payload is left exactly as it came — a
     /// signature is verified byte for byte, and image data is not text.
     pub fn cover_request(&self, req: &Request) -> Request {
         let mut out = req.clone();
         if !self.is_empty() {
-            visit_request_text!(
-                out,
-                |text| self.cover_field(text),
-                |value| map_json(value, &|text| self.covered(text)),
-                mut
-            );
+            out.rewrite_text(None, |text| self.covered(text));
         }
         out
     }
@@ -262,10 +207,7 @@ impl Mask {
 
     /// Whether this set already holds `value`.
     pub fn contains(&self, value: &str) -> bool {
-        match value.as_bytes().first() {
-            Some(&first) => self.contains_value(value, first),
-            None => false,
-        }
+        self.entry(value).is_some()
     }
 
     /// Whether `value` is a token this set issued: a token seen again in the
@@ -305,27 +247,9 @@ impl Mask {
         spans
     }
 
-    fn secrets_in(&self, text: &str) -> Vec<crate::secret::Found> {
-        let spans = self.token_spans(text);
-        crate::secret::secrets_in_except(text, &spans)
-    }
-
     /// Every value as the listing shows it, in the order they were found.
     pub fn footprints(&self) -> Vec<Footprint> {
-        self.entries
-            .iter()
-            .map(|entry| {
-                let len = entry.value.chars().count();
-                let shown = head_chars(len);
-                Footprint {
-                    name: entry.name.clone(),
-                    head: crate::slice::head_chars(&entry.value, shown).to_owned(),
-                    tail: crate::slice::tail_chars(&entry.value, shown).to_owned(),
-                    len,
-                    hits: counted(&entry.token),
-                }
-            })
-            .collect()
+        self.entries.iter().map(Entry::footprint).collect()
     }
 
     /// Restore complete tokens and hold a trailing prefix for the next delta.
@@ -352,6 +276,9 @@ impl Mask {
             if let Some(entry) = entry {
                 let out = out.get_or_insert_with(|| String::with_capacity(text.len()));
                 out.push_str(&text[copied..start]);
+                if let Some(echoes) = &self.restorations {
+                    echoes.remember(&entry.value);
+                }
                 if json {
                     let quoted = serde_json::to_string(&entry.value).expect("a string serialises");
                     out.push_str(&quoted[1..quoted.len() - 1]);
@@ -388,16 +315,18 @@ impl Mask {
         bucket.iter().map(|&index| &self.entries[index])
     }
 
-    fn contains_value(&self, value: &str, first: u8) -> bool {
-        self.entries_in(&self.value_buckets[first as usize])
-            .any(|entry| entry.value == value)
-    }
-
     fn allocate(&self, value: &str, pending: &HashSet<&str>) -> Result<String> {
         let body = value.strip_prefix("Bearer ").unwrap_or(value);
         let body = body.strip_prefix("sk-").unwrap_or(body);
         let body = if body.is_empty() { value } else { body };
         let prefix = &value[..value.len() - body.len()];
+        // A one-character configuration stub must never turn an ordinary
+        // character of the reply into a credential.
+        let body = if value.chars().nth(3).is_none() {
+            "placeholdervalue"
+        } else {
+            body
+        };
         let kind = Kind::of(body);
         let length = body.chars().count();
         let seed = self.expand(value, kind.bytes(length));
@@ -424,6 +353,15 @@ impl Mask {
 
     // Expand the seed by hashing once per block of replacement bytes.
     fn expand(&self, value: &str, count: usize) -> Vec<u8> {
+        // Hash a large input only once. Re-reading it for every output
+        // block makes a pasted attachment take quadratic time to mask.
+        let seed;
+        let input = if value.len() > 4096 {
+            seed = Sha256::digest(value.as_bytes());
+            &seed[..]
+        } else {
+            value.as_bytes()
+        };
         let mut out = Vec::with_capacity(count);
         for (round, start) in (0..count).step_by(Sha256::output_size()).enumerate() {
             let mut digest = Sha256::new();
@@ -431,7 +369,7 @@ impl Mask {
             // Keep the first candidate from the original salted format.
             digest.update(0u64.to_le_bytes());
             digest.update((round as u64).to_le_bytes());
-            digest.update(value.as_bytes());
+            digest.update(input);
             let block = digest.finalize();
             out.extend_from_slice(&block[..block.len().min(count - start)]);
         }
@@ -562,42 +500,6 @@ fn finish_rewrite(text: &str, out: Option<String>, copied: usize) -> Cow<'_, str
     }
 }
 
-fn rewrite_field(text: &mut String, rewrite: impl FnOnce(&str) -> Cow<'_, str>) {
-    if let Cow::Owned(changed) = rewrite(text) {
-        *text = changed;
-    }
-}
-
-// Object keys can carry secrets too. Rebuild only those that matched.
-fn map_json(value: &mut Value, rewrite: &impl Fn(&str) -> Cow<'_, str>) {
-    match value {
-        Value::String(text) => rewrite_field(text, rewrite),
-        Value::Array(items) => {
-            for item in items {
-                map_json(item, rewrite);
-            }
-        }
-        Value::Object(map) => {
-            let rewritten: Vec<_> = map
-                .keys()
-                .filter_map(|key| match rewrite(key) {
-                    Cow::Owned(changed) if key != &changed => Some((key.clone(), changed)),
-                    _ => None,
-                })
-                .collect();
-            for (was, now) in rewritten {
-                if let Some(item) = map.remove(&was) {
-                    map.insert(now, item);
-                }
-            }
-            for item in map.values_mut() {
-                map_json(item, rewrite);
-            }
-        }
-        _ => {}
-    }
-}
-
 /// What turns a stream of deltas back into prose: text that ends inside a
 /// token waits for the delta that completes it, kept apart by block index.
 #[derive(Debug)]
@@ -651,16 +553,35 @@ impl Restorer {
     }
 }
 
-/// The set a process sends through: armed by whoever resolved the config,
-/// read by a wire at each request. One cell rather than one set per wire, so
-/// a value found later is covered from the next request on, and a run with two
-/// checkouts open masks what either of them named.
+/// Transports share the initial mask and look up discoveries by conversation.
+/// A reload can replace the transport without losing that conversation's set.
 #[derive(Debug, Default)]
-pub struct Armed(RwLock<Option<Arc<Mask>>>);
+pub struct Armed(RwLock<Option<Sessions>>);
+
+#[derive(Debug)]
+struct Sessions {
+    initial: Arc<Mask>,
+    learned: HashMap<String, Arc<Mask>>,
+    counts: HashMap<String, BTreeMap<String, Footprint>>,
+}
+
+impl Sessions {
+    fn new(initial: Arc<Mask>) -> Self {
+        Self {
+            initial,
+            learned: HashMap::new(),
+            counts: HashMap::new(),
+        }
+    }
+
+    fn get(&self, session: &str) -> &Arc<Mask> {
+        self.learned.get(session).unwrap_or(&self.initial)
+    }
+}
 
 impl Armed {
     pub fn arm(&self, mask: Option<Arc<Mask>>) {
-        *self.0.write().unwrap_or_else(PoisonError::into_inner) = mask;
+        *self.0.write().unwrap_or_else(PoisonError::into_inner) = mask.map(Sessions::new);
     }
 
     /// Load the mask if none is armed, keeping a mask installed concurrently.
@@ -674,52 +595,90 @@ impl Armed {
         self.0
             .write()
             .unwrap_or_else(PoisonError::into_inner)
-            .get_or_insert_with(|| Arc::new(mask));
+            .get_or_insert_with(|| Sessions::new(Arc::new(mask)));
         true
     }
 
-    /// The set a request is covered with: what was found in it added to the
-    /// armed one. `None` when nothing is armed, so the request goes as it is.
-    ///
-    /// # Errors
-    ///
-    /// Returns an error if a newly found value has no free token of its shape.
-    pub fn absorb(&self, mut found: Vec<crate::secret::Found>) -> Result<Option<Arc<Mask>>> {
-        let mut seen = HashSet::new();
-        found.retain(|(_, value)| seen.insert(value.clone()));
-        if found.is_empty() {
-            return Ok(self.current());
+    pub fn current_for(&self, session: &str) -> Option<Arc<Mask>> {
+        let state = self.0.read().unwrap_or_else(PoisonError::into_inner);
+        state.as_ref().map(|sets| Arc::clone(sets.get(session)))
+    }
+
+    pub fn footprints(&self, session: &str) -> Option<Vec<Footprint>> {
+        let state = self.0.read().unwrap_or_else(PoisonError::into_inner);
+        let counts = &state.as_ref()?.counts;
+        Some(
+            counts
+                .get(session)
+                .map(|rows| rows.values().cloned().collect())
+                .unwrap_or_default(),
+        )
+    }
+
+    pub fn forget_session(&self, session: &str) {
+        let mut state = self.0.write().unwrap_or_else(PoisonError::into_inner);
+        if let Some(sets) = state.as_mut() {
+            sets.learned.remove(session);
+            sets.counts.remove(session);
         }
-        let Some(current) = self.current() else {
+    }
+
+    fn record(&self, session: &str, issued: &Mask) {
+        let mut state = self.0.write().unwrap_or_else(PoisonError::into_inner);
+        let Some(sets) = state.as_mut() else { return };
+        let rows = sets.counts.entry(session.to_owned()).or_default();
+        for entry in &issued.entries {
+            if let Some(row) = rows.get_mut(&entry.token) {
+                row.hits += entry.hits.load(Ordering::Relaxed);
+            } else {
+                rows.insert(entry.token.clone(), entry.footprint());
+            }
+        }
+    }
+
+    /// The mask for callers without a session id.
+    pub fn current(&self) -> Option<Arc<Mask>> {
+        self.current_for("")
+    }
+
+    /// Extend the mask for callers without a session id.
+    pub fn absorb(&self, found: Vec<crate::secret::Found>) -> Result<Option<Arc<Mask>>> {
+        self.absorb_for("", found, &HashSet::new())
+    }
+
+    fn absorb_for(
+        &self,
+        session: &str,
+        mut found: Vec<crate::secret::Found>,
+        reserved: &HashSet<String>,
+    ) -> Result<Option<Arc<Mask>>> {
+        if found.is_empty() {
+            return Ok(self.current_for(session));
+        }
+
+        // Another request may have added a value during discovery. Publish
+        // the whole batch together, only after every token was allocated.
+        let mut state = self.0.write().unwrap_or_else(PoisonError::into_inner);
+        let Some(sets) = state.as_mut() else {
             return Ok(None);
         };
+        let current = sets.get(session);
         found.retain(|(_, value)| !current.contains(value) && !current.is_token(value));
         if found.is_empty() {
-            return Ok(Some(current));
+            return Ok(Some(Arc::clone(current)));
         }
-        let mut slot = self.0.write().unwrap_or_else(PoisonError::into_inner);
-        let Some(current) = slot.as_ref() else {
-            return Ok(None);
-        };
-        found.retain(|(_, value)| !current.contains(value) && !current.is_token(value));
-        if found.is_empty() {
-            return Ok(slot.clone());
-        }
-        let pending = found.iter().map(|(_, value)| value.as_str()).collect();
+        let pending = found
+            .iter()
+            .map(|(_, value)| value.as_str())
+            .chain(reserved.iter().map(String::as_str))
+            .collect();
         let mut next = current.as_ref().clone();
         for (name, value) in &found {
             next.insert(name.as_deref(), value, &pending)?;
         }
         let next = Arc::new(next);
-        *slot = Some(Arc::clone(&next));
+        sets.learned.insert(session.to_owned(), Arc::clone(&next));
         Ok(Some(next))
-    }
-
-    pub fn current(&self) -> Option<Arc<Mask>> {
-        self.0
-            .read()
-            .unwrap_or_else(PoisonError::into_inner)
-            .clone()
     }
 
     fn is_armed(&self) -> bool {
@@ -730,52 +689,29 @@ impl Armed {
     }
 }
 
-// Every text a request carries, read for what only a credential looks like.
-fn secrets_in_request(req: &Request, current: &Mask) -> Vec<crate::secret::Found> {
-    let mut found = Vec::new();
-    let mut seen = HashSet::new();
-    let mut take = |value: &str| {
-        for (name, secret) in current.secrets_in(value) {
-            if !current.contains(&secret)
-                && !current.is_token(&secret)
-                && seen.insert(secret.clone())
-            {
-                found.push((name, secret));
-            }
-        }
-    };
-    visit_request_text!(req, take, |value| for_json_text(value, &mut take));
-    found
-}
-
-fn for_json_text(value: &Value, take: &mut impl FnMut(&str)) {
-    match value {
-        Value::String(text) => take(text),
-        Value::Array(items) => {
-            for item in items {
-                for_json_text(item, take);
-            }
-        }
-        Value::Object(map) => {
-            for (key, item) in map {
-                take(key);
-                for_json_text(item, take);
-            }
-        }
-        _ => {}
-    }
-}
-
 /// A wire whose traffic is covered: what leaves carries tokens, and what
 /// comes back carries the values again.
 pub struct Masked {
     inner: Arc<dyn Transport>,
     armed: Arc<Armed>,
+    configured: Vec<String>,
 }
 
 impl Masked {
     pub fn new(inner: Arc<dyn Transport>, armed: Arc<Armed>) -> Self {
-        Self { inner, armed }
+        Self {
+            inner,
+            armed,
+            configured: Vec::new(),
+        }
+    }
+
+    /// Explicit credentials do not need a name or recognizable shape in text.
+    pub fn with_credentials(mut self, keys: impl IntoIterator<Item = String>) -> Self {
+        self.configured = keys.into_iter().filter(|k| !k.is_empty()).collect();
+        self.configured.sort_unstable();
+        self.configured.dedup();
+        self
     }
 }
 
@@ -790,22 +726,13 @@ impl Transport for Masked {
         spec: &ModelSpec,
         req: &Request,
     ) -> Result<BoxStream<'static, Result<StreamEvent>>> {
-        let mask = if let Some(current) = self.armed.current() {
-            let found = secrets_in_request(req, &current);
-            if found.is_empty() {
-                Some(current)
-            } else {
-                self.armed.absorb(found)?
-            }
-        } else {
-            None
-        };
-        let Some(mask) = mask.filter(|mask| !mask.is_empty()) else {
+        let Some(call) = RequestMask::prepare(req, spec, &self.armed, &self.configured)? else {
             return self.inner.stream(spec, req).await;
         };
-        let covered = mask.cover_request(req);
-        let events = self.inner.stream(spec, &covered).await?;
-        Ok(Restored::new(events, mask).boxed())
+        let events = self.inner.stream(spec, &call.request).await?;
+        self.armed
+            .record(req.session_id.as_deref().unwrap_or_default(), &call.issued);
+        Ok(Restored::new(events, call.issued).boxed())
     }
 }
 
@@ -869,7 +796,7 @@ impl Restored {
             } => {
                 self.release_all();
                 for part in &mut content {
-                    self.restore_content(part);
+                    part.rewrite_text(|text| self.restorer.mask.restored(text));
                 }
                 self.queued
                     .push_back(StreamEvent::Complete { content, invalid });
@@ -900,25 +827,6 @@ impl Restored {
                 StreamEvent::ReasoningDelta { index, delta: tail }
             }
             _ => StreamEvent::TextDelta { index, delta: tail },
-        }
-    }
-
-    fn restore_content(&self, content: &mut AssistantContent) {
-        let mask = &self.restorer.mask;
-        match content {
-            AssistantContent::Text(text) => {
-                rewrite_field(&mut text.text, |text| mask.restored(text));
-            }
-            AssistantContent::ToolCall(call) => {
-                map_json(&mut call.args, &|text| mask.restored(text));
-            }
-            AssistantContent::Reasoning(reasoning) => {
-                for part in &mut reasoning.content {
-                    if let ReasoningContent::Text { text, .. } = part {
-                        rewrite_field(text, |text| mask.restored(text));
-                    }
-                }
-            }
         }
     }
 }
@@ -1185,6 +1093,61 @@ mod tests {
         assert!(!wire.contains(value), "{wire}");
     }
 
+    #[test]
+    fn a_credential_can_spell_a_schema_keyword_or_type() {
+        let s = mask(
+            KEY,
+            &[
+                "object",
+                "string",
+                "properties",
+                "description",
+                "required",
+                "command",
+                "hunter2",
+            ],
+        );
+        let mut req = request_carrying("hunter2", false);
+        let schema = json!({
+            "type": "object",
+            "properties": {
+                "command": { "type": "string" },
+                "hunter2": { "type": "string", "examples": ["hunter2"] },
+                "description": { "anyOf": [
+                    { "type": ["string", "null"], "default": "hunter2" },
+                    { "$ref": "#/$defs/string" }
+                ] }
+            },
+            "required": ["description"],
+            "x-example": "hunter2",
+            "$defs": { "string": { "type": "string", "description": "hunter2" } }
+        });
+        req.tools[0].input_schema = schema.clone();
+        let mut inspected = Vec::new();
+        req.visit_text(None, |text, _, _| {
+            if s.contains(text) {
+                inspected.push(text.to_owned());
+            }
+        });
+        // The example, extension, default and description carry data.
+        assert_eq!(inspected, ["hunter2"; 4]);
+        let covered = s.cover_request(&req);
+        let mut expected = schema;
+        let token = json!(s.cover("hunter2"));
+        expected["x-example"] = token.clone();
+        expected["properties"]["hunter2"]["examples"][0] = token.clone();
+        expected["properties"]["description"]["anyOf"][0]["default"] = token.clone();
+        expected["$defs"]["string"]["description"] = token;
+        assert_eq!(covered.tools[0].input_schema, expected);
+        let Message::Assistant { content } = &covered.messages[2] else {
+            panic!()
+        };
+        let AssistantContent::ToolCall(call) = &content[0] else {
+            panic!()
+        };
+        assert_eq!(call.args["command"], format!("echo {}", s.cover("hunter2")));
+    }
+
     // A signature is verified by the vendor byte for byte, an encrypted block
     // is theirs to read, and image data is not text — covering any of them
     // either earns a 400 or spends a scan on a megabyte that cannot match.
@@ -1334,7 +1297,7 @@ mod tests {
                     }),
                     AssistantContent::Reasoning(Reasoning {
                         id: None,
-                        by: None,
+                        by: Some(ModelSpec::test().model),
                         content: vec![ReasoningContent::Text {
                             text: format!("thinking of {token}"),
                             signature: Some("original-signature".into()),
@@ -1391,7 +1354,7 @@ mod tests {
         };
         let armed = Arc::new(Armed::default());
         let masked = Masked::new(Arc::new(wire), Arc::clone(&armed));
-        let value = "sk-late-0123456789";
+        let value = "opaque-account-value";
         let spec = ModelSpec::test();
         let request = request_carrying(value, false);
         let call = |seen: &Arc<Mutex<Option<Request>>>| {
@@ -1401,7 +1364,7 @@ mod tests {
             wire_json(&seen.lock().expect("unpoisoned").clone().expect("a call"))
         };
 
-        // Nothing armed yet: the request goes as it is.
+        // Without a recognisable credential, no key is needed yet.
         assert!(call(&seen).contains(value));
 
         armed.arm(Some(mask(KEY, &[value])));
@@ -1430,16 +1393,202 @@ mod tests {
         ));
         let _ = block_on(masked.stream(&spec, &request)).expect("a stream");
         let wire = wire_json(&seen.lock().expect("unpoisoned").clone().expect("a call"));
-        let mask = armed.current().expect("armed");
-        for value in [value, "sk-...", &other, "changeme"] {
-            assert!(mask.contains(value));
-            assert!(!wire.contains(value), "{wire}");
-            let token = mask.cover(value);
-            assert_eq!(token.len(), value.len());
-            assert!(wire.contains(&token), "{wire}");
-            assert_eq!(mask.restore(&token), value);
+        let known = armed.current().expect("armed");
+        assert!(known.contains(value));
+        assert!(wire.contains(&known.cover(value)));
+        assert!(!wire.contains(value));
+        for local in ["sk-...", &other, "changeme"] {
+            assert!(!known.contains(local));
+            assert!(!wire.contains(local), "{wire}");
         }
-        assert!(mask.cover("sk-...").starts_with("sk-"));
+        assert!(wire.contains("OPENAI_API_KEY=sk-"));
+        assert_eq!(armed.footprints("").unwrap().len(), 4);
+    }
+
+    #[test]
+    fn discoveries_follow_the_session_across_transports() {
+        let armed = Arc::new(Armed::default());
+        armed.arm(Some(Arc::new(Mask::new(KEY))));
+        let send = |session: &str, text: &str| {
+            let seen = Arc::new(Mutex::new(None));
+            let wire = Canned {
+                events: vec![],
+                seen: Arc::clone(&seen),
+            };
+            let masked = Masked::new(Arc::new(wire), Arc::clone(&armed));
+            let req = Request {
+                session_id: Some(session.into()),
+                system: Some(text.into()),
+                ..Request::default()
+            };
+            let _ = block_on(masked.stream(&ModelSpec::test(), &req)).expect("stream");
+            seen.lock().unwrap().take().unwrap().system.unwrap()
+        };
+        let first = send("a", "KEY=command");
+        assert_ne!(first, "KEY=command");
+        assert_eq!(send("a", "command"), "command");
+        assert_eq!(send("b", "command"), "command");
+        assert_eq!(send("b", "KEY=command"), first);
+        assert_eq!(armed.footprints("a").unwrap()[0].hits, 1);
+        assert_eq!(armed.footprints("b").unwrap()[0].hits, 1);
+
+        let url = send("a", "postgres://user:mydbpass@db");
+        let token = send("a", "mydbpass");
+        assert_ne!(token, "mydbpass");
+        assert!(url.contains(&token));
+        assert_eq!(send("b", "mydbpass"), "mydbpass");
+        armed.forget_session("b");
+        assert!(armed.footprints("b").unwrap().is_empty());
+        assert_eq!(
+            armed
+                .footprints("a")
+                .unwrap()
+                .iter()
+                .map(|row| row.hits)
+                .sum::<u64>(),
+            3
+        );
+    }
+
+    #[test]
+    fn only_the_matched_positions_and_their_reply_tokens_are_substituted() {
+        let old = "sk-old-123456789abcdefghi";
+        let known = mask(KEY, &[old]);
+        let old_token = known.cover(old);
+        assert_eq!(known.cover("production"), "production");
+        let token = mask(KEY, &["production"]).cover("production");
+        let request = Request {
+            system: Some("示例 password=production env=production KEY=production".into()),
+            messages: vec![
+                Message::System {
+                    content: old.into(),
+                },
+                Message::Assistant {
+                    content: vec![
+                        AssistantContent::Reasoning(Reasoning {
+                            id: None,
+                            by: Some("elsewhere".into()),
+                            content: vec![ReasoningContent::Text {
+                                text: old.into(),
+                                signature: None,
+                            }],
+                        }),
+                        AssistantContent::ToolCall(ToolCall {
+                            id: "call".into(),
+                            name: "deploy".into(),
+                            args: json!({"password":"production","env":"production"}),
+                        }),
+                    ],
+                },
+            ],
+            ..Request::default()
+        };
+        let restored = request.restorations.clone();
+        let echo = format!("{old_token} {token}");
+        let (events, seen) = drain_with(
+            request,
+            vec![
+                StreamEvent::TextDelta {
+                    index: 0,
+                    delta: echo.clone(),
+                },
+                StreamEvent::Complete {
+                    content: vec![AssistantContent::Text(Text { text: echo })],
+                    invalid: vec![],
+                },
+            ],
+            &known,
+        );
+        let sent = seen.unwrap();
+        assert_eq!(
+            sent.system.unwrap(),
+            format!("示例 password={token} env=production KEY={token}")
+        );
+        let Message::Assistant { content } = &sent.messages[1] else {
+            panic!()
+        };
+        let AssistantContent::ToolCall(call) = &content[1] else {
+            panic!()
+        };
+        assert_eq!(call.args, json!({"password":token,"env":"production"}));
+        let expected = format!("{old_token} production");
+        assert_eq!(text_of(&events), expected);
+        let StreamEvent::Complete { content, .. } = events.last().unwrap() else {
+            panic!()
+        };
+        let AssistantContent::Text(text) = &content[0] else {
+            panic!()
+        };
+        assert_eq!(text.text, expected);
+
+        // A bare echo in an answer or a tool result must remain protected
+        // even after the original assignment has left the context.
+        let marks = restored.locations(ReplayText::Answer(content));
+        assert_eq!(marks.len(), 1);
+        let next = Request {
+            messages: vec![
+                Message::Assistant {
+                    content: content.clone(),
+                },
+                Message::User {
+                    content: vec![
+                        UserContent::ToolResult(ToolResult::text("call", "deploy", "production")),
+                        UserContent::Text(Text {
+                            text: "env=production".into(),
+                        }),
+                    ],
+                },
+            ],
+            ..Request::default()
+        };
+        next.restorations
+            .recover(ReplayText::Answer(content), &marks);
+        let armed = Armed::default();
+        let prepare = || RequestMask::prepare(&next, &ModelSpec::test(), &armed, &[]);
+        assert!(prepare().is_err());
+        armed.arm(Some(mask(KEY, &[])));
+        let sent = prepare().unwrap().unwrap().request;
+        let wire = wire_json(&sent);
+        assert_eq!(wire.matches("production").count(), 1);
+        assert!(wire.contains("env=production"));
+        assert_eq!(wire.matches(&token).count(), 2);
+    }
+
+    #[test]
+    fn configured_and_identified_credentials_cover_earlier_bare_occurrences() {
+        let armed = Armed::default();
+        let request = Request {
+            system: Some("plain-config-value database-pass password=database-pass".into()),
+            messages: vec![
+                Message::System {
+                    content: "ignored".into(),
+                },
+                Message::User {
+                    content: vec![UserContent::Text(Text {
+                        text: "postgres://user:database-pass@host redis://u:abcd@host abcdefghi"
+                            .into(),
+                    })],
+                },
+            ],
+            ..Request::default()
+        };
+        let keys = ["plain-config-value".to_string(), "abcd".to_string()];
+        let prepare = || RequestMask::prepare(&request, &ModelSpec::test(), &armed, &keys);
+        assert!(prepare().is_err());
+        armed.arm(Some(Arc::new(Mask::new(KEY))));
+        let call = prepare().unwrap().unwrap();
+        let outgoing = wire_json(&call.request);
+        assert!(outgoing.contains("abcdefghi"));
+        assert!(!outgoing.contains(":abcd@host"));
+        for value in ["plain-config-value", "database-pass"] {
+            assert!(!outgoing.contains(value));
+            assert!(armed.current().unwrap().contains(value));
+            assert!(call.issued.contains(value));
+        }
+        assert_eq!(
+            call.issued.restore(call.request.system.as_deref().unwrap()),
+            request.system.unwrap()
+        );
     }
 
     #[test]
@@ -1620,7 +1769,18 @@ mod tests {
     }
 
     fn drain(events: Vec<StreamEvent>, mask: &Arc<Mask>) -> (Vec<StreamEvent>, Option<Request>) {
-        drain_with(Request::default(), events, mask)
+        // The model can only echo tokens that this request issued.
+        let request = Request {
+            system: Some(
+                mask.entries
+                    .iter()
+                    .map(|e| e.value.as_str())
+                    .collect::<Vec<_>>()
+                    .join(" "),
+            ),
+            ..Request::default()
+        };
+        drain_with(request, events, mask)
     }
 
     fn drain_with(

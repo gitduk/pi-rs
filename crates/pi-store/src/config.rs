@@ -134,7 +134,7 @@ impl TeamDirector {
         let base_url = expand_base_url(self.base_url.as_deref()?.trim());
         let model = self.model.clone()?;
         let api_key = match self.api_key.as_deref() {
-            Some(raw) => Some(expand_keys(std::iter::once(raw)).next()?),
+            Some(raw) => Some(EnvCache::default().resolve(raw)?),
             None => None,
         };
         Some(ResolvedDirector {
@@ -502,6 +502,13 @@ pub struct Settled {
     pub tier: TierArg,
 }
 
+pub struct ConnectionKeys {
+    /// Only this provider's keys, in rotation order.
+    pub selected: Vec<String>,
+    /// All configured credentials to protect, including the selected keys.
+    pub all: Vec<String>,
+}
+
 impl Config {
     /// The spec for a model name. Every name resolves: an entry only ever
     /// supplies facts the defaults get wrong.
@@ -604,6 +611,33 @@ impl Config {
             .ok()
             .map(|(_, provider)| provider.keys())
             .unwrap_or_default()
+    }
+
+    /// Resolve each key once for a spec returned by `find`. All providers
+    /// and the director share one lazy read of the environment file.
+    pub fn connection_keys(&self, spec: &ModelSpec) -> ConnectionKeys {
+        let mut env = EnvCache::default();
+        let mut selected = Vec::new();
+        let mut all = Vec::new();
+        let active = spec.provider();
+        for (name, provider) in &self.provider {
+            let keys = provider.written().filter_map(|raw| env.resolve(raw));
+            if Some(name.as_str()) == active {
+                selected.extend(keys);
+            } else {
+                all.extend(keys);
+            }
+        }
+        all.extend_from_slice(&selected);
+        // An incomplete connection can still have a real credential.
+        if let Some(raw) = self
+            .team_director
+            .as_ref()
+            .and_then(|d| d.api_key.as_deref())
+        {
+            all.extend(env.resolve(raw));
+        }
+        ConnectionKeys { selected, all }
     }
 
     /// Flag > the files > the built-in default.
@@ -1115,6 +1149,10 @@ context_window = 200000
         assert_eq!(first.context_window, 200000);
         assert_eq!(c.keys_for(&first.model), ["first-key"]);
         assert_eq!(c.keys_for(&second.model), ["second-key"]);
+        let mut keys = c.connection_keys(&second);
+        assert_eq!(keys.selected, ["second-key"]);
+        keys.all.sort();
+        assert_eq!(keys.all, ["first-key", "second-key"]);
         assert!(
             c.find("shared").is_err(),
             "several providers require an identity"
@@ -1233,6 +1271,10 @@ api_key = "local-key"
         )
         .unwrap();
         assert_eq!(c.keys_for("local/m"), ["first", "second"]);
+        assert_eq!(
+            c.connection_keys(&c.find("m").unwrap()).selected,
+            ["first", "second"]
+        );
         for bad in [
             "[provider.local]\nbase_url = \":3425/v1\"\nformat = \"chat\"\napi_key = [\"ok\", \"$not a name\"]\n",
             "[provider.local]\nbase_url = \":3425/v1\"\nformat = \"chat\"\napi_key = []\n",

@@ -1,5 +1,6 @@
 //! Rebuild the context projection from canonical conversation content and annotations.
 
+use llm::mask::ReplayText;
 use message::Block;
 use message::conversation::Content;
 use serde::{Deserialize, Serialize};
@@ -29,6 +30,7 @@ pub enum Annotation {
     Answer {
         id: EntryId,
         at: u64,
+        restored: Vec<llm::mask::RestoredRange>,
     },
     Tool {
         id: EntryId,
@@ -103,8 +105,14 @@ impl Record {
                 },
                 vec![Content::User(prompt_body(run))],
             ),
-            Entry::Answer { blocks, .. } => (
-                Annotation::Answer { id, at },
+            Entry::Answer {
+                blocks, restored, ..
+            } => (
+                Annotation::Answer {
+                    id,
+                    at,
+                    restored: restored.clone(),
+                },
                 blocks
                     .iter()
                     .map(|block| match block {
@@ -211,11 +219,18 @@ impl Record {
                 at,
                 run: read_prompt(messages, shown, relayed, context)?,
             },
-            Annotation::Answer { id, at } => Entry::Answer {
-                id,
-                at,
-                blocks: read_answer(messages)?,
-            },
+            Annotation::Answer { id, at, restored } => {
+                let blocks = read_answer(messages)?;
+                if !ReplayText::Answer(&blocks).valid(&restored) {
+                    return Err(invalid("invalid credential location in answer"));
+                }
+                Entry::Answer {
+                    id,
+                    at,
+                    blocks,
+                    restored,
+                }
+            }
             Annotation::Tool { id, at, drawn } => {
                 let mut messages = messages.into_iter();
                 let Some(Content::ToolResult(result)) = messages.next() else {
@@ -249,6 +264,11 @@ impl Record {
             },
             Annotation::Compaction { id, at, record } => {
                 no_content(&messages)?;
+                if !ReplayText::Text(record.summary.as_deref().unwrap_or_default())
+                    .valid(&record.restored)
+                {
+                    return Err(invalid("invalid credential location in summary"));
+                }
                 Entry::Compaction { id, at, record }
             }
             Annotation::Plain { id, at, text } => {

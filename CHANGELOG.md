@@ -7,6 +7,53 @@ session store or the tool script protocol changed shape.
 
 Releases before 3.0.0 are recorded in the commit history, not here.
 
+## Unreleased
+
+### Breaking
+
+- **pi 3.3.0 requires session format 2.** Answers and compaction records
+  always include the locations of restored credentials, even when the list
+  is empty. Earlier archives stay on disk. pi excludes them from session
+  lists and automatic cleanup, and refuses to resume or append to them.
+  Start a new session with `pi` or use the previous version to read an
+  older session. This archive change ships in a minor release as an
+  exception to the usual versioning policy.
+
+### Changed
+
+- A value identified only by its field name is masked at each matching
+  position. For example, `password=production` leaves `env=production`
+  readable. A bare copy elsewhere gets no protection from the name alone.
+- Pi checks outgoing text for configured model API keys, including keys
+  for other providers. Keys shorter than six characters match whole words.
+  Recognizable credentials and URL logins stay protected across turns.
+  Bare digests are masked in place, except for full Git object IDs in
+  commit, tree and parent records.
+- A reply can only restore placeholders issued in its own request. When
+  the masking key is unavailable, pi blocks requests with detected
+  credentials before sending them.
+
+### Fixed
+
+- When a reply reuses a placeholder in prose or a tool call, pi protects
+  the restored value in later replies, tool results and summaries sent
+  back to a model. New answers save byte offsets for session resume.
+- Quoted Bearer and Basic headers, inline password settings and `x-`
+  schema annotations are checked for credentials. A label before a
+  password assignment no longer hides it during title generation. Debug
+  logs omit the generated title. A short login no longer changes matching
+  fragments of longer words.
+- Closing a session releases its masking state. Long pasted credentials
+  no longer require repeatedly hashing the full input.
+- Reading code such as `function upload(key: string)` could make the model
+  reject every subsequent tool request. Masking now preserves schema types,
+  field names, references and tool argument names, even when a credential
+  spells the same word. Field names and types no longer register as credentials
+  during scanning. Descriptions, examples and defaults remain masked.
+- Each session now keeps its own discovered credentials and `/mask` counts
+  across model changes and reloads. A match in one session can no longer
+  rewrite another session's requests or replies.
+
 ## 3.2.0 - 2026-12-09
 
 ### Breaking

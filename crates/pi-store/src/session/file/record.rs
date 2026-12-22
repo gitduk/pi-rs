@@ -445,6 +445,17 @@ fn content_body(messages: Vec<message::conversation::Content>) -> Result<Vec<Bod
 }
 
 impl Start {
+    pub(in crate::session) fn check_format(&self) -> Result<()> {
+        ensure!(
+            self.format == super::FORMAT,
+            "session {} has incompatible archive format {} (expected {})",
+            self.id.as_str(),
+            self.format,
+            super::FORMAT
+        );
+        Ok(())
+    }
+
     pub fn new(id: message::SessionId, metadata: &Metadata) -> Self {
         Self {
             format: super::FORMAT,

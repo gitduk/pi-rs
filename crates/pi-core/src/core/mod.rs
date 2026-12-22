@@ -663,7 +663,7 @@ impl Core {
                 &self.session().agent().brief.registry,
             )),
             Builtin::Status => Step::Handled(self.status()),
-            Builtin::Mask => Step::Handled(mask::listing()),
+            Builtin::Mask => Step::Handled(mask::listing(self.session().id())),
             Builtin::Context(arg) => Step::Handled(self.context(&arg)),
             // Bare, it is asked; with a level, a change the surface shows.
             Builtin::Effort(arg) if arg.trim().is_empty() => {

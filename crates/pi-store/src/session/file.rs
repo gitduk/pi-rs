@@ -13,12 +13,12 @@ use anyhow::{Context, Result, ensure};
 use serde::{Deserialize, Serialize};
 use transcript::{Entry, Session};
 
-use super::{Header, Stored};
+use super::{FORMAT, Header, Stored};
 pub(in crate::session) use index::{Index, RequestAddress};
+pub(super) use record::Start;
 use record::{Address, Record};
 
 pub const FILE: &str = "session.jsonl";
-const FORMAT: u8 = 1;
 const REFERENCE_DEPTH: usize = 128;
 pub(super) const WRITE_LOCK: &str = ".write.lock";
 
@@ -134,22 +134,25 @@ pub(super) fn tail(at: &Location) -> Result<Option<(State, u64)>> {
     Ok((index.end > 0).then(|| (index.state.clone(), index.end)))
 }
 
-pub(super) fn location(path: PathBuf) -> Result<Option<Location>> {
-    let file = match File::open(&path) {
+pub(super) fn header(path: &Path) -> Result<Option<Start>> {
+    let file = match File::open(path) {
         Ok(file) => file,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
         Err(error) => return Err(error.into()),
     };
-    let mut line = String::new();
-    BufReader::new(file).read_line(&mut line)?;
-    if !line.ends_with('\n') {
+    read_header(&mut BufReader::new(file))
+}
+
+fn read_header(reader: &mut impl BufRead) -> Result<Option<Start>> {
+    let mut line = Vec::new();
+    if reader.read_until(b'\n', &mut line)? == 0 {
         return Ok(None);
     }
-    let records = parse_line(line.as_bytes())?;
-    let Some(Record::Session(header)) = records.first() else {
-        anyhow::bail!("session file has no header");
-    };
-    Ok(Some(Location::new(path, header.id.clone())))
+    ensure!(line.ends_with(b"\n"), "incomplete session header");
+    match serde_json::from_slice(&line).context("invalid session header")? {
+        Record::Session(start) => Ok(Some(start)),
+        _ => anyhow::bail!("session file has no header"),
+    }
 }
 
 fn parse_line(line: &[u8]) -> Result<Vec<Record>> {
@@ -181,13 +184,26 @@ fn refresh(at: &Location, index: &mut Index) -> Result<()> {
     refresh_from(at, index, file)
 }
 
-fn refresh_from(at: &Location, index: &mut Index, mut file: File) -> Result<()> {
+fn refresh_from(at: &Location, index: &mut Index, file: File) -> Result<()> {
     ensure!(
         file.metadata()?.len() >= index.end,
         "session file was truncated"
     );
-    file.seek(SeekFrom::Start(index.end))?;
     let mut reader = BufReader::new(file);
+    let Some(header) = read_header(&mut reader)? else {
+        return Ok(());
+    };
+    header.check_format()?;
+    ensure!(
+        header.id == at.session,
+        "session header belongs to another session"
+    );
+    if index.end == 0 {
+        index.start(header);
+        index.end = reader.stream_position()?;
+    } else {
+        reader.seek(SeekFrom::Start(index.end))?;
+    }
     let mut line = Vec::new();
     loop {
         line.clear();

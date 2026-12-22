@@ -119,6 +119,14 @@ in `~/.pi/sessions/<project>/<session>/session.jsonl`. Saves append new
 facts without repeating message bodies or state snapshots. Related facts share
 one JSONL line; an incomplete final line is discarded on the next save.
 The same directory holds its claims and other artifacts.
+
+Starting with pi 3.3.0, the first line of each session file declares
+`"format":2`. Answers and compaction records require a `restored` list,
+which contains byte ranges into existing text and can be empty.
+pi leaves older archives on disk and excludes them from automatic cleanup.
+`pi -c` continues the newest compatible session. If only older sessions
+exist, start a new one with `pi`. Use pi 3.2.x to read format 1 archives.
+
 Diagnostic logging is off by default. `PI_LOG=debug pi` writes one process log
 under `~/.pi/logs/` and prints its path; `PI_LOG=trace pi` adds more detail.
 Diagnostic logs are independent of session recovery and retention.

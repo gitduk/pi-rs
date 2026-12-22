@@ -23,7 +23,18 @@ pub async fn ask(
     idle: std::time::Duration,
     session_id: Option<&str>,
 ) -> llm::Result<(String, Usage, StopReason)> {
-    let req = Request {
+    let req = request(spec, system, body, max_tokens, session_id);
+    send(transport, spec, req, idle).await
+}
+
+pub(super) fn request(
+    spec: &ModelSpec,
+    system: &str,
+    body: String,
+    max_tokens: u32,
+    session_id: Option<&str>,
+) -> Request {
+    Request {
         system: Some(system.to_string()),
         messages: vec![Message::user(body)],
         tools: Vec::new(),
@@ -33,8 +44,16 @@ pub async fn ask(
         effort: Effort::Off,
         tool_choice: ToolChoice::None,
         session_id: session_id.map(str::to_string),
-    };
+        restorations: Default::default(),
+    }
+}
 
+pub(super) async fn send(
+    transport: llm::meter::Metered<'_>,
+    spec: &ModelSpec,
+    req: Request,
+    idle: std::time::Duration,
+) -> llm::Result<(String, Usage, StopReason)> {
     let mut acc = Accumulator::new(spec.model.clone());
     let mut stream = crate::turn::leashed(idle, transport.stream(spec, &req)).await??;
     loop {

@@ -1174,6 +1174,7 @@ impl Core {
 
     pub(super) fn take_session(&mut self, token: u64) -> Option<Session> {
         let session = self.sessions.take(token)?;
+        super::dial::forget_session(session.id());
         session.close_inputs();
         if let Some(services) = &self.services {
             services.unbind(session.id());
@@ -1262,6 +1263,9 @@ impl Core {
     // Replace the conversation and spill namespace together.
     fn becomes(&mut self, state: SessionState) {
         let old_id = self.session().id().to_owned();
+        if state.id != old_id {
+            super::dial::forget_session(&old_id);
+        }
         if let Some(services) = &self.services {
             services.unbind(&old_id);
         }

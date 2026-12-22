@@ -5,6 +5,7 @@ use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
+use llm::mask::{ReplayText, Restorations, RestoredRange};
 use llm::message::{
     AssistantContent, Image, Message, Text, ToolCall, ToolResult, ToolResultContent, UserContent,
 };
@@ -98,6 +99,7 @@ pub struct Compaction {
     /// when summarizing failed — the entries still go, unsummarized.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub summary: Option<String>,
+    pub restored: Vec<RestoredRange>,
 }
 
 /// One thing the user side said, kept in both voices: what the model reads,
@@ -106,17 +108,12 @@ pub struct Compaction {
 /// `text` reaches the wire; `shown` is the screen echo and rewind label;
 /// `images` ride only with an ask. A note carries neither, hence a bare `String`.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct Prompt {
     /// What the model reads.
     pub text: String,
-    /// Pictures pasted with the ask. An ask is the only carrier. Read from
-    /// the single `image` older transcripts wrote, too.
-    #[serde(
-        default,
-        alias = "image",
-        deserialize_with = "one_or_many",
-        skip_serializing_if = "Vec::is_empty"
-    )]
+    /// Pictures pasted with the ask.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub images: Vec<Image>,
     /// What a person reads — the rewind points, session naming, the screen.
     /// `None` when it is the same as `text`.
@@ -145,22 +142,6 @@ impl From<&str> for Prompt {
     fn from(text: &str) -> Self {
         text.to_string().into()
     }
-}
-
-fn one_or_many<'de, D>(de: D) -> Result<Vec<Image>, D::Error>
-where
-    D: serde::Deserializer<'de>,
-{
-    #[derive(Deserialize)]
-    #[serde(untagged)]
-    enum Either {
-        Many(Vec<Image>),
-        One(Image),
-    }
-    Ok(match Either::deserialize(de)? {
-        Either::Many(images) => images,
-        Either::One(image) => vec![image],
-    })
 }
 
 impl Prompt {
@@ -275,9 +256,8 @@ impl ArchivedPath {
 
 /// Presentation and file metadata kept beside a tool result for session rebuilds.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct Drawn {
-    // Archives written before this was named `screen` hold it as `preview`.
-    #[serde(alias = "preview")]
     pub screen: Option<String>,
     pub warned: bool,
     pub took: Option<std::time::Duration>,
@@ -292,7 +272,7 @@ pub struct Drawn {
 /// Flat on purpose: the author is the variant (see [`Entry::author`]), not a
 /// field, so no illegal combination can be built.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(tag = "kind", rename_all = "snake_case")]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 pub enum Entry {
     // Opens a round; compaction's drop unit is a round, so a question and
     // its answers go together or not at all. Never omitted on its own.
@@ -315,6 +295,7 @@ pub enum Entry {
         id: EntryId,
         at: u64,
         blocks: Vec<AssistantContent>,
+        restored: Vec<RestoredRange>,
     },
     // A tool's result, plus the copy the screen drew for it. `screen` sits
     // beside `ToolResult` rather than inside it, so no wire encoder sends it.
@@ -322,13 +303,10 @@ pub enum Entry {
         id: EntryId,
         at: u64,
         result: ToolResult,
-        // Sessions written before this was named `screen` hold it as `preview`.
-        #[serde(default, alias = "preview", skip_serializing_if = "Option::is_none")]
+        #[serde(skip_serializing_if = "Option::is_none")]
         screen: Option<String>,
-        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         warned: bool,
-        // How long the call ran; a session written before calls were timed
-        // has none.
+        // How long the call ran, if measured.
         #[serde(
             rename = "took_ms",
             with = "millis",
@@ -544,10 +522,8 @@ impl<'a> Seen<'a> {
 /// place of it — since compaction writes a record and `view` applies it.
 #[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
 pub struct Session {
-    #[serde(default)]
     // Checkpoints share history; an append copies only if a snapshot still owns it.
     entries: Arc<Vec<Entry>>,
-    #[serde(default)]
     next: u64,
     // Why the last run ended unanswered. Cleared by the next prompt, or by
     // a rewind that cuts the round it describes.
@@ -601,14 +577,7 @@ pub const DIED_CALL: &str =
 /// Whether a tool result was synthesized to close an interrupted call.
 pub fn is_stopped_call(r: &ToolResult) -> bool {
     r.content.iter().any(|c| match c {
-        // The bare stem also matches older wording, still recorded in
-        // transcripts written before it changed.
-        ToolResultContent::Text(t) => {
-            t.text.starts_with("The user stopped this call")
-                || t.text == DIED_CALL
-                || t.text
-                    == "The run died before this call returned; whether it took effect is unknown."
-        }
+        ToolResultContent::Text(t) => matches!(t.text.as_str(), STOPPED_CALL | DIED_CALL),
         _ => false,
     })
 }
@@ -824,8 +793,38 @@ impl Session {
     }
 
     pub fn push_assistant(&mut self, blocks: Vec<AssistantContent>) -> EntryId {
+        self.push_answer(blocks, &Restorations::default())
+    }
+
+    pub fn restorations(&self) -> Restorations {
+        let values = Restorations::default().with_history(|text| text.starts_with(SUMMARY_START));
+        for entry in self.entries() {
+            match entry {
+                Entry::Answer {
+                    blocks, restored, ..
+                } => {
+                    values.recover(ReplayText::Answer(blocks), restored);
+                }
+                Entry::Compaction { record, .. } => {
+                    if let Some(summary) = &record.summary {
+                        values.recover(ReplayText::Text(summary), &record.restored);
+                    }
+                }
+                _ => {}
+            }
+        }
+        values
+    }
+
+    pub fn push_answer(&mut self, blocks: Vec<AssistantContent>, values: &Restorations) -> EntryId {
         let (id, at) = self.mint();
-        Arc::make_mut(&mut self.entries).push(Entry::Answer { id, at, blocks });
+        let restored = values.locations(ReplayText::Answer(&blocks));
+        Arc::make_mut(&mut self.entries).push(Entry::Answer {
+            id,
+            at,
+            blocks,
+            restored,
+        });
         id
     }
 
@@ -865,8 +864,7 @@ impl Session {
         self.close(open, closing);
     }
 
-    /// Close what a run that never reported its end left open — a crash, or
-    /// a transcript saved before runs closed their own calls. For loaders.
+    /// Close calls left open when a run ended before its final checkpoint.
     pub fn close_dangling(&mut self) {
         let open = self.open_calls();
         if open.is_empty() {
@@ -1264,10 +1262,12 @@ fn paired(messages: &[Message]) -> bool {
     true
 }
 
+const SUMMARY_START: &str = "<earlier-work>\n";
+
 /// One summary as `context` sends it. Named here because the estimate of a
 /// transcript has to count the same bytes, wrapper included.
 pub fn injected_summary(s: &str) -> String {
-    format!("<earlier-work>\n{s}\n</earlier-work>")
+    format!("{SUMMARY_START}{s}\n</earlier-work>")
 }
 
 /// The wire blocks one entry projects to. Empty for what never reaches the
@@ -1295,13 +1295,10 @@ mod tests {
     use super::*;
     use llm::message::{Text as MsgText, ToolCall, ToolResult};
 
-    // The contract the Anthropic encoder's join is written against: joining
-    // per-turn messages into one is the wire's business, not this projection's.
     #[test]
-    fn an_ask_written_with_one_image_reads_back_as_a_list_of_one() {
-        let old = r#"{"text":"look","image":{"source":"url","url":"http://x/i.png"}}"#;
-        let ask: Prompt = serde_json::from_str(old).unwrap();
-        assert_eq!(ask.images.len(), 1);
+    fn an_ask_uses_an_image_list() {
+        let single = r#"{"text":"look","image":{"source":"url","url":"http://x/i.png"}}"#;
+        assert!(serde_json::from_str::<Prompt>(single).is_err());
         let many =
             r#"{"text":"look","images":[{"source":"url","url":"a"},{"source":"url","url":"b"}]}"#;
         assert_eq!(
@@ -1313,35 +1310,9 @@ mod tests {
         assert!(!serde_json::to_string(&none).unwrap().contains("image"));
     }
 
-    // A session saved before `warned` or `took` existed still opens, and a
-    // result that never asked for a look writes nothing new.
     #[test]
-    fn a_tool_entry_without_warned_reads_back_unwarned() {
-        let old = r#"{"kind":"tool","id":2,"at":1,"preview":"ls",
-            "result":{"call":"c","name":"bash","content":[{"type":"text","text":"x"}]}}"#;
-        let entry: Entry = serde_json::from_str(old).unwrap();
-        // An archive's copy of the rows carries the old key too.
-        let drawn: Drawn = serde_json::from_str(r#"{"preview":"ls","warned":false}"#).unwrap();
-        assert_eq!(drawn.screen.as_deref(), Some("ls"), "{drawn:?}");
-        // The key a session wrote before the rename still names its rows.
-        assert!(
-            matches!(&entry, Entry::Tool { screen: Some(rows), .. } if rows.as_str() == "ls"),
-            "{entry:?}"
-        );
-        assert!(
-            matches!(
-                entry,
-                Entry::Tool {
-                    warned: false,
-                    took: None,
-                    ..
-                }
-            ),
-            "{entry:?}"
-        );
-        let written = serde_json::to_string(&entry).unwrap();
-        assert!(!written.contains("warned") && !written.contains("took"));
-
+    fn tool_entries_require_current_presentation_metadata() {
+        assert!(serde_json::from_str::<Drawn>(r#"{"preview":"ls","warned":false}"#).is_err());
         let mut s = Session::with_prompt("go");
         let drawn = Drawn {
             screen: Some("false".into()),
@@ -1357,6 +1328,47 @@ mod tests {
                 .iter()
                 .any(|e| matches!(e, Entry::Tool { warned: true, took, .. } if *took == five)),
         );
+    }
+
+    #[test]
+    fn an_answer_replays_restored_values_from_offsets_only() {
+        let mut session = Session::new();
+        let blocks = vec![AssistantContent::ToolCall(ToolCall {
+            id: "c".into(),
+            name: "read".into(),
+            args: serde_json::json!({"path": "目录/hunter2.txt"}),
+        })];
+        session.push_assistant(blocks);
+        let mut record =
+            serde_json::to_value(archive::Record::from_entry(&session.entries()[0])).unwrap();
+        let read = |value| {
+            serde_json::from_value::<archive::Record>(value)
+                .unwrap()
+                .into_entry()
+        };
+        assert_eq!(read(record.clone()).unwrap(), session.entries()[0]);
+        assert_eq!(record["metadata"]["restored"], serde_json::json!([]));
+        let mut missing = record.clone();
+        missing["metadata"]
+            .as_object_mut()
+            .unwrap()
+            .remove("restored");
+        assert!(serde_json::from_value::<archive::Record>(missing).is_err());
+        record["metadata"]["restored"] = serde_json::json!([{"field":0,"start":7,"end":14}]);
+        let restored = read(record.clone()).unwrap();
+        let saved = serde_json::to_value(archive::Record::from_entry(&restored)).unwrap();
+        assert_eq!(saved, record);
+        assert_eq!(saved.to_string().matches("hunter2").count(), 1);
+        let resumed = Session::from_parts(vec![restored], 1, None);
+        assert_eq!(
+            resumed
+                .restorations()
+                .locations(ReplayText::Text("hunter2"))
+                .len(),
+            1
+        );
+        record["metadata"]["restored"][0]["start"] = 1.into();
+        assert!(read(record).is_err());
     }
 
     #[test]
@@ -1678,7 +1690,7 @@ mod tests {
 
     // An open call is closed where the run ends, with what is known of why:
     // the user stopped it, the run died of an error, or — found by a loader —
-    // a crash left it with no cause, or an older pi left it for later.
+    // a crash interrupted the final checkpoint.
     #[test]
     fn an_unanswered_tool_call_is_closed_with_why_it_never_returned() {
         let user_stop = |s: &mut Session| {
@@ -1690,7 +1702,7 @@ mod tests {
             s.note_failure("died".into());
         };
         let crash = |s: &mut Session| s.close_dangling();
-        let legacy_stop = |s: &mut Session| {
+        let interrupted_stop = |s: &mut Session| {
             s.mark_stopped(StopCause::User);
             s.close_dangling();
         };
@@ -1704,8 +1716,8 @@ mod tests {
             ("an error", &error, DIED_CALL, true),
             ("a crash", &crash, DIED_CALL, true),
             (
-                "a stop an older pi left open",
-                &legacy_stop,
+                "a stop persisted before the call closed",
+                &interrupted_stop,
                 STOPPED_CALL,
                 false,
             ),
@@ -1794,22 +1806,8 @@ mod tests {
     }
 
     #[test]
-    fn a_stopped_call_in_the_pre_05e26ec_wording_is_still_recognised() {
-        let result = ToolResult::text(
-            "c1",
-            "bash",
-            "The user stopped this call before it returned; nothing about the call itself failed.",
-        );
-        assert!(is_stopped_call(&result));
-    }
-
-    #[test]
-    fn interrupted_call_wording_keeps_current_and_saved_results_recognisable() {
-        for text in [
-            STOPPED_CALL,
-            DIED_CALL,
-            "The run died before this call returned; whether it took effect is unknown.",
-        ] {
+    fn only_current_interruption_messages_mark_a_stopped_call() {
+        for text in [STOPPED_CALL, DIED_CALL] {
             assert!(is_stopped_call(&ToolResult::text("c1", "bash", text)));
         }
         assert!(!is_stopped_call(&ToolResult::text("c1", "bash", "done")));

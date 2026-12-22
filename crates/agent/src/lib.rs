@@ -257,6 +257,7 @@ impl Agent {
         input: &dyn seams::Input,
     ) -> Result<Usage, AgentError> {
         let mut totals = Usage::default();
+        let mut restorations = session.restorations();
 
         // The provider's count converts our bound; when a request still does
         // not fit, this is what carries the correction forward.
@@ -339,6 +340,7 @@ impl Agent {
                 };
                 totals.add(&fitted.spent);
                 if fitted.changed {
+                    restorations = session.restorations();
                     compactions += 1;
                     held = None;
                 }
@@ -385,6 +387,7 @@ impl Agent {
                     effort: self.brief.effort,
                     tool_choice: Default::default(),
                     session_id: ctx.session().map(str::to_string),
+                    restorations: restorations.clone(),
                 };
 
                 match self
@@ -431,7 +434,7 @@ impl Agent {
                             unreachable!("the accumulator only ever builds an assistant message")
                         };
                         if !content.is_empty() {
-                            session.push_assistant(content);
+                            session.push_answer(content, &restorations);
                         }
                         return Err(AgentError::Cancelled);
                     }
@@ -508,7 +511,7 @@ impl Agent {
             let Message::Assistant { content, .. } = done.message else {
                 unreachable!("the accumulator only ever builds an assistant message")
             };
-            session.push_assistant(content);
+            session.push_answer(content, &restorations);
 
             if let Some(reply) = reply {
                 if receive(session, ctx, reporter, input).await {

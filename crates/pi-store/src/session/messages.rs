@@ -8,7 +8,7 @@ use anyhow::{Result, ensure};
 use message::{MessageId, SessionId, WireKind, WireMessage};
 use serde::{Deserialize, Serialize};
 
-pub const FORMAT: u8 = 1;
+pub use super::FORMAT;
 
 #[derive(Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]

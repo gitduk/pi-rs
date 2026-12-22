@@ -81,7 +81,7 @@ impl Index {
         requests: &mut Vec<PendingRequest<'a>>,
     ) -> Result<()> {
         match record {
-            Record::Session(start) => self.start(at, start),
+            Record::Session(_) => anyhow::bail!("duplicate session header"),
             Record::Rewind { from } => self.rewind(at, *from),
             Record::Meta { fields } => self.patch(fields),
             _ => {
@@ -105,31 +105,21 @@ impl Index {
         Ok(())
     }
 
-    fn start(&mut self, at: &Location, start: &Start) -> Result<()> {
-        ensure!(
-            self.end == 0 && self.state.metadata.is_none(),
-            "duplicate session header"
-        );
-        ensure!(
-            start.format == super::FORMAT && start.id == at.session,
-            "unsupported session header"
-        );
+    pub(super) fn start(&mut self, start: Start) {
         self.state.requests = Some(0);
         self.state.metadata = Some(Metadata {
-            workspace: start.workspace.clone(),
-            model: start.model.clone(),
-
-            title: start.title.clone(),
-            role: start.role.clone(),
+            workspace: start.workspace,
+            model: start.model,
+            title: start.title,
+            role: start.role,
             created: start.created,
             spent: start.spent.unwrap_or_default(),
-            parent: start.parent.clone(),
-            team: start.team.clone(),
+            parent: start.parent,
+            team: start.team,
             touched: start.created,
             rounds: 0,
             prompt: String::new(),
         });
-        Ok(())
     }
 
     fn context(&mut self, record: &Record, address: Address, canonical: &Value) -> Result<()> {

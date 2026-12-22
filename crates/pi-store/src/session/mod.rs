@@ -2,6 +2,10 @@
 
 mod file;
 mod moving;
+
+/// On-disk format shared by the conversation and the request journal.
+pub const FORMAT: u8 = 2;
+
 pub use file::{Location, Transaction};
 pub mod messages;
 
@@ -39,10 +43,9 @@ pub struct Stored {
     /// The repository team this session belongs to, when it is a teammate.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub team: Option<String>,
-    /// What the session has cost so far; absent in a file older than it.
-    #[serde(default)]
+    /// What the session has cost so far.
     pub spent: llm::Totals,
-    #[serde(flatten, default)]
+    #[serde(flatten)]
     pub session: Session,
 }
 
@@ -274,15 +277,23 @@ pub(crate) fn held(dir: &Path) -> bool {
 }
 
 // Each session owns one data file; other bucket entries are diagnostics.
-fn bucket_locations(bucket: &Path) -> Vec<Location> {
+fn bucket_headers(bucket: &Path) -> impl Iterator<Item = (PathBuf, file::Start)> {
     std::fs::read_dir(bucket)
         .into_iter()
         .flatten()
         .flatten()
         .filter_map(|entry| {
             let path = entry.path().join(TRANSCRIPT);
-            file::location(path).ok().flatten()
+            let header = file::header(&path).ok()??;
+            Some((path, header))
         })
+}
+
+// Maintenance and family moves must leave incompatible sessions alone.
+fn bucket_locations(bucket: &Path) -> Vec<Location> {
+    bucket_headers(bucket)
+        .filter(|(_, header)| header.format == FORMAT)
+        .map(|(path, header)| Location::new(path, header.id))
         .collect()
 }
 
@@ -441,10 +452,12 @@ impl Store {
             return Ok(here);
         }
         for bucket in self.buckets() {
-            for source in bucket_locations(&bucket) {
-                if source.session.as_str() != id {
+            for (path, header) in bucket_headers(&bucket) {
+                if header.id.as_str() != id {
                     continue;
                 }
+                header.check_format()?;
+                let source = Location::new(path, header.id);
                 let Some((state, _)) = file::tail(&source)? else {
                     continue;
                 };
@@ -589,6 +602,10 @@ impl Store {
     }
 
     pub fn remove(&self, workspace: &Path, id: &str) -> Result<()> {
+        let dir = self.session_dir(workspace, id);
+        if let Some(header) = file::header(&dir.join(TRANSCRIPT))? {
+            header.check_format()?;
+        }
         let bucket = self.dir_of(workspace);
         for at in bucket_locations(&bucket) {
             let child = file::tail(&at).ok().flatten().is_some_and(|(state, _)| {
@@ -600,7 +617,6 @@ impl Store {
                 std::fs::remove_dir_all(at.artifacts())?;
             }
         }
-        let dir = self.session_dir(workspace, id);
         if dir.is_dir() {
             std::fs::remove_dir_all(dir)?;
         }
@@ -662,10 +678,26 @@ impl Store {
     }
 
     pub fn choices(&self, workspace: &Path) -> Vec<ResumeChoice> {
-        let mut choices: Vec<_> = bucket_locations(&self.dir_of(workspace))
-            .into_iter()
-            .filter_map(|at| {
-                let (state, end) = file::tail(&at).ok()??;
+        self.resume_choices(workspace).unwrap_or_default()
+    }
+
+    fn resume_choices(&self, workspace: &Path) -> Result<Vec<ResumeChoice>> {
+        let mut failure = None;
+        let mut choices: Vec<_> = bucket_headers(&self.dir_of(workspace))
+            .filter_map(|(path, header)| {
+                let at = Location::new(path, header.id.clone());
+                let (state, end) = match header.check_format().and_then(|()| file::tail(&at)) {
+                    Ok(state) => state?,
+                    Err(error) => {
+                        if header.workspace == workspace.to_string_lossy()
+                            && header.parent.is_none()
+                            && header.team.is_none()
+                        {
+                            failure.get_or_insert(error);
+                        }
+                        return None;
+                    }
+                };
                 let metadata = state.metadata?;
                 if metadata.unlisted() || metadata.workspace != workspace.to_string_lossy() {
                     return None;
@@ -682,12 +714,17 @@ impl Store {
             })
             .collect();
         choices.sort_by(|a, b| b.touched.cmp(&a.touched).then_with(|| b.id.cmp(&a.id)));
-        choices
+        if choices.is_empty()
+            && let Some(error) = failure
+        {
+            return Err(error);
+        }
+        Ok(choices)
     }
 
     pub fn take_latest(&self, workspace: &Path) -> Result<(Stored, Claim)> {
         let newest = self
-            .choices(workspace)
+            .resume_choices(workspace)?
             .into_iter()
             .next()
             .with_context(|| format!("no session recorded for {}", workspace.display()))?;
@@ -1500,6 +1537,35 @@ mod file_tests {
             created: 1,
             spent: Default::default(),
         }
+    }
+
+    #[test]
+    fn an_incompatible_archive_is_never_resumed_appended_or_swept() {
+        let temp = tempfile::tempdir().unwrap();
+        let store = Store::new(temp.path());
+        let ws = Path::new("/work");
+        let session = Session::with_prompt("original");
+        let at = store.save(ws, header("old"), &session).unwrap();
+        let contents = std::fs::read_to_string(&at.path).unwrap();
+        let (first, body) = contents.split_once('\n').unwrap();
+        let mut start: serde_json::Value = serde_json::from_str(first).unwrap();
+        assert_eq!(start["format"], FORMAT);
+        start["format"] = json!(1);
+        let original = format!("{start}\n{body}");
+        std::fs::write(&at.path, &original).unwrap();
+
+        assert!(Store::read(&at).is_err());
+        assert!(messages::read(&at).is_err());
+        assert!(store.save(ws, header("old"), &session).is_err());
+        for result in [store.take(ws, "old"), store.take_latest(ws)] {
+            let error = result.err().unwrap().to_string();
+            assert!(error.contains("incompatible archive format 1"), "{error}");
+        }
+        store.forget_older_than(std::time::Duration::ZERO, None);
+        store.save(ws, header("new"), &session).unwrap();
+        assert_eq!(store.take_latest(ws).unwrap().0.id, "new");
+        assert_eq!(store.choices(ws).len(), 1);
+        assert_eq!(std::fs::read_to_string(&at.path).unwrap(), original);
     }
 
     #[test]

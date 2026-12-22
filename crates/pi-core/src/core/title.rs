@@ -66,9 +66,9 @@ impl Core {
                 .await;
                 title = match asked {
                     Ok((text, ..)) => {
-                        let row = for_row(&text);
-                        tracing::debug!(target: "pi::session", session = %id, %text, ?row, "title answer");
-                        row.filter(|title| !echoes(title, &ask))
+                        let row = for_row(&text).filter(|title| !echoes(title, &ask));
+                        tracing::debug!(target: "pi::session", session = %id, accepted = row.is_some(), "title answer");
+                        row
                     }
                     Err(error) => {
                         tracing::info!(target: "pi::session", session = %id, %error, "no title this time");

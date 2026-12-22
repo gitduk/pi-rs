@@ -264,7 +264,7 @@ pub fn resolve(
     let root = workspace.root();
     let mut notes = Vec::new();
     if !super::dial::arm() {
-        notes.push("mask off — no key to name values by, so nothing is masked".to_string());
+        notes.push(super::mask::NO_KEY.to_owned());
     }
     // Before any of it is read, so a write landing meanwhile reads as a change.
     let read_from = watched(pinned, root);

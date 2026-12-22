@@ -1,44 +1,106 @@
-//! What reads as a secret in text that is about to leave the machine.
-//!
-//! A value is taken when it is shaped like a credential — a known prefix, a
-//! key block, a bare digest, a login inside a URL — or when a name beside it
-//! says it is one. The two are or-ed: shape catches what a name would miss,
-//! and a name catches the short values a shape cannot tell from prose.
+//! Credential evidence in outgoing text. A location is always relative to
+//! the original UTF-8 field, including when a value occurs more than once.
 
 use std::collections::HashSet;
 use std::ops::Range;
 
-/// A secret found in text: the name its context gave it, if any, and the
-/// value itself.
 pub type Found = (Option<String>, String);
 
-type Match<'a> = (Option<&'a str>, &'a str);
-
-/// The distinct credentials found in `text`, with the first match for each value.
-pub fn secrets_in(text: &str) -> Vec<Found> {
-    secrets_in_except(text, &[])
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Source {
+    Credential,
+    Login,
+    Assignment,
+    ShortKey,
+    Query,
+    Digest,
 }
 
-pub(crate) fn secrets_in_except(text: &str, ignored: &[Range<usize>]) -> Vec<Found> {
+impl Source {
+    pub(crate) fn persistent(self) -> bool {
+        matches!(self, Self::Credential | Self::Login)
+    }
+}
+
+pub(crate) struct Finding<'a> {
+    pub range: Range<usize>,
+    pub name: Option<&'a str>,
+    pub source: Source,
+}
+
+type Match<'a> = (Option<&'a str>, &'a str, Source);
+
+/// Distinct values for callers that only need an inventory.
+pub fn secrets_in(text: &str) -> Vec<Found> {
+    let mut seen = HashSet::new();
+    findings(text, None, &[])
+        .filter_map(|hit| {
+            let value = &text[hit.range];
+            seen.insert(value)
+                .then(|| (hit.name.map(str::to_owned), value.to_owned()))
+        })
+        .collect()
+}
+
+// Local providers sometimes require a one-letter key even when they do
+// not authenticate. Cover a short key as a token, never inside other words.
+pub(crate) fn whole_word(text: &str, range: Range<usize>) -> bool {
+    let word = |c: char| c.is_alphanumeric() || c == '_';
+    !text[..range.start].ends_with(word) && !text[range.end..].starts_with(word)
+}
+
+pub(crate) fn occurrences<'a>(text: &'a str, key: &'a str) -> impl Iterator<Item = Range<usize>> {
+    let short = key.chars().nth(5).is_none();
+    text.match_indices(key)
+        .map(move |(start, _)| start..start + key.len())
+        .filter(move |range| !short || whole_word(text, range.clone()))
+}
+
+fn configured<'a>(text: &'a str, key: &'a str) -> impl Iterator<Item = Finding<'a>> {
+    let short = key.chars().nth(5).is_none();
+    occurrences(text, key).map(move |range| Finding {
+        range,
+        name: Some("api_key"),
+        source: if short {
+            Source::ShortKey
+        } else {
+            Source::Credential
+        },
+    })
+}
+
+pub(crate) fn findings<'a>(
+    text: &'a str,
+    field: Option<&'a str>,
+    keys: &'a [String],
+) -> impl Iterator<Item = Finding<'a>> {
     let mut found = Vec::new();
+    if let Some(field) = field
+        && names_a_credential(field)
+    {
+        if let Some(payload) = authorization_payload(field, text) {
+            if acceptable(payload) {
+                found.push((Some(field), payload, Source::Credential));
+            }
+        } else if acceptable(text) {
+            found.push((Some(field), text, Source::Assignment));
+        }
+    }
     url_credentials(text, &mut found);
     named(text, &mut found);
     shaped(text, &mut found);
 
-    let base = text.as_ptr() as usize;
-    let mut seen = HashSet::new();
     found
         .into_iter()
-        .filter(|(_, value)| {
-            let start = value.as_ptr() as usize - base;
-            let end = start + value.len();
-            !ignored
-                .iter()
-                .any(|span| span.start <= start && end <= span.end)
-                && seen.insert(*value)
+        .map(move |(name, value, source)| {
+            let start = value.as_ptr() as usize - text.as_ptr() as usize;
+            Finding {
+                name,
+                range: start..start + value.len(),
+                source,
+            }
         })
-        .map(|(name, value)| (name.map(str::to_owned), value.to_owned()))
-        .collect()
+        .chain(keys.iter().flat_map(move |key| configured(text, key)))
 }
 
 // A word in a name that says the value beside it is a credential.
@@ -96,7 +158,7 @@ fn credentials_of_url<'a>(after: &'a str, out: &mut Vec<Match<'a>>) {
             .split_once(':')
             .map_or(login, |(_, password)| password);
         if plausible(secret) {
-            out.push((None, secret));
+            out.push((None, secret, Source::Login));
         }
         rest
     } else {
@@ -106,7 +168,7 @@ fn credentials_of_url<'a>(after: &'a str, out: &mut Vec<Match<'a>>) {
         for pair in tail[at + 1..].split('&') {
             let (name, value) = pair.split_once('=').unwrap_or((pair, ""));
             if names_a_credential(name) && plausible(value) {
-                out.push((None, value));
+                out.push((None, value, Source::Query));
             }
         }
     }
@@ -164,16 +226,82 @@ fn named<'a>(text: &'a str, out: &mut Vec<Match<'a>>) {
             end += 1;
         }
         let name = &text[at..end];
-        if let Some(open) = after_name(bytes, end) {
-            let (value, stop) = read_named_value(text, name, open);
-            if !value.is_empty() && names_a_credential(name) && acceptable(value) {
-                out.push((Some(name), value));
+        // A label can introduce another assignment. Only consume the value
+        // once it has actually been identified as a credential.
+        if let Some(open) = after_name(bytes, end)
+            && names_a_credential(name)
+        {
+            let authorization = is_authorization(name);
+            let (value, stop) = read_named_value(text, authorization, open);
+            let value = authorization_payload(name, value).unwrap_or(value);
+            if acceptable(value)
+                && !is_type_annotation(
+                    &text[..at],
+                    &text[end..open],
+                    &text[open..stop],
+                    &text[stop..],
+                )
+            {
+                let source = if authorization {
+                    Source::Credential
+                } else {
+                    Source::Assignment
+                };
+                out.push((Some(name), value, source));
+                at = stop;
+                continue;
             }
-            at = stop;
-            continue;
         }
         at = end;
     }
+}
+
+// Require source punctuation too. A bare "password: string" on a line of
+// configuration is still a credential, as are assignments and quoted values.
+fn is_type_annotation(before: &str, separator: &str, raw: &str, tail: &str) -> bool {
+    separator.trim() == ":"
+        && tail
+            .trim_start_matches([' ', '\t'])
+            .starts_with([',', ')', ';', '|', '=', '}'])
+        && matches!(
+            raw,
+            "string"
+                | "String"
+                | "number"
+                | "boolean"
+                | "object"
+                | "Object"
+                | "bigint"
+                | "symbol"
+                | "unknown"
+                | "undefined"
+                | "integer"
+        )
+        && before
+            .rsplit(['\n', ';', ')', '}'])
+            .next()
+            .is_some_and(|prefix| {
+                prefix.contains('(')
+                    || prefix.split_whitespace().any(|word| {
+                        matches!(
+                            word,
+                            "interface" | "type" | "struct" | "const" | "let" | "var"
+                        )
+                    })
+            })
+}
+
+fn is_authorization(name: &str) -> bool {
+    name.eq_ignore_ascii_case("authorization") || name.eq_ignore_ascii_case("proxy-authorization")
+}
+
+fn authorization_payload<'a>(name: &str, value: &'a str) -> Option<&'a str> {
+    if !is_authorization(name) {
+        return None;
+    }
+    let (scheme, payload) = value.split_once([' ', '\t'])?;
+    (scheme.eq_ignore_ascii_case("bearer") || scheme.eq_ignore_ascii_case("basic"))
+        .then(|| payload.trim())
 }
 
 // The byte where the value starts, when the name is followed by `=` or `:`.
@@ -195,10 +323,9 @@ fn after_name(bytes: &[u8], mut at: usize) -> Option<usize> {
         .filter(|at| *at < bytes.len())
 }
 
-fn read_named_value<'a>(text: &'a str, name: &str, at: usize) -> (&'a str, usize) {
+fn read_named_value(text: &str, authorization: bool, at: usize) -> (&str, usize) {
     let (value, stop) = read_value(text, at);
-    if !(name.eq_ignore_ascii_case("authorization")
-        || name.eq_ignore_ascii_case("proxy-authorization"))
+    if !authorization
         || matches!(text.as_bytes()[at], b'"' | b'\'')
         || !text[stop..].starts_with([' ', '\t'])
     {
@@ -349,8 +476,18 @@ fn shaped<'a>(text: &'a str, out: &mut Vec<Match<'a>>) {
     let mut at = 0;
     let mut base64_end = 0;
     while at < text.len() {
-        if let Some((value, end)) = find_shaped(text, at, &mut base64_end) {
-            out.push((None, value));
+        if let Some((value, end)) = find_shaped(text, at) {
+            out.push((None, value, Source::Credential));
+            at = end;
+            continue;
+        }
+        if let Some(rest) = text.get(at..)
+            && let Some(length) = digest(rest, at, &mut base64_end)
+        {
+            let end = at + length;
+            if !git_object(&text[..at], &text[at..end]) {
+                out.push((None, &text[at..end], Source::Digest));
+            }
             at = end;
             continue;
         }
@@ -359,7 +496,7 @@ fn shaped<'a>(text: &'a str, out: &mut Vec<Match<'a>>) {
 }
 
 // A known prefix takes precedence over a generic digest.
-fn find_shaped<'a>(text: &'a str, at: usize, base64_end: &mut usize) -> Option<(&'a str, usize)> {
+fn find_shaped(text: &str, at: usize) -> Option<(&str, usize)> {
     let rest = text.get(at..)?;
     for (prefix, least) in [
         ("sk-", 16),
@@ -441,7 +578,19 @@ fn find_shaped<'a>(text: &'a str, at: usize, base64_end: &mut usize) -> Option<(
         let stop = end_start + 5 + close + 5;
         return Some((&text[at..at + stop], at + stop));
     }
-    digest(rest, at, base64_end).map(|length| (&text[at..at + length], at + length))
+    None
+}
+
+// A full object id in Git's own record has an unambiguous use. An
+// independently named credential at that position is still covered.
+fn git_object(before: &str, value: &str) -> bool {
+    matches!(value.len(), 40 | 64)
+        && value.bytes().all(|b| b.is_ascii_hexdigit())
+        && ["commit ", "tree ", "parent "].iter().any(|prefix| {
+            before
+                .strip_suffix(prefix)
+                .is_some_and(|head| head.is_empty() || head.ends_with('\n'))
+        })
 }
 
 // A bare digest is a credential or a check value, and nothing on the page
@@ -537,6 +686,17 @@ mod tests {
             &["9VWmwAa9QsOUY5EkhX"],
         );
         check("PASSWD=hunter2", &["hunter2"]);
+        check("Question: password=hunter2\n\nName:", &["hunter2"]);
+        check("PASSWORD=string", &["string"]);
+        check("db: {password: string, user: foo}", &["string"]);
+        check(r#"Authorization: "Bearer Passcode7""#, &["Passcode7"]);
+        check(
+            r#"{"Proxy-Authorization":"Basic Passcode7"}"#,
+            &["Passcode7"],
+        );
+        check("password: string\n", &["string"]);
+        check(r#"{"key": "object"}"#, &["object"]);
+        check("Authorization: Bearer string", &["string"]);
         check("Authorization: Bearer sk-...", &["sk-..."]);
         check("Proxy-Authorization: Basic dXNlcjpwYXNz", &["dXNlcjpwYXNz"]);
     }
@@ -550,6 +710,8 @@ mod tests {
             "secret_retries=3",
             "api_key: EMPTY",
             "const key = process.env.API_KEY;",
+            "function patchTask(key: string, patch: Partial<UploadTask>): void {}",
+            "fn save(secret: String, token: object)",
             r#"api_key = "$BIFROST_API_KEY""#,
         ] {
             check(text, &[]);
@@ -585,6 +747,9 @@ mod tests {
     // taken, so a conversation id still reads as one.
     #[test]
     fn an_identifier_is_not_a_digest() {
+        let id = "a".repeat(40);
+        check(&format!("commit {id}\nparent {id}"), &[]);
+        check(&format!("TOKEN={id}"), &[&id]);
         check("conversation_id=d458f2ab-7f91-4849-ae7a-ea1b0bbb21c8", &[]);
         check("MODEL=deepseek-v4.1-flash", &[]);
         check("REDIS=localhost:6379", &[]);

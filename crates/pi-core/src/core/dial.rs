@@ -11,7 +11,7 @@ use llm::transport::{Transport, anthropic::Anthropic, chat::ChatCompletions, ope
 use crate::args::Pinned;
 use pi_store::config;
 
-// Every model transport shares the credentials found in outgoing requests.
+// All transports consult the same session-indexed masks.
 static MASK: LazyLock<Arc<Armed>> = LazyLock::new(|| Arc::new(Armed::default()));
 
 /// Enable masking with the persisted key and keep mappings across reloads.
@@ -19,19 +19,26 @@ pub(super) fn arm() -> bool {
     MASK.arm_if_empty(|| pi_store::mask::key().map(Mask::new))
 }
 
-/// What the armed set has masked so far, or `None` when nothing is armed.
-pub fn footprints() -> Option<Vec<Footprint>> {
-    MASK.current().map(|mask| mask.footprints())
+pub(super) fn forget_session(session: &str) {
+    MASK.forget_session(session);
 }
 
-fn transport_for(spec: &ModelSpec, keys: Vec<String>) -> Result<Arc<dyn Transport>> {
+/// What this session has masked so far, or `None` when nothing is armed.
+pub fn footprints(session: &str) -> Option<Vec<Footprint>> {
+    MASK.footprints(session)
+}
+
+fn transport_for(spec: &ModelSpec, config: &config::Config) -> Result<Arc<dyn Transport>> {
     let http = super::net::client().context("no HTTP client for this machine")?;
+    let keys = config.connection_keys(spec);
     let wire: Arc<dyn Transport> = match spec.format {
-        Format::Anthropic { .. } => Arc::new(Anthropic::new(keys, http)),
-        Format::OpenAi => Arc::new(OpenAi::new(keys, http)),
-        Format::Chat => Arc::new(ChatCompletions::new(keys, http)),
+        Format::Anthropic { .. } => Arc::new(Anthropic::new(keys.selected, http)),
+        Format::OpenAi => Arc::new(OpenAi::new(keys.selected, http)),
+        Format::Chat => Arc::new(ChatCompletions::new(keys.selected, http)),
     };
-    Ok(Arc::new(Masked::new(wire, Arc::clone(&MASK))))
+    Ok(Arc::new(
+        Masked::new(wire, Arc::clone(&MASK)).with_credentials(keys.all),
+    ))
 }
 
 /// One model, ready to talk to: what to send, and the client to send it with.
@@ -91,7 +98,6 @@ pub fn dial(
     // Every fact nobody stated is a guess. Naming them lets the user correct
     // the one that matters instead of debugging a 400 later.
     let assumed = assumed(pinned, config, &spec);
-    let keys = config.keys_for(model);
     let warning = config
         .written_keys(model)
         .into_iter()
@@ -104,7 +110,7 @@ pub fn dial(
                 .or_else(config::global_path)
         })
         .and_then(|path| config::warn_if_exposed(&path));
-    let transport = transport_for(&spec, keys)?;
+    let transport = transport_for(&spec, config)?;
     Ok(Dialled {
         spec,
         transport,

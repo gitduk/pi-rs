@@ -1,4 +1,4 @@
-//! What this run has masked, as `/mask` shows it: the name that introduced
+//! What this session has masked, as `/mask` shows it: the name that introduced
 //! each value, its two ends, and how often it left.
 
 use llm::mask::Footprint;
@@ -9,16 +9,17 @@ use pi_store::text::{clip, pad, widest};
 /// short enough that the value still fits on the line beside it.
 const NAME_MAX: usize = 22;
 
-/// What this run has masked, as the surface shows it.
-pub fn listing() -> Listing {
-    listing_of(super::dial::footprints())
+pub(super) const NO_KEY: &str =
+    "no masking key — requests containing detected credentials will be blocked";
+
+/// What this session has masked, as the surface shows it.
+pub fn listing(session: &str) -> Listing {
+    listing_of(super::dial::footprints(session))
 }
 
 fn listing_of(prints: Option<Vec<Footprint>>) -> Listing {
     match prints {
-        // No key, so nothing is masked at all: saying "nothing masked" would
-        // read as "the run had nothing to hide".
-        None => Listing::say(["masking is off — there is no key to name values by"]),
+        None => Listing::say([NO_KEY]),
         Some(prints) if prints.is_empty() => {
             Listing::say(["nothing masked yet — no credential has reached a request"])
         }

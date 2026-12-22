@@ -124,25 +124,19 @@ pub async fn run(
     transport: llm::meter::Metered<'_>,
     spec: &ModelSpec,
     prompt: &str,
-    history: String,
+    history: (&str, &llm::mask::Restorations),
     focus: Option<&str>,
     idle: std::time::Duration,
     session_id: Option<&str>,
 ) -> llm::Result<(String, Usage)> {
+    let (history, restorations) = history;
     let body = match focus.map(str::trim).filter(|f| !f.is_empty()) {
         Some(f) => format!("Focus the summary on: {f}\n\n{history}"),
-        None => history,
+        None => history.to_owned(),
     };
-    let (text, usage, stop) = super::oneshot::ask(
-        transport,
-        spec,
-        prompt,
-        body,
-        MAX_SUMMARY_TOKENS,
-        idle,
-        session_id,
-    )
-    .await?;
+    let mut request = super::oneshot::request(spec, prompt, body, MAX_SUMMARY_TOKENS, session_id);
+    request.restorations = restorations.clone().with_history(|_| true);
+    let (text, usage, stop) = super::oneshot::send(transport, spec, request, idle).await?;
     // Cut short, it would replace the earlier summary with one missing its
     // tail; failing keeps that one in view instead.
     if stop != StopReason::EndTurn {
@@ -196,6 +190,7 @@ mod tests {
         Entry::Answer {
             id: EntryId(0),
             at: 0,
+            restored: Vec::new(),
             blocks,
         }
     }

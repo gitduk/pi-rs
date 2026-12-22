@@ -1,3 +1,5 @@
+mod text;
+
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
@@ -49,6 +51,8 @@ pub struct Request {
     /// Which conversation this request belongs to. Sent only when the model's
     /// connection names a header for it.
     pub session_id: Option<String>,
+    /// Values restored locally in the conversation. Never serialized on the wire.
+    pub restorations: crate::mask::Restorations,
 }
 
 impl Request {

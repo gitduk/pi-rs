@@ -96,6 +96,7 @@ impl Summarizing {
             Some((t, s)) => (run.wire.over(&**t), s),
             None => (run.wire, run.spec),
         };
+        let restorations = session.restorations();
         let history = summary::render(&session.summaries(), &session.entries_for(&record.dropped));
 
         let mut attempt = 0usize;
@@ -104,7 +105,7 @@ impl Summarizing {
                 transport,
                 spec,
                 run.summarize,
-                history.clone(),
+                (&history, &restorations),
                 focus,
                 self.idle,
                 run.session_id,
@@ -131,6 +132,7 @@ impl Summarizing {
         };
         match outcome {
             Ok((text, used)) => {
+                record.restored = restorations.locations(llm::mask::ReplayText::Text(&text));
                 record.summary = Some(text);
                 // The new summary covers what the old one did, so the entry
                 // carrying the old one leaves the view.
