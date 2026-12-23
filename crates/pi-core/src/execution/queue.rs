@@ -45,6 +45,9 @@ impl PendingQueue {
         let mut recalled = Vec::new();
         self.entries.retain_mut(|entry| {
             if let Some(line) = entry.line.take() {
+                if let Pending::Prompt(input) = &entry.input {
+                    input.recall();
+                }
                 recalled.push((entry.request, line));
                 false
             } else {
@@ -52,6 +55,20 @@ impl PendingQueue {
             }
         });
         recalled
+    }
+
+    pub(crate) fn cancel(&mut self, team_only: bool, cancelled: &mut Vec<Request>) {
+        self.entries.retain(|entry| {
+            match &entry.input {
+                Pending::Prompt(input) if !team_only || input.team_scope().is_some() => {
+                    input.recall()
+                }
+                _ if team_only => return true,
+                _ => {}
+            }
+            cancelled.push(entry.request);
+            false
+        });
     }
 
     pub fn drain(&mut self) -> impl Iterator<Item = Queued> {

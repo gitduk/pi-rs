@@ -46,6 +46,8 @@ struct Table {
     waiting: VecDeque<MessageId>,
     queued_bytes: usize,
     active: Option<MessageId>,
+    stopping: bool,
+    active_scope: Option<crate::core::team::TurnScope>,
 }
 
 struct Record {
@@ -61,6 +63,8 @@ struct Record {
 
 #[derive(Debug, thiserror::Error)]
 pub enum Error {
+    #[error("the original message was withdrawn or its team was reset")]
+    Withdrawn,
     #[error(transparent)]
     Storage(#[from] anyhow::Error),
     #[error(transparent)]
@@ -173,6 +177,8 @@ impl Messages {
             waiting: VecDeque::new(),
             queued_bytes: 0,
             active: None,
+            stopping: false,
+            active_scope: None,
         })))
     }
 
@@ -721,6 +727,8 @@ impl Table {
             .response = Some(response.clone());
         if self.active.as_ref() == Some(request) {
             self.active = None;
+            self.stopping = false;
+            self.active_scope = None;
         }
         self.publish();
         let parent = self.requests[request].parent.clone();

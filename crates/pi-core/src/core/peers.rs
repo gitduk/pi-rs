@@ -239,12 +239,18 @@ impl super::Core {
 
         let mut rows = Vec::new();
         let mut local_ids = HashSet::with_capacity(self.sessions.len());
+        let default = self.default_recipient();
         for (i, session) in self.sessions.iter().enumerate() {
             local_ids.insert(session.id());
             let mark = if i == front { "*" } else { " " };
             let role = session.role();
             let label = peer_label(mark, role.as_deref(), session.id());
-            let state = self.session_state(session).to_string();
+            let state = self.session_state(session);
+            let state = if i != default && !self.team.contains(session.id()) {
+                format!("detached,{state}")
+            } else {
+                state.to_owned()
+            };
             let known_repo = (i == front).then_some(my_repo.as_path());
             let where_at = location_for(session.root(), known_repo);
             rows.push(Row::new([label, state, where_at, session.id().to_string()]));

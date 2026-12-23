@@ -2,6 +2,7 @@
 //! `~/.pi/statusline.json`, whose scripts the frame never waits on.
 
 use std::borrow::Cow;
+use std::sync::LazyLock;
 use std::time::Instant;
 use tokio::io::{AsyncBufReadExt, AsyncReadExt};
 
@@ -16,7 +17,7 @@ use pi_core::core::meter::Snapshot;
 use pi_core::core::session::Session as OpenSession;
 use pi_store::args::TierArg;
 use pi_store::icons;
-use pi_store::statusline::{self, Field, Item, Look, Tone};
+use pi_store::statusline::{self, Field, Item, Look, SessionStatus, Tone};
 use pi_store::theme::{Attr, Color, Style};
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
 
@@ -53,6 +54,7 @@ pub(crate) struct Facts {
     /// The open sessions on the bar, in order: state the screen owns, and a
     /// script cannot read anywhere else.
     pub sessions: Vec<SessionMark>,
+    pub team_view: bool,
     /// Where the checkout's background executions stand.
     pub jobs: Jobs,
     #[serde(skip)]
@@ -220,6 +222,7 @@ impl Facts {
             }
             Field::State if self.state.is_empty() => return None,
             Field::State => self.state.clone(),
+            Field::TeamView => self.team_view.then(|| "team".to_string())?,
             Field::Session => self.session.as_ref()?.title.clone()?,
             Field::Role => self.session.as_ref()?.role.clone()?,
             Field::Elapsed => {
@@ -279,6 +282,7 @@ impl Facts {
             session: None,
             run: Run::of(&run, None),
             sessions: Vec::new(),
+            team_view: false,
             jobs: Jobs::default(),
             jobs_label: None,
             services: Vec::new(),
@@ -338,6 +342,7 @@ impl Facts {
                 ..Run::of(&snapshot, Some(spec.context_window as usize))
             },
             sessions,
+            team_view: view.surface.team_feed,
             jobs,
             jobs_label: jobs_summary_of(executions, jobs),
             services,
@@ -462,9 +467,9 @@ fn state_of(work: Option<&Work>, view: &View) -> String {
 
 // A part of a row before the row is fitted: the checkouts take whatever
 // team the rest leaves, so they are drawn last.
-enum Piece {
+enum Piece<'a> {
     Spans(Vec<Span<'static>>),
-    Sessions(Box<statusline::SessionStatus>),
+    Sessions(&'a SessionStatus, bool),
     Jobs(Vec<Span<'static>>),
 }
 
@@ -533,7 +538,8 @@ impl Ui {
     pub(super) fn sessions_strip_with_hits(
         &self,
         strip: usize,
-        status: &statusline::SessionStatus,
+        status: &SessionStatus,
+        team_view: bool,
     ) -> (Vec<Span<'static>>, SessionHit) {
         let empty_hit = SessionHit {
             place: statusline::Place::Bottom,
@@ -546,6 +552,15 @@ impl Ui {
         let Some(front) = self.sessions.iter().position(|t| t.mark == Mark::Front) else {
             return (Vec::new(), empty_hit);
         };
+        let wrap = status
+            .wrap
+            .as_ref()
+            .map(|pair| pair.each_ref().map(String::as_str))
+            .or(team_view.then_some(["[", "]"]))
+            .map(|pair| pair.map(|s| self.paint.span(&theme.muted, s.replace('\n', " "))))
+            .filter(|pair| spans_width(pair) < strip);
+        let pad = wrap.as_ref().map_or(0, |pair| spans_width(pair));
+        let strip = strip - pad;
         let items: Vec<Span<'static>> = self
             .sessions
             .iter()
@@ -651,14 +666,20 @@ impl Ui {
         }
         // A front session too long for its share folds itself here rather
         // than eating the parts beside it.
-        let clipped = screen::clip_line(&Line::from(spans), strip).spans;
+        let mut clipped = screen::clip_line(&Line::from(spans), strip).spans;
         let width = spans_width(&clipped);
-        let hit = SessionHit {
+        let mut hit = SessionHit {
             place: statusline::Place::Bottom,
             row: 0,
             strip: 0..width,
             sessions,
         };
+        if let Some([left, right]) = wrap {
+            hit.shift(left.width(), width + pad);
+            hit.strip = 0..width + pad;
+            clipped.insert(0, left);
+            clipped.push(right);
+        }
         (clipped, hit)
     }
 
@@ -741,9 +762,10 @@ impl Ui {
         } else {
             GAP
         };
-        let (lmin, rw) = (self.fixed(&left, &sep), self.natural(&right, &sep));
+        let lmin = self.fixed(&left, &sep);
+        let (lw, rw) = (self.natural(&left, &sep), self.natural(&right, &sep));
         let area = Rect::new(0, 0, width as u16, 1);
-        let rroom = if self.natural(&left, &sep) + gap + rw <= width {
+        let rroom = if lw + gap + rw <= width {
             rw
         } else {
             let [_, _, unused] = RowLayout::horizontal([
@@ -762,7 +784,7 @@ impl Ui {
             Constraint::Length(rroom as u16),
         ])
         .areas(area);
-        let lcut = self.natural(&left, &sep) > left_area.width as usize;
+        let lcut = lw > left_area.width as usize;
         let (spans, left_sessions, left_jobs) = self.join(left, left_area.width as usize, &sep);
         let (right, right_sessions, right_jobs) = self.join(right, right_area.width as usize, &sep);
         let [_, right_text] = RowLayout::horizontal([
@@ -820,22 +842,26 @@ impl Ui {
     // What the row draws in this place, in order. A condition adds its items
     // here rather than inside a piece, so the line's own separator still
     // stands between them.
-    fn pieces(&self, items: &[Item], facts: &Facts, session: &std::path::Path) -> Vec<Piece> {
+    fn pieces<'a>(
+        &self,
+        items: &'a [Item],
+        facts: &Facts,
+        session: &std::path::Path,
+    ) -> Vec<Piece<'a>> {
+        static PLAIN: LazyLock<SessionStatus> = LazyLock::new(SessionStatus::default);
+        let sessions = |status: &'a SessionStatus| {
+            self.has_session_strip()
+                .then_some(Piece::Sessions(status, facts.team_view))
+        };
         let mut pieces = Vec::new();
         for item in items {
             match item {
-                Item::Field(Field::Sessions) => {
-                    pieces.extend(self.sessions_piece(&statusline::SessionStatus::default()))
-                }
-                Item::Styled(s) if s.field == Field::Sessions => {
-                    pieces.extend(self.sessions_piece(&s.status))
-                }
-                Item::Field(Field::Jobs) => {
-                    pieces.extend(self.spans(item, facts, session).map(Piece::Jobs))
-                }
-                Item::Styled(s) if s.field == Field::Jobs => {
-                    pieces.extend(self.spans(item, facts, session).map(Piece::Jobs))
-                }
+                Item::Field(Field::Sessions) => pieces.extend(sessions(&PLAIN)),
+                Item::Styled(s) if s.field == Field::Sessions => pieces.extend(sessions(&s.status)),
+                Item::Field(Field::Jobs)
+                | Item::Styled(statusline::Styled {
+                    field: Field::Jobs, ..
+                }) => pieces.extend(self.spans(item, facts, session).map(Piece::Jobs)),
                 Item::Group(g) => {
                     pieces.extend(self.group_items(&g.group, facts, session).map(Piece::Spans));
                 }
@@ -863,18 +889,16 @@ impl Ui {
     // off the same facts the field draws from.
     fn silent(&self, field: Field, facts: &Facts, session: &std::path::Path) -> bool {
         match field {
-            Field::Sessions => self
-                .sessions_piece(&statusline::SessionStatus::default())
-                .is_none(),
+            Field::Sessions => !self.has_session_strip(),
+            Field::TeamView => !facts.team_view,
             field => self.spans(&Item::Field(field), facts, session).is_none(),
         }
     }
 
     // A lone session draws nothing: `workspace` and `branch` already name it,
     // and a strip of one says no more than they do.
-    fn sessions_piece(&self, status: &statusline::SessionStatus) -> Option<Piece> {
-        let front = self.sessions.iter().any(|t| t.mark == Mark::Front);
-        (front && self.sessions.len() > 1).then(|| Piece::Sessions(Box::new(status.clone())))
+    fn has_session_strip(&self) -> bool {
+        self.sessions.len() > 1 && self.sessions.iter().any(|t| t.mark == Mark::Front)
     }
 
     // One item other than the checkouts, a group or a condition: None when it
@@ -1040,35 +1064,36 @@ impl Ui {
     }
 
     // The width a side takes with its checkouts folded away entirely.
-    fn fixed(&self, pieces: &[Piece], sep: &[Span<'static>]) -> usize {
+    fn fixed(&self, pieces: &[Piece<'_>], sep: &[Span<'static>]) -> usize {
         let seps = pieces.len().saturating_sub(1) * spans_width(sep);
         let spans: usize = pieces
             .iter()
             .map(|p| match p {
                 Piece::Spans(s) | Piece::Jobs(s) => spans_width(s),
-                Piece::Sessions(_) => 0,
+                Piece::Sessions(..) => 0,
             })
             .sum();
         spans + seps
     }
 
     // The width a side takes with every checkout shown.
-    fn natural(&self, pieces: &[Piece], sep: &[Span<'static>]) -> usize {
+    fn natural(&self, pieces: &[Piece<'_>], sep: &[Span<'static>]) -> usize {
         let sessions = pieces
             .iter()
             .find_map(|p| match p {
-                Piece::Sessions(status) => Some(status),
+                Piece::Sessions(status, team_view) => {
+                    let (_, hit) = self.sessions_strip_with_hits(usize::MAX, status, *team_view);
+                    Some(hit.strip.end)
+                }
                 Piece::Spans(_) | Piece::Jobs(_) => None,
             })
-            .map_or(0, |status| {
-                spans_width(&self.sessions_strip_with_hits(usize::MAX, status).0)
-            });
+            .unwrap_or(0);
         self.fixed(pieces, sep) + sessions
     }
 
     fn join(
         &self,
-        pieces: Vec<Piece>,
+        pieces: Vec<Piece<'_>>,
         team: usize,
         sep: &[Span<'static>],
     ) -> (
@@ -1095,9 +1120,10 @@ impl Ui {
                     }
                     spans.extend(s);
                 }
-                Piece::Sessions(status) => {
+                Piece::Sessions(status, team_view) => {
                     let base = spans_width(&spans);
-                    let (session_spans, mut hit) = self.sessions_strip_with_hits(strip, &status);
+                    let (session_spans, mut hit) =
+                        self.sessions_strip_with_hits(strip, status, team_view);
                     hit.shift(base, team);
                     if !hit.strip.is_empty() {
                         sessions.push(hit);

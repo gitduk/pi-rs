@@ -6,6 +6,12 @@ use std::borrow::Cow;
 use std::sync::Arc;
 
 impl Messages {
+    /// Inputs admitted after a stop wait for a fresh run.
+    pub(crate) fn stop_joining(&self) {
+        let mut table = self.lock();
+        table.stopping = table.active.is_some();
+    }
+
     pub fn admit(
         &self,
         origin: crate::driver::Origin,
@@ -83,6 +89,7 @@ impl Messages {
         }
         let original = table.requests[id.message()].request.clone();
         Ok(Admission::Accepted(AdmittedInput {
+            delivery: None,
             prompt,
             ticket: PendingInput {
                 messages: self.clone(),
@@ -201,29 +208,27 @@ pub enum Admission {
 
 /// An admitted immutable model input, owned by its queue until execution starts.
 pub struct AdmittedInput {
+    delivery: Option<Box<crate::core::team::Delivery>>,
     prompt: agent::session::Prompt,
     ticket: PendingInput,
 }
 
-/// Next in line for the request `owner` (None: a new one), under the table's lock.
-fn in_line(table: &Table, id: &MessageId, owner: Option<&MessageId>) -> bool {
-    table.active.as_ref() == owner && table.waiting.front() == Some(id)
-}
-
 impl AdmittedInput {
-    /// Whether this input is next in line for the request `owner` (None: a new one).
-    fn ready(&self, owner: Option<&MessageId>) -> bool {
-        let table = self.ticket.messages.lock();
-        in_line(&table, self.ticket.original.id(), owner)
+    /// Check the same admission rules before dequeueing and again at attachment.
+    fn in_line(&self, table: &Table, owner: Option<&MessageId>) -> bool {
+        !table.stopping
+            && table.active.as_ref() == owner
+            && table.waiting.front() == Some(self.ticket.original.id())
+            && (owner.is_none() || table.active_scope.as_ref() == self.team_scope())
     }
 
     pub fn is_next(&self) -> bool {
-        self.ready(None)
+        self.in_line(&self.ticket.messages.lock(), None)
     }
 
     /// Next in line for the request `parent` owns, the only one that may take it now.
     pub(crate) fn joins(&self, parent: &RequestId) -> bool {
-        self.ready(Some(parent.message()))
+        self.in_line(&self.ticket.messages.lock(), Some(parent.message()))
     }
 
     pub fn message(&self) -> &Message {
@@ -238,8 +243,18 @@ impl AdmittedInput {
         &self.prompt
     }
 
-    pub(crate) fn prompt_mut(&mut self) -> &mut agent::session::Prompt {
-        &mut self.prompt
+    pub(crate) fn recall(&self) {
+        if let Some(delivery) = &self.delivery {
+            delivery.recall();
+        }
+    }
+
+    pub(crate) fn team_scope(&self) -> Option<&crate::core::team::TurnScope> {
+        self.delivery.as_ref().map(|d| &d.scope)
+    }
+
+    pub(crate) fn set_delivery(&mut self, delivery: crate::core::team::Delivery) {
+        self.delivery = Some(Box::new(delivery));
     }
 
     pub fn start(self) -> Result<(agent::session::Prompt, Responder), Error> {
@@ -256,26 +271,33 @@ impl AdmittedInput {
 
     /// Take the conversation's next request: a new one, or the running one `owner` names.
     fn attach(
-        self,
+        mut self,
         owner: Option<&RequestId>,
     ) -> Result<(agent::session::Prompt, Responder), Error> {
-        let Self { prompt, mut ticket } = self;
-        let mut table = ticket.messages.lock();
-        if !in_line(&table, ticket.original.id(), owner.map(RequestId::message)) {
+        if self.delivery.as_ref().is_some_and(|d| !d.valid()) {
+            return Err(Error::Withdrawn);
+        }
+        let mut table = self.ticket.messages.lock();
+        if !self.in_line(&table, owner.map(RequestId::message)) {
             return Err(Error::Busy);
         }
         table.waiting.pop_front();
-        table.queued_bytes -= ticket.original.encoded_bytes();
+        table.queued_bytes -= self.ticket.original.encoded_bytes();
         if owner.is_none() {
-            table.active = Some(ticket.original.id().clone());
+            table.active = Some(self.ticket.original.id().clone());
+            table.active_scope = self.team_scope().cloned();
         }
-        ticket.started = true;
+        self.ticket.started = true;
         let responder = Responder {
-            messages: ticket.messages.clone(),
-            original: ticket.original.clone(),
+            messages: self.ticket.messages.clone(),
+            original: self.ticket.original.clone(),
             finished: false,
         };
-        Ok((prompt, responder))
+        drop(table);
+        if let Some(delivery) = self.delivery {
+            delivery.accept(self.ticket.original.session().as_str(), &mut self.prompt);
+        }
+        Ok((self.prompt, responder))
     }
 
     pub fn reject(mut self, failure: Failure) {

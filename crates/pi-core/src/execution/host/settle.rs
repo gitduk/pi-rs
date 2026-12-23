@@ -38,10 +38,12 @@ impl Core {
     pub fn settle_execution(&mut self, done: Done) -> Settlement {
         let peer_sender = self.runtime.peer_senders.remove(&done.request.id);
         let Some(at) = self.position_of(done.request.session) else {
+            self.team.forget_request(done.request.id);
             return Settlement::Removed(done.completion());
         };
         if !self.sessions[at].accepts_completion(done.request) {
             tracing::warn!(target:"pi::session",request=done.request.id,session=done.request.session,"ignored stale execution completion");
+            self.team.forget_request(done.request.id);
             return Settlement::Ignored;
         }
         let unsend = self.sessions.at_mut(at).finish();
@@ -85,19 +87,10 @@ impl Core {
         };
         let turn = matches!(kind, Kind::Turn);
         if turn {
-            self.record_team_turn(at, &ended);
-            // A stop is the person saying "not now": the chain ends here, or
-            // the director picks the same member straight back up. Nothing else
-            // wakes a member: where a name sits in the text is not a rule.
-            if !matches!(ended, Ended::Stopped) {
-                self.ask_director(None);
-            }
+            self.finish_team_turn(at, request.id, &ended);
         }
         if persist && !matches!(recovery, Recovery::Failed(_)) {
             self.save_session_behind(at);
-            if self.naming && turn {
-                self.save_team_behind();
-            }
         }
         match &ended {
             Ended::Done => {

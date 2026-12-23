@@ -111,15 +111,8 @@ pub struct Core {
     /// The repository's main checkout, fixed where the process started: a
     /// session may move between worktrees without the team moving with it.
     pub team_root: std::path::PathBuf,
-    /// The repository's team held for this process, taken on its first write.
-    /// `None` until then, and while another pi holds it.
-    pub team_claim: std::sync::Arc<std::sync::Mutex<Option<std::fs::File>>>,
-    /// Bumped when the feed is replaced or cleared, so a queued write of an
-    /// older snapshot cannot overwrite what replaced it.
-    pub team_epoch: std::sync::Arc<std::sync::atomic::AtomicU64>,
-    /// The team director: where a pick reports, and how far its chain of
-    /// wakes has run.
-    pub direction: director::Direction,
+    pub team_store: team::TeamStore,
+    pub director_reports: Option<tokio::sync::mpsc::UnboundedSender<director::Said>>,
 }
 
 impl Core {
@@ -323,9 +316,7 @@ impl Core {
         }
     }
 
-    /// Enable the in-process team bridge so `tell` and `peers` can inspect the
-    /// local team, lazily spawn preset roles, enforce auto-handoff hop limits,
-    /// and record handoffs on the shared team feed.
+    /// Connect team queries and questions from tools to the execution host.
     pub fn enable_team_bridge(&mut self) {
         self.runtime.team_bridge_enabled = true;
         for at in 0..self.sessions.len() {
@@ -340,170 +331,6 @@ impl Core {
         }
     }
 
-    fn team_path(&self) -> std::path::PathBuf {
-        self.store.team_path(&self.team_root)
-    }
-
-    pub fn load_team(&mut self) {
-        match team::Team::load(&self.team_path()) {
-            Ok(loaded) => {
-                self.team.replace_with(loaded);
-                self.team_epoch
-                    .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-            }
-            Err(why) => {
-                tracing::warn!(target: "pi::team", error = %why, "team file unreadable");
-                // A resumed team may hold nothing yet; only a feed already in
-                // memory is kept, and saying so would be false when it is empty.
-                let said = if self.team.entries().is_empty() {
-                    format!(
-                        "team file unreadable and no usable backup — starting with an empty feed: {why}"
-                    )
-                } else {
-                    format!("team file unreadable, feed kept in memory — {why}")
-                };
-                self.push_system(said);
-            }
-        }
-        self.reopen_team_members();
-    }
-
-    fn prepare_team_save(&mut self) {
-        let team_id = self.team_id();
-        for idx in 0..self.sessions.len() {
-            let role = self.sessions[idx].role();
-            if role.is_some() || self.sessions[idx].is_team_child() {
-                let id = self.sessions[idx].id().to_string();
-                let root = self.sessions[idx].root().to_path_buf();
-                self.sessions.at_mut(idx).set_team(Some(team_id.clone()));
-                self.team.upsert_member(&id, role, root);
-            }
-        }
-        self.sync_service_teammates();
-    }
-
-    pub fn save_team_behind(&mut self) {
-        self.prepare_team_save();
-        let write = self.team_write();
-        crate::core::saves::behind(move || {
-            let _ = write();
-        });
-    }
-
-    pub fn save_team(&mut self) {
-        self.prepare_team_save();
-        // The write reports its own failure into `/status`.
-        let _ = crate::core::saves::now(self.team_write());
-    }
-
-    /// The team file's write, recording its failure on the thread that runs it;
-    /// a team with nothing in it leaves no file to be mistaken for a team.
-    fn team_write(&self) -> impl FnOnce() -> std::io::Result<()> + Send + 'static {
-        let path = self.team_path();
-        let snapshot = self.team.clone();
-        let unsaved = self.team.unsaved_cell();
-        let store = self.store.clone();
-        let root = self.team_root.clone();
-        let claim = self.team_claim.clone();
-        let epoch = std::sync::Arc::clone(&self.team_epoch);
-        let mine = epoch.load(std::sync::atomic::Ordering::Relaxed);
-        move || {
-            // Superseded while this write waited: the feed was replaced or
-            // cleared, and the older snapshot must not come back over it.
-            if epoch.load(std::sync::atomic::Ordering::Relaxed) != mine {
-                return Ok(());
-            }
-            if snapshot.entries().is_empty() && snapshot.members().is_empty() {
-                return Ok(());
-            }
-            let mut held = claim
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            if held.is_none() {
-                *held = store.claim_team(&root).map_err(std::io::Error::other)?;
-            }
-            let saved = if held.is_some() {
-                snapshot.save(&path)
-            } else {
-                // Said where a failed save is said, since nothing is written.
-                Err(std::io::Error::new(
-                    std::io::ErrorKind::WouldBlock,
-                    "this repository's team is open in another pi — read-only here",
-                ))
-            };
-            if let Err(e) = &saved {
-                tracing::warn!(target: "pi::session", path = %path.display(), error = %e, "team not saved");
-            }
-            *unsaved
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner) =
-                saved.as_ref().err().map(|e| format!("team feed: {e}"));
-            saved
-        }
-    }
-
-    fn reopen_team_members(&mut self) {
-        let members = self.team.members().to_vec();
-        if members.is_empty() {
-            return;
-        }
-        let team_id = self.team_id();
-        let was_front = self.sessions.ahead().token();
-        for member in members {
-            if self.sessions.iter().any(|s| s.id() == member.session) {
-                continue;
-            }
-            let who = member
-                .role
-                .as_deref()
-                .map_or_else(|| member.session.clone(), |role| format!("@{role}"));
-            if !member.workspace.is_dir() {
-                // A member whose checkout is gone can never come back, and keeping it
-                // would retry the same failing open on every resume.
-                self.team.remove_member(&member.session);
-                self.push_system(format!("{who}'s workspace is gone — removed from the team"));
-                continue;
-            }
-            let Ok((stored, claim)) = self.store.take(&member.workspace, &member.session) else {
-                tracing::warn!(
-                    target: "pi::session",
-                    session = %member.session,
-                    workspace = %member.workspace.display(),
-                    "saved team teammate session could not be reopened"
-                );
-                continue;
-            };
-            let Ok(ws) = tool::Workspace::new(&member.workspace) else {
-                continue;
-            };
-            if self
-                .open_session_with_role(ws, 0, member.role.as_deref())
-                .is_err()
-            {
-                continue;
-            }
-            if self.adopt_session_in(stored, claim, false).is_err() {
-                let token = self.session().token();
-                let _ = self.take_session(token);
-                continue;
-            }
-            let role = member.role.clone().or_else(|| self.session().role());
-            self.session_mut().set_team(Some(team_id.clone()));
-            if self.session().role() != role {
-                self.grant_role(role);
-            }
-            if self.session().role().is_some() {
-                let _ = self.apply_role_model();
-            }
-        }
-        if let Some(pos) = self.sessions.position_of(was_front) {
-            self.sessions.show(pos);
-        }
-        self.sync_service_teammates();
-    }
-
-    /// The checkout in front. Always one: `Sessions` keeps a session in front even
-    /// while others come and go.
     pub fn session(&self) -> &Session {
         self.sessions.ahead()
     }
@@ -733,8 +560,7 @@ impl Core {
         }
     }
 
-    // One session per name, each filed as it opens: the name is the role
-    // `tell` reaches it by, so a team is started in one line. Under
+    // A name alone is a session title. Under
     // `worktree`, each name enters `<repo>/.pi/worktrees/<name>` without
     // setting a role unless prefixed with `@` (`@coder`).
     fn session_step(&mut self, args: &str) -> Step {
@@ -835,7 +661,6 @@ impl Core {
             }
             return step_with_swap(opened.opened, notice(lines));
         }
-        let mut dups = Vec::new();
         let mut notes = Vec::new();
         let mut unsaved = None;
         let mut any_opened = false;
@@ -846,8 +671,16 @@ impl Core {
             match outcome {
                 Ok(mut res) => {
                     any_opened |= res.opened;
-                    self.record_duplicate_role(res.role.as_deref(), &mut dups);
-                    if let Err(e) = self.save()
+                    let saved = if raw.starts_with('@') {
+                        match self.join_member(self.sessions.front()) {
+                            Ok(saved) => saved,
+                            Err(why) => return step_with_swap(any_opened, why),
+                        }
+                    } else {
+                        false
+                    };
+                    if !saved
+                        && let Err(e) = self.save()
                         && unsaved.is_none()
                     {
                         unsaved = Some(not_saved(&e));
@@ -869,7 +702,7 @@ impl Core {
                 }
             }
         }
-        let mut headline = match results.as_slice() {
+        let headline = match results.as_slice() {
             [only] => {
                 if only.already_here {
                     format!("already in {}", only.tree.name)
@@ -893,7 +726,6 @@ impl Core {
                     .join(" ")
             ),
         };
-        append_dup_warning(&mut headline, &dups);
         let mut lines = vec![headline];
         lines.extend(notes);
         if let Some(err) = unsaved {
@@ -902,645 +734,11 @@ impl Core {
         step_with_swap(any_opened, notice(lines))
     }
 
-    fn stop_session_step(&mut self, args: Vec<&str>) -> Step {
-        match args.as_slice() {
-            [] => {
-                if self.session_mut().stop(false) {
-                    Step::Notice("stopping current session".into())
-                } else {
-                    Step::Notice("current session is not running".into())
-                }
-            }
-            ["all"] => {
-                let mut stopped = 0usize;
-                for session in self.sessions.all_mut() {
-                    if session.stop(false) {
-                        stopped += 1;
-                    }
-                }
-                if stopped == 0 {
-                    Step::Notice("no session is running".into())
-                } else {
-                    Step::Notice(format!("stopping {stopped} session(s)"))
-                }
-            }
-            [target] => {
-                let role = target.strip_prefix('@').unwrap_or(target);
-                let mut stopped = 0usize;
-                for session in self.sessions.all_mut() {
-                    if (session.role().as_deref() == Some(role) || session.id() == *target)
-                        && session.stop(false)
-                    {
-                        stopped += 1;
-                    }
-                }
-                if stopped == 0 {
-                    Step::Notice(format!("@{role} is not running"))
-                } else {
-                    Step::Notice(format!("stopping @{role}"))
-                }
-            }
-            _ => Step::Notice("usage: /session stop [all|@role]".into()),
-        }
-    }
-
-    fn known_roles(&self) -> Vec<String> {
-        let mut known: Vec<String> = self.sessions.iter().filter_map(|s| s.role()).collect();
-        for preset in &self.session().resolved().agents {
-            if !known.iter().any(|r| r == &preset.name) {
-                known.push(preset.name.clone());
-            }
-        }
-        known
-    }
-
-    /// Whether `line` addresses a teammate or `@all` rather than the front session.
-    pub fn addressed_to_team(&self, line: &str) -> bool {
-        use crate::input::mentions::ParsedLine;
-        let known = self.known_roles();
-        let known: Vec<&str> = known.iter().map(String::as_str).collect();
-        !matches!(
-            crate::input::mentions::parse(line, &known),
-            ParsedLine::Default
-        )
-    }
-
-    fn prompt_step(&mut self, send: String) -> Step {
-        use crate::input::mentions::{Audience, ParsedLine, parse};
-        let known = self.known_roles();
-        let known_refs: Vec<&str> = known.iter().map(String::as_str).collect();
-        match parse(&send, &known_refs) {
-            ParsedLine::Default => Step::Prompt {
-                send: send.into(),
-                typed: None,
-            },
-            ParsedLine::UnknownLeading(role) => {
-                let list = at_list(&known);
-                let avail = if list.is_empty() {
-                    String::new()
-                } else {
-                    format!(" — available: {list}")
-                };
-                Step::Notice(format!("no active teammate or preset named @{role}{avail}"))
-            }
-            ParsedLine::Summon(roles) => self.summon_roles_step(&roles),
-            ParsedLine::Routed { audience, body } => {
-                if body.trim().is_empty() && matches!(audience, Audience::All) {
-                    return Step::Notice("usage: @all <message>".into());
-                }
-                route_step(self.plan_route(audience, send, body))
-            }
-        }
-    }
-
-    fn summon_roles_step(&mut self, roles: &[String]) -> Step {
-        let mut started = Vec::new();
-        for role in roles {
-            match self.ensure_role_session(role) {
-                Ok(target) => {
-                    if target.newly_spawned {
-                        self.record_member_joined(role);
-                        started.push(format!("@{role} is up"));
-                    } else {
-                        started.push(format!("@{role} is already up"));
-                    }
-                }
-                Err(why) => return Step::Notice(why),
-            }
-        }
-        Step::Notice(notice(started))
-    }
-
-    fn collect_all_targets(
-        &self,
-        caller_id: &str,
-        local: &mut Vec<team::LocalTarget>,
-    ) -> Result<(), String> {
-        for session in self.sessions.iter() {
-            if session.id() != caller_id && session.role().is_some() {
-                local.push(local_target(session));
-            }
-        }
-        if local.is_empty() {
-            return Err("no teammates are active yet — mention e.g. @coder first".into());
-        }
-        Ok(())
-    }
-
-    fn collect_role_targets(
-        &mut self,
-        caller_id: &str,
-        roles: &[String],
-        local: &mut Vec<team::LocalTarget>,
-        notes: &mut Vec<String>,
-    ) -> Result<(), String> {
-        for role in roles {
-            let target = self.ensure_role_session(role)?;
-            if target.session_id == caller_id {
-                notes.push(format!("@{role} is you"));
-                continue;
-            }
-            if target.newly_spawned {
-                self.record_member_joined(role);
-                notes.push(format!("@{role} is up"));
-            }
-            if !local.iter().any(|l| l.token == target.token) {
-                local.push(target);
-            }
-        }
-        Ok(())
-    }
-
-    fn record_member_joined(&mut self, role: &str) {
-        self.push_system(format!("@{role} joined"));
-    }
-
-    fn push_system(&mut self, text: String) {
-        self.team.push(
-            team::TeamSender::System,
-            None,
-            team::TeamKind::System,
-            text,
-            None,
-        );
-    }
-
-    fn plan_route(
-        &mut self,
-        audience: crate::input::mentions::Audience,
-        raw_line: String,
-        body: String,
-    ) -> Result<team::RoutePlan, String> {
-        use crate::input::mentions::Audience;
-        let caller_id = self.session().id().to_string();
-        let mut local = Vec::new();
-        let mut notes = Vec::new();
-
-        match &audience {
-            Audience::Default => {}
-            Audience::All => self.collect_all_targets(&caller_id, &mut local)?,
-            Audience::Roles(roles) => {
-                self.collect_role_targets(&caller_id, roles, &mut local, &mut notes)?
-            }
-        }
-
-        Ok(team::RoutePlan {
-            audience,
-            raw_line,
-            body,
-            local,
-            notes,
-        })
-    }
-
-    fn tell_step(&mut self, args: &str) -> Step {
-        use crate::input::mentions::Audience;
-        let trimmed = args.trim();
-        let Some((target, text)) = trimmed.split_once(char::is_whitespace) else {
-            return Step::Notice("usage: /tell <role|id|all> <message>".into());
-        };
-        let text = text.trim();
-        if text.is_empty() {
-            return Step::Notice("usage: /tell <role|id|all> <message>".into());
-        }
-        if target == "all" {
-            let plan = self.plan_route(Audience::All, format!("/tell {trimmed}"), text.to_string());
-            return route_step(plan);
-        }
-        if let Some(session) = self.sessions.iter().find(|s| s.id() == target) {
-            let role = session.role().unwrap_or_else(|| target.to_string());
-            return Step::Route(team::RoutePlan {
-                audience: Audience::Roles(vec![role]),
-                raw_line: format!("/tell {trimmed}"),
-                body: text.to_string(),
-                local: vec![local_target(session)],
-                notes: Vec::new(),
-            });
-        }
-        let role = match target.strip_prefix('@') {
-            Some(role) => Some(role.to_string()),
-            None => self.known_roles().into_iter().find(|known| known == target),
-        };
-        if let Some(role) = role {
-            let plan = self.plan_route(
-                Audience::Roles(vec![role]),
-                format!("/tell {trimmed}"),
-                text.to_string(),
-            );
-            return route_step(plan);
-        }
-        self.external_tell_step(target, text)
-    }
-
-    fn external_tell_step(&self, target_id: &str, text: &str) -> Step {
-        if self.services.is_none() {
-            return Step::Notice("peer messaging is not active".into());
-        }
-        let caller_id = self.session().id();
-        let target = match tell::resolve_external_session(target_id) {
-            Ok(found) => found,
-            Err(err) => return Step::Notice(err),
-        };
-        if target.session == caller_id {
-            return Step::Notice("that session id is already in this team".into());
-        }
-        let reason = match self.session().role() {
-            Some(role) => format!("from user (@{role})"),
-            None => "from user".to_string(),
-        };
-        Step::Tell(tell::TellPlan {
-            targets: vec![target],
-            text: text.to_string(),
-            source: caller_id.to_string(),
-            reason,
-        })
-    }
-
-    pub(crate) fn handle_team_request(&mut self, req: team::TeamRequest) {
-        match req {
-            team::TeamRequest::Peers {
-                caller_session,
-                reply,
-            } => {
-                let _ = reply.send(self.team_snapshot(&caller_session));
-            }
-            team::TeamRequest::Unread {
-                caller_session,
-                before,
-                limit,
-                reply,
-            } => {
-                let _ = reply.send(self.team.unread_page(&caller_session, before, limit));
-            }
-            team::TeamRequest::Asked { session, question } => {
-                let role = self
-                    .sessions
-                    .iter()
-                    .find(|s| s.id() == session)
-                    .and_then(|s| s.role());
-                self.team.push(
-                    team::TeamSender::Member { role, session },
-                    None,
-                    team::TeamKind::Ask,
-                    question,
-                    None,
-                );
-            }
-        }
-    }
-
-    fn team_snapshot(&self, caller_session: &str) -> team::TeamSnapshot {
-        let members = self
-            .sessions
-            .iter()
-            .map(|session| team::TeamMemberSnapshot {
-                session: session.id().to_string(),
-                role: session.role(),
-                workspace: session.root().to_path_buf(),
-                state: self.session_state(session),
-                is_self: session.id() == caller_session,
-            })
-            .collect();
-        let presets = self
-            .session()
-            .resolved()
-            .agents
-            .iter()
-            .filter(|a| {
-                !self
-                    .sessions
-                    .iter()
-                    .any(|s| s.role().as_deref() == Some(a.name.as_str()))
-            })
-            .map(|a| team::TeamPresetSnapshot {
-                name: a.name.clone(),
-                description: a.description.clone(),
-            })
-            .collect();
-        team::TeamSnapshot {
-            team_id: self.team_id(),
-            members,
-            presets,
-        }
-    }
-
-    fn session_state(&self, session: &Session) -> &'static str {
-        use crate::core::session::Run;
-        let asking = self
-            .executions
-            .as_ref()
-            .is_some_and(|table| table.has_questions_for(session.root(), session.ctx().session()));
-        if asking {
-            return "asking";
-        }
-        match session.run() {
-            Run::Running { .. } => "working",
-            Run::Ended { ok: true, .. } => "done",
-            Run::Ended { ok: false, .. } => "failed",
-            Run::Idle => "idle",
-        }
-    }
-
-    pub(crate) fn notify_local_peer_failure(
-        &mut self,
-        source_at: usize,
-        from_session: &str,
-        event_id: &str,
-        notice: String,
-    ) -> Result<(), String> {
-        let token = self.sessions[source_at].token();
-        let target_id = self.sessions[source_at].id().to_string();
-        let envelope = serde_json::json!({
-            "source": from_session,
-            "reason": "delivery failure",
-            "event": event_id,
-            "reply_to": event_id,
-        });
-        let wire = peer_wire(
-            &target_id,
-            vec![message::Block::Text(notice), message::Block::Data(envelope)],
-        );
-        self.enqueue_peer_wire(source_at, token, &target_id, wire)
-            .map(|_| ())
-    }
-
-    fn enqueue_peer_wire(
-        &mut self,
-        at: usize,
-        token: u64,
-        target_session: &str,
-        wire: message::WireMessage,
-    ) -> Result<String, String> {
-        let delta = self.team.unseen_for(target_session);
-        match self.sessions[at].messages().admit_wire(wire) {
-            Ok(crate::execution::messages::Admission::Accepted(mut admitted)) => {
-                if let Some(delta) = delta {
-                    team::prepend_delta(admitted.prompt_mut(), delta);
-                }
-                let id = admitted.message().id().as_str().to_string();
-                let request =
-                    crate::execution::Request::new(crate::driver::Origin::Message(0), token);
-                self.sessions[at]
-                    .queue()
-                    .push(crate::execution::queue::Queued {
-                        input: crate::execution::queue::Pending::Prompt(admitted),
-                        request,
-                        line: None,
-                        note: String::new(),
-                    });
-                if let Some(table) = &self.executions {
-                    table.changed().notify_one();
-                }
-                self.team.mark_seen(target_session);
-                Ok(id)
-            }
-            Ok(crate::execution::messages::Admission::Existing { request, .. }) => {
-                Ok(request.message().as_str().to_string())
-            }
-            Err(why) => Err(why.to_string()),
-        }
-    }
-
-    pub(crate) fn record_team_turn(&mut self, at: usize, ended: &crate::driver::Ended) {
-        let Some(session) = self.sessions.all().get(at) else {
-            return;
-        };
-        let role = session.role();
-        let session_id = session.id().to_string();
-        let team = role.is_some() || self.team.has_team_activity();
-        match ended {
-            crate::driver::Ended::Done => {
-                let Some(chat) = session.session() else {
-                    return;
-                };
-                let (text, tools_summary) = latest_turn_summary(chat);
-                if text.trim().is_empty() {
-                    return;
-                }
-                let seq = self.team.push(
-                    team::TeamSender::Member {
-                        role,
-                        session: session_id.clone(),
-                    },
-                    None,
-                    team::TeamKind::Message,
-                    text,
-                    tools_summary,
-                );
-                // Its own entry only: marking the whole feed seen here would
-                // swallow what arrived while it ran, and its wake would find
-                // nothing new to say.
-                self.team.mark_seen_at(&session_id, seq);
-            }
-            crate::driver::Ended::Stopped if team => {
-                if let Some(role) = &role {
-                    self.direction.stopped.insert(role.clone());
-                }
-                let who = role
-                    .as_deref()
-                    .map_or_else(|| "pi".to_string(), |role| format!("@{role}"));
-                self.push_system(format!("{who} stopped"));
-            }
-            crate::driver::Ended::Failed(why) if team => {
-                let who = role
-                    .as_deref()
-                    .map_or_else(|| "pi".to_string(), |role| format!("@{role}"));
-                self.push_system(format!("{who} failed: {why}"));
-            }
-            _ => {}
-        }
-    }
-
-    /// Hands picks a reader: the surface that serves a director's call.
-    pub fn set_director_reports(
-        &mut self,
-        reports: tokio::sync::mpsc::UnboundedSender<director::Said>,
-    ) {
-        self.direction.reports = Some(reports);
-    }
-
-    /// The person spoke: the director's hop budget starts over.
-    pub fn director_reset(&mut self) {
-        self.direction.hops = 0;
-        self.direction.streak = (String::new(), 0);
-        // The person spoke: a member they stopped is a candidate again.
-        self.direction.stopped.clear();
-    }
-
-    /// Asks the director who starts next, off the loop. The answer comes back
-    /// through the channel `set_director_reports` took, to [`Core::land_director`].
-    pub fn ask_director(&mut self, named: Option<String>) {
-        let Some(tx) = self.direction.reports.clone() else {
-            return;
-        };
-        let Some(cfg) = self
-            .config()
-            .team_director
-            .as_ref()
-            .and_then(config::TeamDirector::resolved)
-        else {
-            return;
-        };
-        let Some(asking) = self.director_asking(named) else {
-            return;
-        };
-        let seen = self.team.entries().last().map_or(0, |entry| entry.seq);
-        tokio::spawn(async move {
-            let pick = director::Director::new(cfg).pick(&asking).await;
-            let _ = tx.send(director::Said { seen, result: pick });
-        });
-    }
-
-    // What a director is shown: the feed's tail, the members that could run,
-    // and whom the person named last. `None` when there is nobody to pick.
-    fn director_asking(&self, named: Option<String>) -> Option<director::Asking> {
-        let members: Vec<director::Member> = self
-            .sessions
-            .iter()
-            .filter_map(|session| {
-                let role = session.role()?;
-                // `none` is the question's own word for nobody: a member wearing
-                // it would shadow that option on both sides of the call.
-                if role == "none" || self.direction.stopped.contains(&role) {
-                    return None;
-                }
-                Some(director::Member {
-                    preset: preset_line(session, &role),
-                    role,
-                    idle: !session.is_running() && session.queue().lock().is_empty(),
-                })
-            })
-            .collect();
-        if members.is_empty() {
-            return None;
-        }
-        let feed = self
-            .team
-            .entries()
-            .iter()
-            .rev()
-            .take(director::FEED_TAIL)
-            .rev()
-            .map(|entry| (entry.sender.label(), clipped(&entry.text, 200)))
-            .collect();
-        Some(director::Asking {
-            feed,
-            members,
-            named,
-        })
-    }
-
-    /// A pick came back: wakes who it names, once that member is free. A call
-    /// that failed falls back on the feed naming someone, and says so.
-    pub fn land_director(&mut self, said: director::Said) {
-        let last = self.team.entries().last().map_or(0, |entry| entry.seq);
-        if said.seen + 1 < last {
-            // The team moved on since: a pick now names the wrong moment.
-            return;
-        }
-        match said.result {
-            Ok(Some(pick)) => {
-                if let Err(why) = self.wake_from_director(&pick.role) {
-                    tracing::debug!(target: "pi::team", %why, "director's pick not woken");
-                }
-            }
-            Ok(None) => {}
-            Err(why) => {
-                tracing::warn!(target: "pi::team", %why, "director call failed");
-                self.push_system(format!("director unavailable — {why}; nobody was woken"));
-            }
-        }
-    }
-
-    fn wake_from_director(&mut self, role: &str) -> Result<(), String> {
-        if self.direction.hops >= team::MAX_AUTO_HANDOFFS {
-            self.push_system(format!(
-                "director paused after {} picks in a row — say who runs next",
-                self.direction.hops
-            ));
-            return Err("the director's hop budget is spent".into());
-        }
-        if self.direction.stopped.contains(role) {
-            return Err(format!("@{role} was stopped — say who runs next"));
-        }
-        let at = self
-            .sessions
-            .iter()
-            .position(|session| session.role().as_deref() == Some(role))
-            .ok_or_else(|| format!("no member plays @{role}"))?;
-        if self.sessions[at].is_running() || !self.sessions[at].queue().lock().is_empty() {
-            return Err(format!("@{role} is busy"));
-        }
-        // Spent only by a wake that happens: a pick the team could not take
-        // says nothing about how often one member has run.
-        let streak = match self.direction.streak.0 == role {
-            true => self.direction.streak.1 + 1,
-            false => 1,
-        };
-        self.direction.streak = (role.to_string(), streak);
-        if streak > DIRECTOR_STREAK_MAX {
-            self.push_system(format!(
-                "@{role} was picked {streak} times in a row — paused, say who runs next"
-            ));
-            return Err("one member picked too often".into());
-        }
-        let token = self.sessions[at].token();
-        let target = self.sessions[at].id().to_string();
-        // What the new turn needs is the delta `enqueue_peer_wire` injects; one
-        // sentence says why it started, not what to do. An automatic wire is
-        // the only input a turn nobody typed may file.
-        // Only a member carries an `@name`; the person and a system notice are
-        // said in words, so the note never reads "@You just spoke".
-        let note: String = match self
-            .team
-            .entries()
-            .iter()
-            .rev()
-            .find(|entry| {
-                !matches!(entry.kind, team::TeamKind::System) && !entry.text.trim().is_empty()
-            })
-            .map(|entry| &entry.sender)
-        {
-            // The member picked may be the one that just spoke: saying so
-            // would read as "@you just spoke".
-            Some(team::TeamSender::Member {
-                role: Some(last), ..
-            }) if *last == *role => "You are next in the team chat.".to_string(),
-            Some(team::TeamSender::Member {
-                role: Some(last), ..
-            }) => format!("You are next in the team chat — @{last} just spoke."),
-            Some(team::TeamSender::User) => {
-                "You are next in the team chat — the person just spoke.".to_string()
-            }
-            _ => "You are next in the team chat.".to_string(),
-        };
-        let source = self.team_id();
-        let wire = wake_wire(&target, &source, "director", &note);
-        self.enqueue_peer_wire(at, token, &target, wire)
-            .map(|_| ())
-            .inspect(|()| self.direction.hops += 1)
-    }
-    fn record_duplicate_role(&self, role: Option<&str>, dups: &mut Vec<String>) {
-        let id = self.session().id();
-        if let Some(role) = role
-            && self.duplicate_role(id, role)
-            && !dups.iter().any(|seen| seen == role)
-        {
-            dups.push(role.to_string());
-        }
-    }
-
-    fn duplicate_role(&self, id: &str, role: &str) -> bool {
-        let repo = self
-            .sessions
-            .iter()
-            .find(|session| session.id() == id)
-            .map(|session| worktree::main_root(session.root()))
-            .unwrap_or_else(|| worktree::main_root(self.session().root()));
-        self.sessions.iter().any(|session| {
-            session.id() != id
+    fn local_role(&self, role: &str, except: Option<&str>) -> Option<usize> {
+        self.sessions.iter().position(|session| {
+            Some(session.id()) != except
                 && session.role().as_deref() == Some(role)
-                && worktree::main_root(session.root()) == repo
+                && worktree::main_root(session.root()) == worktree::main_root(self.session().root())
         })
     }
 
@@ -1603,12 +801,26 @@ impl Core {
         let role = (!role.is_empty()).then(|| role.to_string());
         let id = self.session().id().to_string();
         let had = self.session().role();
-        self.grant_role(role.clone());
-        let dup = role
-            .as_deref()
-            .is_some_and(|name| self.duplicate_role(&id, name));
-        let changed = role != had;
-        if changed {
+        if let Err(why) = self.team_store.ensure_writable() {
+            return Step::Notice(why);
+        }
+        if let Some(name) = &role {
+            if self.local_role(name, Some(&id)).is_some() {
+                return Step::Notice(format!("another session already plays @{name}"));
+            }
+            if let Err(why) = self.check_team_role(self.sessions.front(), name) {
+                return Step::Notice(why);
+            }
+        }
+        let mut said = vec![match &role {
+            Some(role) => format!("{id} is now “{role}”"),
+            None => format!("{id} plays no role again"),
+        }];
+        if role != had {
+            if !self.session().queue().is_empty() {
+                return Step::Notice("wait for pending inputs before changing role".into());
+            }
+            self.grant_role(role.clone());
             let note = match &role {
                 Some(name) => {
                     format!("This session's id is {id} and its team role is now @{name}.")
@@ -1616,66 +828,25 @@ impl Core {
                 None => format!("This session's team role was cleared (session {id})."),
             };
             self.session_mut().push_note(&note);
-        }
-        let mut said = match role {
-            Some(role) => format!("{id} is now “{role}”"),
-            None => format!("{id} plays no role again"),
-        };
-        if dup {
-            said.push_str(" (another session already holds this role — `tell` will need an id)");
-        }
-        let mut said = vec![said];
-        if changed {
             said.extend(self.apply_role());
         }
-        // A resume reads the role off the file, so it has to land now.
-        match self.save() {
-            Ok(()) => Step::Notice(notice(said)),
-            Err(e) => Step::Notice(notice(said.into_iter().chain([not_saved(&e)]))),
+        if role.is_some() {
+            match self.join_member(self.sessions.front()) {
+                Ok(true) => return Step::Notice(notice(said)),
+                Ok(false) => {}
+                Err(why) => said.push(why),
+            }
+        } else if self.team.contains(&id) {
+            self.session_mut().set_team(None);
+            self.sync_service_teammates();
+            self.team_event(team::Event::Leave(id));
         }
+        // A resume reads the role off the file, so it has to land now.
+        if let Err(e) = self.save() {
+            said.push(not_saved(&e));
+        }
+        Step::Notice(notice(said))
     }
-}
-
-fn route_step(result: Result<team::RoutePlan, String>) -> Step {
-    result.map_or_else(Step::Notice, Step::Route)
-}
-
-fn local_target(session: &Session) -> team::LocalTarget {
-    team::LocalTarget {
-        token: session.token(),
-        session_id: session.id().to_string(),
-        role: session.role(),
-        newly_spawned: false,
-    }
-}
-
-fn peer_wire(session: &str, body: Vec<message::Block>) -> message::WireMessage {
-    message::WireMessage {
-        id: crate::execution::messages::new_id(),
-        session: message::SessionId::new(session.to_string()).expect("session identifier"),
-        by: None,
-        at: agent::session::now(),
-        kind: message::WireKind::Request(message::Request::ToModel(message::InputKind::Automatic)),
-        body,
-    }
-}
-
-// A wake is an automatic input, and the message layer only takes one that
-// carries its trigger: who called, why, and the event it is filed under.
-fn wake_wire(target: &str, source: &str, reason: &str, note: &str) -> message::WireMessage {
-    let event = crate::execution::messages::new_id().as_str().to_string();
-    let envelope = serde_json::json!({
-        "source": source,
-        "reason": reason,
-        "event": event,
-    });
-    peer_wire(
-        target,
-        vec![
-            message::Block::Text(format!("{note}\n")),
-            message::Block::Data(envelope),
-        ],
-    )
 }
 
 fn at_list(roles: &[String]) -> String {
@@ -1684,30 +855,6 @@ fn at_list(roles: &[String]) -> String {
         .map(|role| format!("@{role}"))
         .collect::<Vec<_>>()
         .join(", ")
-}
-
-/// How many picks in a row may name one member before the team stops and
-/// asks the person who runs next.
-const DIRECTOR_STREAK_MAX: usize = 3;
-
-/// The first line of the preset a role names, when one is on disk.
-fn preset_line(session: &Session, role: &str) -> Option<String> {
-    let preset = session.resolved().agents.iter().find(|p| p.name == role)?;
-    Some(
-        preset
-            .description
-            .lines()
-            .next()
-            .unwrap_or_default()
-            .chars()
-            .take(120)
-            .collect(),
-    )
-}
-
-// `text` cut to `chars` characters, whole.
-fn clipped(text: &str, chars: usize) -> String {
-    text.chars().take(chars).collect()
 }
 
 // What the team reads of a turn: its last non-empty text block — the closing
@@ -1765,16 +912,6 @@ fn parse_worktree_target(raw: &str) -> Result<(&str, bool), String> {
     Ok((role, true))
 }
 
-fn append_dup_warning(said: &mut String, dups: &[String]) {
-    if dups.is_empty() {
-        return;
-    }
-    let list = at_list(dups);
-    said.push_str(&format!(
-        " ({list} shared by multiple sessions — `tell` will need an id)"
-    ));
-}
-
 fn step_with_swap(swap: bool, text: String) -> Step {
     if swap {
         Step::Swap(text)
@@ -1787,7 +924,7 @@ fn step_with_swap(swap: bool, text: String) -> Step {
 mod tests {
 
     use crate::input::commands::{BUILTIN, Choice, EditChoice, Input, Source, Sources, commands};
-    use crate::input::{Builtin, Fate, Intent, read};
+    use crate::input::{Builtin, Fate, Intent, Step, read};
     use agent::session::{Entry, Prompt, Session};
     use skills::Skill;
 
@@ -2284,9 +1421,8 @@ mod tests {
             surface: &[],
             team: Default::default(),
             team_root: root.to_path_buf(),
-            team_claim: Default::default(),
-            team_epoch: Default::default(),
-            direction: Default::default(),
+            team_store: Default::default(),
+            director_reports: None,
         }
     }
 
@@ -2581,13 +1717,16 @@ output_per_mtok = 5.0
         let mut core = a_repl(&root, transport, "model-a");
         let _ = core.reload();
         let front_token = core.session().token();
-        core.team.push(
-            super::team::TeamSender::User,
-            None,
-            super::team::TeamKind::Message,
-            "Plan auth refactor".into(),
-            None,
-        );
+        let solo = core
+            .admit_prompt(
+                crate::driver::Origin::Typed,
+                "Plan auth refactor".into(),
+                None,
+            )
+            .unwrap();
+        assert!(solo.team_scope().is_none());
+        assert!(core.team.entries().is_empty());
+        drop(solo);
 
         let crate::input::Step::Route(plan) =
             core.dispatch(Intent::Prompt("@coder implement login".into()))
@@ -2607,12 +1746,10 @@ output_per_mtok = 5.0
         );
 
         // Delivering puts the team delta in the prompt text without duplicating the new message.
-        core.submit_prompt_to(
-            plan.local[0].token,
+        core.deliver_route(
+            &plan,
             plan.body.clone().into(),
             crate::driver::Origin::Typed,
-            Some(plan.body.clone()),
-            String::new(),
         )
         .unwrap();
         let ready = core.take_ready_inputs();
@@ -2622,7 +1759,9 @@ output_per_mtok = 5.0
         else {
             panic!("prompt");
         };
-        assert!(admitted.prompt().text.contains("Plan auth refactor"));
+        let (prompt, _owner) = admitted.start().unwrap();
+        assert!(!prompt.text.contains("Plan auth refactor"));
+        assert_eq!(prompt.text.matches("implement login").count(), 1);
 
         // Second mention reuses the exact same session idempotently.
         let crate::input::Step::Route(second) =
@@ -2633,6 +1772,31 @@ output_per_mtok = 5.0
         assert_eq!(core.sessions.len(), 2);
         assert!(!second.local[0].newly_spawned);
         assert_eq!(second.local[0].token, plan.local[0].token);
+        core.sessions.show(coder_pos);
+        assert!(matches!(
+            core.dispatch(Intent::Prompt("plain".into())),
+            Step::Prompt { .. }
+        ));
+        assert_eq!(core.session().token(), plan.local[0].token);
+        for line in ["@coder，检查", "@all check"] {
+            let Step::Route(route) = core.dispatch(Intent::Prompt(line.into())) else {
+                panic!("route {line}")
+            };
+            assert_eq!(route.local.len(), 1);
+            assert_eq!(route.local[0].token, plan.local[0].token);
+        }
+        core.sessions.show(0);
+        core.builtin(Builtin::New);
+        core.save_team().unwrap();
+        assert!(core.team.members().is_empty());
+        assert!(
+            core.deliver_route(&plan, "old task".into(), crate::driver::Origin::Typed)
+                .is_err()
+        );
+        assert!(matches!(
+            core.dispatch(Intent::Prompt("@all check".into())),
+            Step::Notice(_)
+        ));
     }
 
     #[test]
@@ -2651,7 +1815,7 @@ output_per_mtok = 5.0
             "first pi task".into(),
             None,
         );
-        first.save_team();
+        first.save_team().unwrap();
 
         // Another session in the same checkout reads the workspace's one feed
         // back.
@@ -2684,7 +1848,7 @@ output_per_mtok = 5.0
             "start".into(),
             None,
         );
-        first.save_team();
+        first.save_team().unwrap();
 
         let mut second = a_repl(&root, transport, "model-a");
         second.load_team();
@@ -2696,6 +1860,24 @@ output_per_mtok = 5.0
         assert_eq!(second.team.entries().len(), 1, "the held team is untouched");
         assert!(second.team_path().exists());
         assert_ne!(second.session().id(), was, "a fresh session all the same");
+        first.team.push(
+            super::team::TeamSender::User,
+            None,
+            super::team::TeamKind::Message,
+            "another".into(),
+            None,
+        );
+        first.save_team().unwrap();
+        drop(first);
+        assert!(second.save_team().is_err());
+        assert!(second.team.unsaved().is_some());
+        assert_eq!(
+            super::team::Team::load(&second.team_path())
+                .unwrap()
+                .entries()
+                .len(),
+            2
+        );
     }
 
     #[test]
@@ -2711,7 +1893,7 @@ output_per_mtok = 5.0
             "start".into(),
             None,
         );
-        first.save_team();
+        first.save_team().unwrap();
         assert!(first.team_path().exists());
 
         first.builtin(Builtin::New);
@@ -2830,7 +2012,7 @@ output_per_mtok = 5.0
                 "first word".into(),
                 None,
             );
-            first.save_team();
+            first.save_team().unwrap();
 
             let choices = first.store.choices(&root);
             assert!(
@@ -2858,10 +2040,14 @@ output_per_mtok = 5.0
         let mut explicit = a_repl(&root, transport, "model-a");
         explicit.resume(&member_id).expect("resume the teammate");
         assert!(
-            explicit.session().is_team_child(),
-            "resume keeps membership"
+            !explicit.session().is_team_child(),
+            "a role alone grants no membership"
         );
         explicit.load_team();
+        assert!(
+            explicit.session().is_team_child(),
+            "the saved roster restores membership"
+        );
         assert_eq!(
             explicit.sessions.len(),
             2,
@@ -2906,11 +2092,7 @@ You are @{name}.
             first.sessions.show(qa);
             first.close_session().expect("close @qa");
             assert!(
-                !first
-                    .team
-                    .members()
-                    .iter()
-                    .any(|m| m.role.as_deref() == Some("qa")),
+                !first.team.members().iter().any(|m| m.role == "qa"),
                 "@qa left the team"
             );
         }
@@ -2918,12 +2100,6 @@ You are @{name}.
         let mut resumed = a_repl(&root, transport, "model-a");
         resumed.load_team();
         assert_eq!(resumed.sessions.len(), 2, "only @coder comes back");
-        assert!(
-            resumed
-                .team
-                .members()
-                .iter()
-                .all(|m| m.role.as_deref() != Some("qa"))
-        );
+        assert!(resumed.team.members().iter().all(|m| m.role != "qa"));
     }
 }

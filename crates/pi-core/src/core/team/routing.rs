@@ -1,0 +1,350 @@
+use super::{Event, LocalTarget, RoutePlan, feed::Post};
+use crate::core::{Core, at_list, tell};
+use crate::driver::Origin;
+use crate::execution::{
+    Request,
+    messages::AdmittedInput,
+    queue::{Pending, Queued},
+};
+use crate::input::{
+    Step,
+    mentions::{self, Audience, ParsedLine},
+    notice,
+};
+use agent::session::Prompt;
+use std::sync::Arc;
+
+impl Core {
+    fn ensure_role_session(&mut self, role: &str) -> Result<LocalTarget, String> {
+        self.team_store.ensure_writable()?;
+        if let Some(member) = self.team.member(role) {
+            return self
+                .sessions
+                .iter()
+                .find(|s| s.id() == member.session)
+                .map(LocalTarget::existing)
+                .ok_or_else(|| {
+                    format!("@{role} is unavailable — its session could not be opened")
+                });
+        }
+        // Resolve presets and worktrees against the default workspace even
+        // while a different member is selected for inspection.
+        let was = self.session().token();
+        self.sessions.show(self.default_recipient());
+        let result = self.open_role_session(role);
+        if let Some(at) = self.position_of(was) {
+            self.sessions.show(at);
+        }
+        result
+    }
+
+    fn known_roles(&self) -> Vec<String> {
+        let mut known: Vec<String> = self.sessions.iter().filter_map(|s| s.role()).collect();
+        let members = self.team.members().iter().map(|member| &member.role);
+        let presets = &self.sessions[self.default_recipient()].resolved().agents;
+        for role in members.chain(presets.iter().map(|preset| &preset.name)) {
+            if !known.contains(role) {
+                known.push(role.clone());
+            }
+        }
+        known
+    }
+
+    fn parse_mentions(&self, line: &str) -> ParsedLine {
+        if !line.contains('@') {
+            return ParsedLine::Default;
+        }
+        let known = self.known_roles();
+        let roles: Vec<_> = known.iter().map(String::as_str).collect();
+        mentions::parse(line, &roles)
+    }
+
+    /// Whether `line` addresses a teammate or `@all` rather than the front session.
+    pub fn addressed_to_team(&self, line: &str) -> bool {
+        !matches!(self.parse_mentions(line), ParsedLine::Default)
+    }
+
+    pub(in crate::core) fn prompt_step(&mut self, send: String) -> Step {
+        match self.parse_mentions(&send) {
+            ParsedLine::Default => Step::Prompt {
+                send: send.into(),
+                typed: None,
+            },
+            ParsedLine::UnknownLeading(role) => {
+                let list = at_list(&self.known_roles());
+                let avail = if list.is_empty() {
+                    String::new()
+                } else {
+                    format!(" — available: {list}")
+                };
+                Step::Notice(format!("no active teammate or preset named @{role}{avail}"))
+            }
+            ParsedLine::Summon(roles) => self.summon_roles_step(&roles),
+            ParsedLine::Routed { audience, body } => {
+                if body.trim().is_empty() && matches!(audience, Audience::All) {
+                    return Step::Notice("usage: @all <message>".into());
+                }
+                self.route_step(audience, body)
+            }
+        }
+    }
+
+    fn summon_roles_step(&mut self, roles: &[String]) -> Step {
+        let mut started = Vec::new();
+        for role in roles {
+            let state = match self.ensure_role_session(role) {
+                Ok(target) if target.newly_spawned => "up",
+                Ok(_) => "already up",
+                Err(why) => return Step::Notice(why),
+            };
+            started.push(format!("@{role} is {state}"));
+        }
+        Step::Notice(notice(started))
+    }
+
+    fn route_step(&mut self, audience: Audience, body: String) -> Step {
+        let mut notes = Vec::new();
+        let local = match &audience {
+            Audience::Default => {
+                let target = LocalTarget::existing(&self.sessions[self.default_recipient()]);
+                notes.push(
+                    target
+                        .role
+                        .as_ref()
+                        .map_or_else(|| "sent to pi".into(), |role| format!("sent to @{role}")),
+                );
+                vec![target]
+            }
+            Audience::All => {
+                let targets: Vec<_> = self
+                    .sessions
+                    .iter()
+                    .filter(|s| self.team.contains(s.id()))
+                    .map(LocalTarget::existing)
+                    .collect();
+                if targets.is_empty() {
+                    return Step::Notice(
+                        "no teammates are active yet — mention e.g. @coder first".into(),
+                    );
+                }
+                targets
+            }
+            Audience::Roles(roles) => {
+                let mut targets: Vec<LocalTarget> = Vec::with_capacity(roles.len());
+                for role in roles {
+                    let target = match self.ensure_role_session(role) {
+                        Ok(target) => target,
+                        Err(why) => return Step::Notice(why),
+                    };
+                    if target.newly_spawned {
+                        notes.push(format!("@{role} is up"));
+                    }
+                    if !targets.iter().any(|t| t.token == target.token) {
+                        targets.push(target);
+                    }
+                }
+                targets
+            }
+        };
+        Step::Route(RoutePlan {
+            audience,
+            generation: self.team.id.clone(),
+            body,
+            local,
+            notes,
+        })
+    }
+
+    pub(in crate::core) fn tell_step(&mut self, args: &str) -> Step {
+        let Some((target, text)) = args.trim().split_once(char::is_whitespace) else {
+            return Step::Notice("usage: /tell <role|id|all> <message>".into());
+        };
+        let text = text.trim_start();
+        let audience = if matches!(target, "all" | "@all") {
+            Audience::All
+        } else if let Some(session) = self.sessions.iter().find(|s| s.id() == target) {
+            if self.team.contains(target)
+                && let Some(role) = session.role()
+            {
+                Audience::Roles(vec![role])
+            } else if !self.team.members().is_empty()
+                && target == self.sessions[self.default_recipient()].id()
+            {
+                Audience::Default
+            } else {
+                return Step::Notice("that session is outside this team".into());
+            }
+        } else if let Some(role) = target
+            .strip_prefix('@')
+            .map(str::to_owned)
+            .or_else(|| self.known_roles().into_iter().find(|known| known == target))
+        {
+            Audience::Roles(vec![role])
+        } else {
+            return self.external_tell_step(target, text);
+        };
+        self.route_step(audience, text.to_owned())
+    }
+
+    fn external_tell_step(&self, target_id: &str, text: &str) -> Step {
+        if self.services.is_none() {
+            return Step::Notice("peer messaging is not active".into());
+        }
+        let caller_id = self.session().id();
+        let target = match tell::resolve_external_session(target_id) {
+            Ok(found) => found,
+            Err(err) => return Step::Notice(err),
+        };
+        if target.session == caller_id {
+            return Step::Notice("that session id is already in this team".into());
+        }
+        let reason = match self.session().role() {
+            Some(role) => format!("from user (@{role})"),
+            None => "from user".to_string(),
+        };
+        Step::Tell(tell::TellPlan {
+            targets: vec![target],
+            text: text.to_string(),
+            source: caller_id.to_string(),
+            reason,
+        })
+    }
+
+    pub(crate) fn team_participant(&self, at: usize) -> bool {
+        !self.team.members().is_empty()
+            && !self.team_store.read_only()
+            && (self.team.contains(self.sessions[at].id()) || at == self.default_recipient())
+    }
+
+    pub fn team_active(&self) -> bool {
+        self.team_participant(self.sessions.front())
+    }
+
+    /// Primary session for team configuration and explicit delivery by ID.
+    pub fn default_recipient(&self) -> usize {
+        self.team
+            .primary
+            .and_then(|token| self.position_of(token))
+            .filter(|&at| self.sessions[at].role().is_none())
+            .or_else(|| self.sessions.iter().position(|s| s.role().is_none()))
+            .unwrap_or(0)
+    }
+
+    pub fn admit_prompt(
+        &mut self,
+        origin: Origin,
+        prompt: Prompt,
+        line: Option<&str>,
+    ) -> Result<AdmittedInput, String> {
+        let mut admitted = self
+            .session()
+            .messages()
+            .admit(origin, prompt)
+            .map_err(|e| e.to_string())?;
+        if origin == Origin::Typed && admitted.prompt().relayed.is_none() && self.team_active() {
+            let shown = line
+                .unwrap_or_else(|| admitted.prompt().shown_text())
+                .to_owned();
+            let audience = self
+                .team
+                .member_for_session(self.session().id())
+                .map_or(Audience::Default, |member| {
+                    Audience::Roles(vec![member.role.clone()])
+                });
+            self.team_event(Event::UserMessage {
+                audience: &audience,
+                body: shown,
+            });
+            admitted.set_delivery(
+                self.team
+                    .delivery(self.sessions.ahead().id(), Some(self.team.post(1))),
+            );
+        }
+        Ok(admitted)
+    }
+
+    /// Reserve all recipients before publishing one shared post. A failed
+    /// reservation drops its tickets without delivering a partial broadcast.
+    pub fn deliver_route(
+        &mut self,
+        plan: &RoutePlan,
+        prompt: Prompt,
+        origin: Origin,
+    ) -> Result<(), String> {
+        if origin != Origin::Typed {
+            return Err("only the person can address another session".into());
+        }
+        self.team_store.ensure_writable()?;
+        if plan.generation != self.team.id {
+            return Err("team changed before delivery".into());
+        }
+        if plan.local.is_empty() {
+            return Err("no active recipient".into());
+        }
+        let mut ready = Vec::with_capacity(plan.local.len());
+        let prompts = std::iter::repeat_n(prompt, plan.local.len());
+        for (target, prompt) in plan.local.iter().zip(prompts) {
+            let at = self
+                .position_of(target.token)
+                .filter(|&i| self.sessions[i].id() == target.session_id)
+                .ok_or("target session changed")?;
+            let current = match plan.audience {
+                Audience::Default => {
+                    !self.team.members().is_empty() && at == self.default_recipient()
+                }
+                _ => {
+                    self.team.contains(&target.session_id)
+                        && self.sessions[at].role() == target.role
+                }
+            };
+            if !current {
+                return Err("team recipient changed before delivery".into());
+            }
+            let input = self.sessions[at]
+                .messages()
+                .admit(origin, prompt)
+                .map_err(|e| format!("{}: {e}", target.session_id))?;
+            ready.push((at, input));
+        }
+        // One recipient can recall a pending line. A broadcast may already
+        // be running elsewhere, so no single queue can take it back.
+        let recall = match &plan.audience {
+            Audience::Default => Some(plan.body.clone()),
+            Audience::Roles(roles) if roles.len() == 1 => {
+                Some(format!("@{} {}", roles[0], plan.body))
+            }
+            _ => None,
+        };
+        self.team_event(Event::UserMessage {
+            audience: &plan.audience,
+            body: plan.body.clone(),
+        });
+        let post = self.team.post(ready.len());
+        self.queue_team_inputs(ready, origin, Some(post), recall);
+        Ok(())
+    }
+
+    pub(super) fn queue_team_inputs(
+        &mut self,
+        ready: impl IntoIterator<Item = (usize, AdmittedInput)>,
+        origin: Origin,
+        post: Option<Arc<Post>>,
+        mut recall: Option<String>,
+    ) {
+        for (at, mut input) in ready {
+            let session = &self.sessions[at];
+            if post.is_some() || self.team_participant(at) {
+                input.set_delivery(self.team.delivery(session.id(), post.clone()));
+            }
+            session.queue().push(Queued {
+                input: Pending::Prompt(input),
+                request: Request::new(origin, session.token()),
+                line: recall.take(),
+                note: String::new(),
+            });
+        }
+        if let Some(table) = &self.executions {
+            table.changed().notify_one();
+        }
+    }
+}

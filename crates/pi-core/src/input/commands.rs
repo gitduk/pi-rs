@@ -113,7 +113,7 @@ pub(crate) const BUILTIN: &[Command] = &[
                 },
                 Subcommand {
                     word: STOP_SESSION,
-                    help: "stop the running turn here, or `all` running sessions",
+                    help: "stop runs and queued work here, for `@role`, or for `all` sessions",
                     args: Args::optional("scope", Values::Fixed(|| vec!["all".into()])),
                 },
                 Subcommand {

@@ -126,7 +126,7 @@ const MENU_PADDING: usize = 2;
 
 // A surface that spaced itself takes no section spacing on top.
 fn scrollback_rows<'a>(view: &'a View, paint: &'a Paint, width: usize) -> ScrollbackRows<'a> {
-    if view.surface.unspaced {
+    if view.surface.team_feed {
         ScrollbackRows::self_spaced(&view.surface.scrollback, paint, width)
     } else {
         ScrollbackRows::new(&view.surface.scrollback, paint, width)
@@ -236,6 +236,9 @@ impl Ui {
             &self.every_command,
             self.services.clone(),
         );
+        if self.team_unsaved.is_some() {
+            facts.alerts.push("team not saved".into());
+        }
         if let Some(cost) = self.team_cost
             && let Some(s) = &mut facts.session
         {

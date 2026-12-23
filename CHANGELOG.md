@@ -11,6 +11,20 @@ Releases before 3.0.0 are recorded in the commit history, not here.
 
 ### Breaking
 
+- **Teams start fresh.** pi stores the roster, messages and read positions
+  in `team-v2.json`. It leaves the previous team files untouched and does
+  not import them. The first interactive pi to open the repository owns
+  the team across its worktrees. Other processes keep their own chats
+  and stay read-only for that team until restarted.
+- Plain messages go to the selected session in both team and transcript
+  views. Switch sessions with `H`/`L`, a click, or the wheel. Space toggles
+  the view without a flash. The shared feed shows brackets around the
+  session list. Customize them with `status.wrap` and `team_view` conditions.
+  Removed the `/focus` and `/team` commands.
+  Use `@role` to address a member once and `@all` for all active roles,
+  including the one in focus. In the owning process, `/new` clears the feed
+  and detaches the roster. Mention a role to bring it back.
+
 - **pi 3.3.0 requires session format 2.** Answers and compaction records
   always include the locations of restored credentials, even when the list
   is empty. Earlier archives stay on disk. pi excludes them from session
@@ -20,6 +34,22 @@ Releases before 3.0.0 are recorded in the commit history, not here.
   exception to the usual versioning policy.
 
 ### Changed
+
+- `/session stop` cancels the selected session’s run and queued work.
+  Target a member with `/session stop @role` or all local sessions with
+  `/session stop all`. Stopping the team cancels pending director requests
+  and queued handoffs. A late response cannot restart the team.
+  `/new` stops the old team’s work and leaves unrelated chats alone.
+
+- Solo chats stay outside the feed until you bring a member into the team.
+  A running turn keeps its original role even if you rename the session.
+  Inputs from a new team wait for earlier turns to finish. Team conversations
+  can move between worktrees in the same repository.
+
+- The optional team director waits for the group to finish. A new message
+  or roster change cancels its pending choice. The director receives
+  redacted excerpts. Stopping a turn pauses automatic handoffs until
+  the next user message.
 
 - A value identified only by its field name is masked at each matching
   position. For example, `password=production` leaves `env=production`
@@ -34,6 +64,12 @@ Releases before 3.0.0 are recorded in the commit history, not here.
   credentials before sending them.
 
 ### Fixed
+
+- Parallel replies stay unread until their recipient takes the next
+  delivery. Long entries no longer trap `unread` on one page.
+- Mentions accept Chinese punctuation and multiline input. Rewinding a
+  prompt removes its own team post even when several messages have the
+  same text. Team save failures appear in the session status.
 
 - When a reply reuses a placeholder in prose or a tool call, pi protects
   the restored value in later replies, tool results and summaries sent

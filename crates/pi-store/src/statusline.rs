@@ -366,6 +366,8 @@ pub enum Field {
     /// The open sessions, folded to the team the rest of the row leaves; a lone
     /// session draws nothing.
     Sessions,
+    /// Present while the shared team feed is shown.
+    TeamView,
     /// The answer to the last keypress, for a second.
     Flash,
     /// The model, as its endpoint names it; the provider prefix only
@@ -574,6 +576,9 @@ pub struct Styled {
 #[derive(Debug, Clone, Default, PartialEq, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct SessionStatus {
+    /// Literal text before and after the entire session list.
+    #[serde(default)]
+    pub wrap: Option<[String; 2]>,
     #[serde(default)]
     pub front: Option<Look>,
     #[serde(default)]
@@ -649,7 +654,6 @@ fn condition(
     #[derive(Deserialize)]
     #[serde(deny_unknown_fields)]
     struct Rest {
-        #[serde(deserialize_with = "flat")]
         items: Vec<Item>,
     }
     let key = keeps.key();
@@ -666,15 +670,14 @@ fn condition(
     })
 }
 
-// A group holds what it can lay out with nothing between: no checkout to fold
-// to the team a row leaves, and no group inside it. A condition lays out
-// exactly as the group does, so it may stand there.
+// Conditions expand in place. Inside a group, their contents must also
+// fit inline. A session list needs the remaining width of a full row.
 fn flat<'de, D: Deserializer<'de>>(d: D) -> Result<Vec<Item>, D::Error> {
     let items = Vec::<Item>::deserialize(d)?;
     match items.iter().all(flat_holds) {
         true => Ok(items),
         false => Err(D::Error::custom(
-            "a group and a condition hold texts, fields, scripts and conditions, \
+            "a group holds texts, fields, scripts and conditions, \
              but not `sessions` or another group",
         )),
     }
@@ -775,10 +778,11 @@ mod tests {
         assert_eq!((c.field, c.keeps), (Field::Sessions, Kept::Silent));
         assert_eq!(c.items.len(), 2);
 
-        // A condition lays out as a group does, so the checkouts stay out of it.
-        let bad = r#"{"lines":[{"left":[{"unless":"diff","items":["sessions"]}]}]}"#;
-        let why = parse(bad).unwrap_err();
-        assert!(why.contains("not `sessions`"), "{why}");
+        let layout = r#"{"lines":[{"left":[{"when":"team_view","items":[{"field":"sessions","status":{"wrap":["<",">"]}}]}]}]}"#;
+        assert!(parse(layout).unwrap().uses(Field::TeamView));
+        let nested =
+            r#"{"lines":[{"left":[{"group":[{"when":"team_view","items":["sessions"]}]}]}]}"#;
+        assert!(parse(nested).is_err());
 
         // The other polarity reads the same field the other way round.
         let line: Line =

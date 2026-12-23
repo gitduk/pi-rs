@@ -163,9 +163,8 @@ pub(super) fn surface(dir: &std::path::Path) -> crate::tui::Tui {
         surface: crate::tui::WORDS,
         team: Default::default(),
         team_root: dir.to_path_buf(),
-        team_claim: Default::default(),
-        team_epoch: Default::default(),
-        direction: Default::default(),
+        team_store: Default::default(),
+        director_reports: None,
     };
     crate::tui::Tui::on_test_screen(core)
 }
@@ -256,7 +255,7 @@ pub(super) fn session_mark(mark: crate::tui::Mark, name: &str) -> crate::tui::Se
 // The bar's row as text, without a screen to read it off.
 pub(super) fn bar(ui: &crate::tui::Ui, width: usize) -> String {
     let plain = pi_store::statusline::SessionStatus::default();
-    ratatui::text::Line::from(ui.sessions_strip_with_hits(width, &plain).0).to_string()
+    ratatui::text::Line::from(ui.sessions_strip_with_hits(width, &plain, false).0).to_string()
 }
 
 // The row the view's hit is marked on, and its text: a marked row of what

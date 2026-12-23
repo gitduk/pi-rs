@@ -18,9 +18,8 @@ fn core(session: Open, store: pi_store::session::Store, table: Arc<Table>) -> Co
         surface: &[],
         team: Default::default(),
         team_root: root,
-        team_claim: Default::default(),
-        team_epoch: Default::default(),
-        direction: Default::default(),
+        team_store: Default::default(),
+        director_reports: None,
     }
 }
 

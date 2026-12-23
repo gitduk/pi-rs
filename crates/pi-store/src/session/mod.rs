@@ -204,8 +204,8 @@ const TRANSCRIPT: &str = file::FILE;
 const LOCK: &str = ".lock";
 const BACKGROUND: &str = "background.json";
 const HISTORY: &str = "history";
-const TEAM: &str = "team.json";
-const TEAM_LOCK: &str = ".team.lock";
+const TEAM: &str = "team-v2.json";
+const TEAM_LOCK: &str = ".team-v2.lock";
 
 /// One session held by this process; the system lets go if pi dies.
 pub struct Claim {
@@ -316,21 +316,26 @@ impl Store {
         self.dir_of(workspace).join(tool::state::file_stem(id))
     }
 
-    /// The workspace's one team feed, beside the sessions it belongs to.
-    pub fn team_path(&self, workspace: &Path) -> PathBuf {
-        self.dir_of(workspace).join(TEAM)
+    fn team_dir(&self, workspace: &Path) -> PathBuf {
+        self.root.join(".teams").join(self.team_id(workspace))
     }
 
-    /// The repository team's id: its main checkout's name, so every session
-    /// and worktree that speaks in the team shares one feed.
+    pub fn team_path(&self, workspace: &Path) -> PathBuf {
+        self.team_dir(workspace).join(TEAM)
+    }
+
+    /// Session buckets can share a sanitized name. A team has a single
+    /// snapshot and writer, so both need the full checkout identity.
     pub fn team_id(&self, workspace: &Path) -> String {
-        key_of(workspace)
+        use sha2::{Digest, Sha256};
+        let digest = Sha256::digest(workspace.as_os_str().as_encoded_bytes());
+        format!("team-v2-{digest:x}")
     }
 
     /// Hold this repository's team for this process. `None` when another pi
     /// already holds it: one team has one writer.
     pub fn claim_team(&self, workspace: &Path) -> Result<Option<std::fs::File>> {
-        let bucket = self.dir_of(workspace);
+        let bucket = self.team_dir(workspace);
         std::fs::create_dir_all(&bucket)?;
         try_lock_file(&bucket.join(TEAM_LOCK))
     }
@@ -764,8 +769,11 @@ mod tests {
             store.claim_team(ws).unwrap().is_some(),
             "let go, taken again"
         );
-        assert_eq!(store.team_path(ws), store.dir_of(ws).join("team.json"));
-        assert_eq!(store.team_id(ws), super::key_of(ws));
+        assert_eq!(store.team_path(ws), store.team_dir(ws).join("team-v2.json"));
+        let other = std::path::Path::new("/a-b");
+        let nested = std::path::Path::new("/a/b");
+        assert_eq!(store.dir_of(other), store.dir_of(nested));
+        assert_ne!(store.team_path(other), store.team_path(nested));
     }
 
     #[test]

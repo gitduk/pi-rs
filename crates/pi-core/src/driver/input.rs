@@ -286,6 +286,14 @@ impl agent::seams::Input for Input {
             let linked = admitted.message().id().clone();
             // Refused: the input left the queue elsewhere, answered or stopped.
             let Ok((prompt, responder)) = admitted.join(&calls.parent) else {
+                super::tell_operation(
+                    &self.executions,
+                    request,
+                    Response::Finished {
+                        text: String::new(),
+                        outcome: Outcome::Stopped("input withdrawn before delivery".into()),
+                    },
+                );
                 continue;
             };
             super::tell_operation(&self.executions, request, Response::Started);

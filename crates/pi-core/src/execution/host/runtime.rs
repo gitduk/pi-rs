@@ -173,6 +173,12 @@ impl Core {
             .unwrap_or_default();
         let table = self.execution_table();
         let retry = self.sessions[at].resolved().retry;
+        let scope = input.team_scope().cloned();
+        if let Some(scope) = &scope
+            && (!self.team_participant(at) || scope.role != self.sessions[at].role())
+        {
+            return Err("team recipient changed before execution".into());
+        }
         let opened = super::prepare(
             self.sessions.at_mut(at),
             input,
@@ -181,6 +187,10 @@ impl Core {
             table,
             retry,
         )?;
+        if let Some(scope) = scope {
+            self.team
+                .started(request.id, self.sessions[at].id(), scope.role);
+        }
         let message = opened.run.message();
         entries.extend(opened.entries);
         if let Some(peer_sender) = peer_sender {
@@ -318,8 +328,7 @@ impl Core {
                 .position(|session| session.id() == owner.session),
             None => self.session_at(&scope.root),
         }?;
-        let session = self.sessions.at_mut(at);
-        session.stop(false).then(|| session.token())
+        self.interrupt_run(at).then(|| self.sessions[at].token())
     }
 
     /// Stop admission before cancellation, so completion cannot launch another run.
@@ -328,17 +337,13 @@ impl Core {
             tracing::info!(target:"pi::session",executions=self.runtime.owners.len(),"host stopping");
             self.runtime.closing = true;
         }
-        let mut cancelled = Vec::new();
-        let services = self.services.clone();
         for session in self.sessions.all_mut() {
             session.close_inputs();
-            if let Some(services) = &services {
+            if let Some(services) = &self.services {
                 services.unbind(session.id());
             }
-            cancelled.extend(session.queue().lock().drain().map(|queued| queued.request));
-            session.cancel();
         }
-        cancelled
+        self.cancel_for_shutdown()
     }
 
     pub fn finish_runtime_shutdown(&mut self, why: &str) {

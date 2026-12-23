@@ -190,6 +190,7 @@ pub(super) struct Ui {
     pub(super) active_roles: Vec<pi_core::input::commands::Choice>,
     // Whether the user explicitly zoomed into a single member's raw transcript.
     pub(super) zoomed: bool,
+    pub(super) team_unsaved: Option<String>,
     // Concurrent per-member live dock lines when rendering the unified team view.
     pub(super) team_live: Vec<ratatui::text::Line<'static>>,
     // Question id -> owner label (`@coder`, `pi`) for cross-member inline prompts.
@@ -336,6 +337,7 @@ impl Ui {
             agents: Vec::new(),
             active_roles: Vec::new(),
             zoomed: false,
+            team_unsaved: None,
             team_live: Vec::new(),
             question_owners: std::collections::HashMap::new(),
             team_cost: None,

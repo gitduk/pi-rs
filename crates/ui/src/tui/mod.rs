@@ -84,13 +84,6 @@ const REWIND: &str = "/rewind ";
 // The line a bare `/resume` becomes, whose completions are the sessions.
 const RESUME: &str = "/resume ";
 const NO_SESSIONS: &str = "no sessions recorded for this workspace";
-// The view a zoom leaves for the whole team.
-const GROUP_VIEW: &str = "group-chat view";
-
-// The note a zoom leaves, naming the member it opened on.
-fn zoomed_into(who: &str) -> String {
-    format!("zoomed into {who} — space or /team to return")
-}
 
 // What a `Step::Handled` leaves behind: its lines as the page, config
 // changes applied. A free fn since a run in flight calls it mid-borrow.
@@ -663,7 +656,9 @@ impl Tui {
                     services.set_waiting(sid, is_asking);
                 }
                 if let Some(role) = session.role() {
-                    let status = if is_asking {
+                    let status = if !self.core.team.contains(sid) {
+                        "detached"
+                    } else if is_asking {
                         "asking"
                     } else if session.is_running() {
                         "working"
@@ -856,6 +851,7 @@ impl Tui {
             }
             Deed::Unsend => self.stop_current(true),
             Deed::RecallQueued(requests) => {
+                self.core.finish_recall();
                 for request in requests {
                     self.cancel_queued(request, "recalled for editing");
                 }
@@ -899,10 +895,7 @@ impl Tui {
                 let res = self.core.select_session(at);
                 self.land_session_switch(was, res, None);
             }
-            Deed::Zoom => {
-                let said = self.toggle_zoom();
-                self.notice(said);
-            }
+            Deed::Zoom => self.toggle_zoom(),
             Deed::OpenFile(path) => {
                 self.file_opens.spawn(term::open_file(path));
             }
@@ -974,10 +967,9 @@ impl Tui {
     fn admit(&mut self, asked: Asked, origin: Origin, line: Option<String>, note: &str) -> Wake {
         // A line addressed to a teammate belongs to the team, not to the run in front:
         // it routes now instead of waiting behind a run it was never meant for.
-        let routed = matches!(&asked, Asked::Core(Intent::Prompt(text)) if self.core.addressed_to_team(text));
         if !self.core.session().is_running()
-            || routed
-            || matches!(&asked, Asked::Core(Intent::Prompt(_))) && origin == Origin::Typed
+            || matches!(&asked, Asked::Core(Intent::Prompt(text))
+                if origin == Origin::Typed || self.core.addressed_to_team(text))
         {
             self.file_note(note);
             return Wake::Do(asked, line);
@@ -1029,7 +1021,7 @@ impl Tui {
     fn stop_current(&mut self, unsend: bool) {
         // Said here rather than at the callers: the state is the only thing
         // that knows, and every way of asking to stop arrives through it.
-        if !self.core.session_mut().stop(unsend) {
+        if !self.core.stop_current(unsend) {
             self.ui.flash("nothing running to stop");
             return;
         }
@@ -1131,10 +1123,7 @@ impl Tui {
                 let body = executions.body(root, o.id)?;
                 Some(ui::OpenCommand { id: o.id, body })
             });
-            let width = self.ui.screen.width();
-            self.team_view
-                .sync(&self.core, &self.views, &self.ui, width);
-            self.ui.team_live = std::mem::take(&mut self.team_view.live);
+            self.team_view.sync(&self.core, &self.views, &mut self.ui);
             let view = self.team_view.shown(&mut self.views, self.core.session());
             self.ui.flush(self.core.session(), view);
             if std::mem::take(&mut self.ui.redraw) {
@@ -1417,53 +1406,9 @@ impl Tui {
         (out, owners)
     }
 
-    /// One member's own transcript, or the whole team's feed: what `space` and
-    /// a bare `/focus` flip between.
-    fn toggle_zoom(&mut self) -> String {
-        if self.ui.zoomed {
-            self.ui.zoomed = false;
-            return GROUP_VIEW.to_string();
-        }
-        if self.core.sessions.len() <= 1 && !self.core.team.has_team_activity() {
-            return "no team active".to_string();
-        }
-        self.ui.zoomed = true;
-        let who = self
-            .core
-            .session()
-            .role()
-            .map(|role| format!("@{role}"))
-            .unwrap_or_else(|| "pi".to_string());
-        zoomed_into(&who)
-    }
-
-    pub(super) fn focus_surface_command(&mut self, args: &str) -> pi_core::execution::Output {
-        use pi_core::execution::Output;
-        let raw = args.trim();
-        if raw.is_empty() {
-            return Output::Notice(self.toggle_zoom());
-        }
-        let target = raw.strip_prefix('@').unwrap_or(raw);
-        let found = if target == "pi" {
-            self.core.sessions.iter().position(|s| s.role().is_none())
-        } else {
-            self.core
-                .sessions
-                .iter()
-                .position(|s| s.role().as_deref() == Some(target) || s.id() == raw)
-        };
-        let Some(at) = found else {
-            return Output::Notice(format!("no open member named @{target}"));
-        };
-        let was = self.core.session().token();
-        if at != self.core.sessions.front()
-            && let Err(why) = self.core.select_session(at).map(|_| ())
-        {
-            return Output::Notice(why);
-        }
-        self.reconcile(was);
-        self.ui.zoomed = true;
-        Output::Notice(zoomed_into(&format!("@{target}")))
+    /// Toggle the team feed without changing the selected session.
+    fn toggle_zoom(&mut self) {
+        self.ui.zoomed = !self.ui.zoomed && self.core.team_active();
     }
 }
 

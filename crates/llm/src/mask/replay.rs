@@ -77,6 +77,29 @@ impl std::fmt::Debug for Restorations {
 }
 
 impl Restorations {
+    /// Remove credential spans when sharing text without a reply channel.
+    /// Detect them on the complete text before any clipping or reformatting.
+    pub fn redact(&self, text: &str, keys: &[String]) -> String {
+        let mut ranges: Vec<_> = secret::findings(text, None, keys)
+            .map(|hit| hit.range)
+            .collect();
+        for value in self.snapshot().iter() {
+            ranges.extend(secret::occurrences(text, value));
+        }
+        ranges.sort_unstable_by_key(|r| r.start);
+        let mut out = String::new();
+        let mut at = 0;
+        for range in ranges {
+            if range.start >= at {
+                out.push_str(&text[at..range.start]);
+                out.push_str("[redacted]");
+            }
+            at = at.max(range.end);
+        }
+        out.push_str(&text[at..]);
+        out
+    }
+
     /// Some callers present a rendered history as a user text block.
     pub fn with_history(mut self, is_history: fn(&str) -> bool) -> Self {
         self.history = Some(is_history);

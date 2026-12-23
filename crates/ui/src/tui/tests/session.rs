@@ -470,6 +470,20 @@ fn the_bar_numbers_sessions_that_share_a_label() {
     );
     let shown = bar(&tui.ui, 80);
     assert!(shown.contains(&format!("{base}#2")), "{shown:?}");
+
+    let mut facts = crate::tui::statusline::Facts::from_snapshot(Default::default());
+    let mut render = |team_view| {
+        facts.team_view = team_view;
+        let row = &tui.ui.statusline_lines(&facts, 100, dir.path()).1[0].line;
+        let hit = &tui.ui.session_hits[0];
+        assert_eq!(
+            hit.sessions[0].1.start,
+            hit.strip.start + usize::from(team_view)
+        );
+        crate::tui::screen::plain(row)
+    };
+    assert!(render(true).starts_with(&format!("[{shown}]")));
+    assert!(render(false).starts_with(&shown));
 }
 
 // `L`/`H` walk open sessions forward/back in session order and wrap at both ends.
@@ -1478,6 +1492,10 @@ async fn recalling_steering_and_waiting_commands_keeps_submission_order_and_remo
     };
     assert_eq!(recalled, ids);
     tui.carry(Deed::RecallQueued(recalled)).await;
+    assert!(
+        tui.core.team.entries().is_empty(),
+        "recalled lines leave the feed"
+    );
     assert_eq!(
         tui.ui.editor.text(),
         "!echo first\nfirst direction\n!echo second\nsecond direction\ndraft"
@@ -1786,7 +1804,7 @@ fn a_line_draws_the_models_name_and_the_input_keeps_its_identity() {
 
 #[test]
 fn group_chat_team_completes_mentions_renders_concurrent_live_dock_and_focuses() {
-    use pi_core::core::team::{TeamKind, TeamSender};
+    use pi_core::input::Step;
 
     let dir = tempfile::tempdir().expect("checkout");
     let mut tui = surface(dir.path());
@@ -1814,23 +1832,25 @@ fn group_chat_team_completes_mentions_renders_concurrent_live_dock_and_focuses()
     let coder_token = coder.token();
     tui.core.sessions.push(coder);
 
-    tui.core.team.push(
-        TeamSender::User,
-        Some("@coder".into()),
-        TeamKind::Message,
-        "implement auth".into(),
-        None,
-    );
+    let Step::Route(plan) = tui
+        .core
+        .dispatch(Intent::Prompt("@coder implement auth".into()))
+    else {
+        panic!("expected a route to the open coder");
+    };
+    tui.core
+        .deliver_route(&plan, plan.body.clone().into(), Origin::Typed)
+        .unwrap();
     tui.draw_agent(
         coder_token,
         agent::Event::TextDelta("working on login".into()),
     );
 
-    tui.team_view.sync(&tui.core, &tui.views, &tui.ui, 80);
-    assert!(tui.team_view.active);
+    tui.team_view.sync(&tui.core, &tui.views, &mut tui.ui);
+    assert!(tui.team_view.active());
     let live_text: String = tui
-        .team_view
-        .live
+        .ui
+        .team_live
         .iter()
         .map(crate::tui::screen::plain)
         .collect::<Vec<_>>()
@@ -1838,14 +1858,37 @@ fn group_chat_team_completes_mentions_renders_concurrent_live_dock_and_focuses()
     assert!(live_text.contains("@coder"), "{live_text}");
     assert!(live_text.contains("saying…"), "{live_text}");
 
-    // `/focus @coder` zooms in and `/team` returns to group-chat view.
-    let out = tui.focus_surface_command("@coder");
-    assert!(matches!(out, pi_core::execution::Output::Notice(msg) if msg.contains("@coder")));
-    assert!(tui.ui.zoomed);
-    tui.team_view.sync(&tui.core, &tui.views, &tui.ui, 80);
-    assert!(!tui.team_view.active);
+    let follow_up = || Intent::Prompt("继续".into());
+    let was = tui.core.session().token();
+    let result = tui.core.step_session(true);
+    tui.land_session_switch(was, result, None);
+    tui.team_view.sync(&tui.core, &tui.views, &mut tui.ui);
+    assert!(tui.team_view.active());
+    assert_eq!(tui.core.session().token(), coder_token);
+    let Step::Prompt { send, .. } = tui.core.dispatch(follow_up()) else {
+        panic!("expected a follow-up in the selected session");
+    };
+    let _input = tui.core.admit_prompt(Origin::Typed, send, None).unwrap();
+    assert_eq!(
+        tui.core.team.entries().last().unwrap().target.as_deref(),
+        Some("@coder")
+    );
+    assert!(matches!(
+        tui.core.dispatch(Intent::Prompt("@all status".into())),
+        Step::Route(_)
+    ));
 
-    let back = tui.focus_surface_command("");
-    assert!(matches!(back, pi_core::execution::Output::Notice(msg) if msg.contains("group-chat")));
+    tui.toggle_zoom();
+    assert_eq!(tui.core.session().token(), coder_token);
+    assert!(matches!(
+        tui.core.dispatch(follow_up()),
+        Step::Prompt { .. }
+    ));
+    let result = tui.core.step_session(false);
+    tui.land_session_switch(coder_token, result, None);
+    assert!(tui.ui.zoomed);
+    assert_eq!(tui.core.session().token(), was);
+    tui.toggle_zoom();
     assert!(!tui.ui.zoomed);
+    assert_eq!(tui.core.session().token(), was);
 }

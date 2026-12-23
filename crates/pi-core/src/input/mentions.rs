@@ -5,7 +5,7 @@ use std::collections::HashSet;
 /// Who a message is addressed to.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Audience {
-    /// Unmentioned message: delivered as a normal prompt to the session in front.
+    /// The primary team conversation.
     Default,
     /// Explicitly addressed `@role` targets (deduplicated, in mention order).
     Roles(Vec<String>),
@@ -16,7 +16,7 @@ pub enum Audience {
 /// Result of parsing `@mentions` out of a submitted line.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ParsedLine {
-    /// No `@` routing applies; deliver as a normal prompt to the session in front.
+    /// No `@` routing applies; use the selected session.
     Default,
     /// Only `@role` mentions with no message body (summon / ensure ready).
     Summon(Vec<String>),
@@ -28,64 +28,51 @@ pub enum ParsedLine {
 
 const TRAILING_PUNCT: [char; 7] = [',', ':', ';', '，', '：', '、', '；'];
 
-fn strip_mention_token(token: &str) -> Option<&str> {
-    let raw = token.strip_prefix('@')?;
-    let trimmed = raw.trim_end_matches(TRAILING_PUNCT);
-    (!trimmed.is_empty()).then_some(trimmed)
-}
-
 fn push_unique<'a>(out: &mut Vec<String>, seen: &mut HashSet<&'a str>, role: &'a str) {
     if seen.insert(role) {
         out.push(role.to_string());
     }
 }
 
-fn parse_leading(line: &str, known: &HashSet<&str>) -> Option<ParsedLine> {
+/// The name after an @ and the rest of the line. Paths and qualified
+/// identifiers are literal text in both leading and inline positions.
+fn mention(raw: &str) -> Option<(&str, &str)> {
+    let end = raw.find(|c| !tool::name_char(c)).unwrap_or(raw.len());
+    let (name, suffix) = raw.split_at(end);
+    (!name.is_empty() && !next_is_qualified(suffix)).then_some((name, suffix))
+}
+
+fn parse_leading(line: &str, known: &HashSet<&str>) -> ParsedLine {
     let mut roles = Vec::new();
     let mut seen = HashSet::new();
     let mut all = false;
     let mut rest = line;
-    let mut had_leading = false;
-
-    loop {
-        let tail = rest.trim_start_matches([' ', '\t']);
-        let Some(token) = tail.split_whitespace().next() else {
-            break;
-        };
-        let Some(name) = strip_mention_token(token) else {
-            break;
-        };
-        if name != "all" && !known.contains(name) {
-            if tool::usable_name(name) {
-                return Some(ParsedLine::UnknownLeading(name.to_string()));
-            }
-            if !had_leading {
-                return Some(ParsedLine::Default);
-            }
-            break;
-        }
-        had_leading = true;
+    while let Some((name, suffix)) = rest.strip_prefix('@').and_then(mention) {
         if name == "all" {
             all = true;
-        } else {
+        } else if known.contains(name) {
             push_unique(&mut roles, &mut seen, name);
+        } else if tool::usable_name(name) {
+            return ParsedLine::UnknownLeading(name.to_owned());
+        } else {
+            break;
         }
-        rest = &tail[token.len()..];
+        rest = suffix.trim_start_matches(TRAILING_PUNCT).trim_start();
     }
 
-    if !had_leading {
-        return None;
-    }
-    let body = rest.trim_start_matches([' ', '\t', '\n']).to_string();
-    if body.is_empty() && !all {
-        return Some(ParsedLine::Summon(roles));
-    }
     let audience = if all {
         Audience::All
+    } else if roles.is_empty() {
+        return ParsedLine::Default;
+    } else if rest.is_empty() {
+        return ParsedLine::Summon(roles);
     } else {
         Audience::Roles(roles)
     };
-    Some(ParsedLine::Routed { audience, body })
+    ParsedLine::Routed {
+        audience,
+        body: rest.to_owned(),
+    }
 }
 
 fn next_is_qualified(after: &str) -> bool {
@@ -103,40 +90,28 @@ fn next_is_qualified(after: &str) -> bool {
 fn parse_inline(line: &str, known: &HashSet<&str>) -> ParsedLine {
     let mut roles = Vec::new();
     let mut seen = HashSet::new();
-    let mut all = false;
     for (at, _) in line.match_indices('@') {
-        if at > 0 {
-            let Some(prev) = line[..at].chars().next_back() else {
-                continue;
-            };
-            if tool::name_char(prev) || matches!(prev, '@' | '.' | '/') {
-                continue;
-            }
-        }
-        let rest = &line[at + 1..];
-        let end = rest
-            .char_indices()
-            .find(|(_, c)| !tool::name_char(*c))
-            .map_or(rest.len(), |(i, _)| i);
-        if end == 0 || next_is_qualified(&rest[end..]) {
+        if line[..at].ends_with(|c| tool::name_char(c) || matches!(c, '@' | '.' | '/')) {
             continue;
         }
-        let name = &rest[..end];
+        let Some((name, _)) = mention(&line[at + 1..]) else {
+            continue;
+        };
         if name == "all" {
-            all = true;
-        } else if known.contains(name) {
+            return ParsedLine::Routed {
+                audience: Audience::All,
+                body: line.to_owned(),
+            };
+        }
+        if known.contains(name) {
             push_unique(&mut roles, &mut seen, name);
         }
     }
-    let audience = if all {
-        Audience::All
-    } else if !roles.is_empty() {
-        Audience::Roles(roles)
-    } else {
+    if roles.is_empty() {
         return ParsedLine::Default;
-    };
+    }
     ParsedLine::Routed {
-        audience,
+        audience: Audience::Roles(roles),
         body: line.to_string(),
     }
 }
@@ -152,7 +127,11 @@ pub fn parse(line: &str, known: &[&str]) -> ParsedLine {
         return ParsedLine::Default;
     }
     let known_set: HashSet<&str> = known.iter().copied().collect();
-    parse_leading(line, &known_set).unwrap_or_else(|| parse_inline(line, &known_set))
+    if line.starts_with('@') {
+        parse_leading(line, &known_set)
+    } else {
+        parse_inline(line, &known_set)
+    }
 }
 
 #[cfg(test)]
@@ -164,6 +143,14 @@ mod tests {
         let known = ["coder", "reviewer"];
 
         assert_eq!(parse("hello world", &known), ParsedLine::Default);
+        assert_eq!(
+            parse("@coder，帮我看看", &known),
+            parse("@coder 帮我看看", &known)
+        );
+        assert_eq!(
+            parse("@coder\n@reviewer，检查", &known),
+            parse("@coder @reviewer 检查", &known)
+        );
         assert_eq!(parse(" @coder literal", &known), ParsedLine::Default);
         assert_eq!(
             parse("email user@coder or @override annotation", &known),

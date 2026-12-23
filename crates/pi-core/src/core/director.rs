@@ -32,69 +32,35 @@ pub struct Pick {
     pub confidence: f64,
 }
 
-/// What a pick came back with, on its way to the loop that can wake someone.
+/// The decision token belongs to one question in one team.
 pub struct Said {
-    /// The feed as the pick saw it; a team that moved on since is not woken.
-    pub seen: u64,
-    pub result: Result<Option<Pick>, String>,
+    pub(super) ticket: String,
+    pub(super) result: Result<Option<Pick>, String>,
 }
 
-/// The team's director as one run holds it: where a pick reports back, and
-/// how far the chain of its own wakes has gone.
-#[derive(Default)]
-pub struct Direction {
-    /// `None` while no surface serves picks: no call is ever asked for.
-    pub reports: Option<tokio::sync::mpsc::UnboundedSender<Said>>,
-    /// Director wakes since the person last spoke: the team's own hop budget.
-    pub(crate) hops: usize,
-    /// The member picked last, and how many picks in a row named it.
-    pub(crate) streak: (String, usize),
-    /// Members the person stopped: out of the pick until they speak again.
-    pub(crate) stopped: std::collections::HashSet<String>,
-}
-
-pub(crate) struct Director {
-    cfg: ResolvedDirector,
-}
-
-impl Director {
-    pub(crate) fn new(cfg: ResolvedDirector) -> Self {
-        Self { cfg }
+/// A pick below the configured confidence threshold wakes nobody.
+pub(super) async fn pick(cfg: &ResolvedDirector, asking: &Asking) -> Result<Option<Pick>, String> {
+    let mut request = client()
+        .post(format!("{}/systemone", cfg.base_url.trim_end_matches('/')))
+        .timeout(cfg.timeout)
+        .json(&request_body(&cfg.model, asking));
+    if let Some(key) = &cfg.api_key {
+        request = request.bearer_auth(key);
     }
-
-    /// One call. `None` is the director picking nobody — a pick below its own
-    /// confidence is one: waking the wrong member costs a whole model turn.
-    pub(crate) async fn pick(&self, asking: &Asking) -> Result<Option<Pick>, String> {
-        let body = request_body(&self.cfg.model, asking);
-        let mut request = client()
-            .post(format!(
-                "{}/systemone",
-                self.cfg.base_url.trim_end_matches('/')
-            ))
-            .timeout(self.cfg.timeout)
-            .json(&body);
-        if let Some(key) = &self.cfg.api_key {
-            request = request.header("Authorization", format!("Bearer {key}"));
-        }
-        let response = request
-            .send()
-            .await
-            .map_err(|e| format!("director unreachable: {e}"))?;
-        let status = response.status();
-        let text = response.text().await.unwrap_or_default();
-        if !status.is_success() {
-            let line: String = text.lines().next().unwrap_or_default().into();
-            return Err(format!("director {}: {line}", status.as_u16()));
-        }
-        let value: serde_json::Value =
-            serde_json::from_str(&text).map_err(|e| format!("director sent no JSON: {e}"))?;
-        let pick = parse(&value)?;
-        Ok(pick.filter(|p| p.confidence >= self.cfg.min_confidence))
+    let response = request
+        .send()
+        .await
+        .map_err(|e| format!("director unreachable: {}", e.without_url()))?;
+    let status = response.status();
+    if !status.is_success() {
+        return Err(format!("director returned {status}"));
     }
+    let text = response.text().await.unwrap_or_default();
+    let value = serde_json::from_str(&text).map_err(|e| format!("director sent no JSON: {e}"))?;
+    Ok(parse(&value)?.filter(|p| p.confidence >= cfg.min_confidence))
 }
 
-// One connection pool for every pick: a client per call would pay a TLS
-// handshake each time, on a call that already has a 2s budget.
+// Share a connection pool across picks to avoid repeated TLS handshakes.
 fn client() -> &'static reqwest::Client {
     static CLIENT: std::sync::OnceLock<reqwest::Client> = std::sync::OnceLock::new();
     CLIENT.get_or_init(reqwest::Client::new)

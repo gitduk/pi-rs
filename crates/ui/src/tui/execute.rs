@@ -1,8 +1,8 @@
 //! Adapting operation outputs to the local surface and the submitting channel.
 
-use super::run::Replies;
+use super::run::{Replies, typed_images};
 use super::view::{Pending, Queued};
-use super::{GROUP_VIEW, Tui, clipboard, front_view, keys};
+use super::{Tui, clipboard, front_view, keys};
 use ::execution::channel::{Outcome, Response};
 use pi_core::driver::Origin;
 use pi_core::execution::{self, Action, Change, Completion, Output, Request};
@@ -37,7 +37,25 @@ impl Tui {
             &intent,
             Intent::Builtin(Builtin::ListModels | Builtin::RefreshModels)
         );
-        let action = execution::dispatch(&mut self.core, intent);
+        // Check script input before dispatch, which can open a named session.
+        let action = match (origin, intent) {
+            (Origin::Input(_), Intent::Prompt(text)) if !self.core.addressed_to_team(&text) => {
+                Action::Prompt {
+                    send: text.into(),
+                    typed: None,
+                }
+            }
+            (Origin::Input(_), Intent::Prompt(_) | Intent::Builtin(Builtin::Tell(_))) => {
+                self.drivers.started(request, false);
+                self.complete(
+                    request,
+                    Output::Notice(String::new()),
+                    Outcome::Failed("a line from a script may not message another session".into()),
+                );
+                return false;
+            }
+            (_, intent) => execution::dispatch(&mut self.core, intent),
+        };
         self.reconcile(was);
 
         if !matches!(action, Action::Prompt { .. }) || !self.core.session().is_running() {
@@ -104,7 +122,7 @@ impl Tui {
                 }
                 self.ui.lists.forget_editable();
             }
-            Action::Surface { word, args } => {
+            Action::Surface { word, .. } => {
                 let output = match word.as_str() {
                     keys::KEYS => {
                         let mut listing = self.ui.keys.listing();
@@ -114,30 +132,14 @@ impl Tui {
                         )]));
                         Output::Listing(listing)
                     }
-                    keys::TEAM => {
-                        self.ui.zoomed = false;
-                        Output::Notice(GROUP_VIEW.into())
-                    }
-                    keys::FOCUS => self.focus_surface_command(&args),
                     _ => Output::Notice(format!("unknown command {word}")),
                 };
                 self.complete(request, output, Outcome::Done);
             }
-            Action::Tell(plan) => {
-                if matches!(origin, Origin::Input(_)) {
-                    let why = "a line from a script may not run `/tell`".to_string();
-                    self.complete(request, Output::Notice(String::new()), Outcome::Failed(why));
-                } else {
-                    self.start_tell(plan, request, &replies.told);
-                }
-            }
+            Action::Tell(plan) => self.start_tell(plan, request, &replies.told),
             Action::Route(plan) => self.deliver_route(plan, request),
             Action::Prompt { send, typed } => {
-                let images = if request.origin == Origin::Typed {
-                    &self.ui.images[..]
-                } else {
-                    &[]
-                };
+                let images = typed_images(&self.ui.images, request.origin);
                 let ask = clipboard::prompt(send, typed, images);
                 self.deliver_prompt_for(ask, request, line);
             }
@@ -153,11 +155,7 @@ impl Tui {
         let request = queued.request;
         queued.input = match queued.input {
             Pending::Intent(Intent::Prompt(text)) => {
-                let images = if request.origin == Origin::Typed {
-                    &self.ui.images[..]
-                } else {
-                    &[]
-                };
+                let images = typed_images(&self.ui.images, request.origin);
                 let prompt = clipboard::prompt(text.into(), None, images);
                 match self.core.session().messages().admit(request.origin, prompt) {
                     Ok(input) => Pending::Prompt(input),

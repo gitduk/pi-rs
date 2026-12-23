@@ -24,7 +24,7 @@ async-trait.workspace = true
 clap.workspace = true
 tokio-util = { workspace = true, features = ["rt"] }
 tracing.workspace = true
-serde.workspace = true
+serde = { workspace = true, features = ["rc"] }
 serde_json.workspace = true
 serde_yaml_ng.workspace = true
 tokio = { workspace = true, features = ["process", "io-util"] }

@@ -117,9 +117,7 @@ struct SessionState {
     title: Arc<Mutex<Option<String>>>,
     // The part this pi plays in a team, kept with the session it was given to.
     role: Arc<Mutex<Option<String>>>,
-    // The workspace team this session speaks in, by the team's own id, so
-    // `/new` and a restart leave the teammate where it was. A teammate, not a
-    // subagent: those keep their parent in the archive, not here.
+    // Archive index hint. The loaded roster determines membership.
     team: Option<String>,
     // What the run in flight has cost so far, seeded when a run
     // arms; the status lines read this run alone, `/status` the session.
@@ -438,9 +436,6 @@ pub(crate) fn arm_with_team(
             Arc::new(super::unread::Unread::with_bridge(team.clone())),
             &mut said,
         );
-        // No `tell`: a model talks to the team, not to one member behind its
-        // back. Waking someone is the person's `@role` or the director's pick.
-        let _ = &team;
     }
 
     // A surface's row, but the layout it takes is a file: a headless run may
@@ -715,8 +710,9 @@ impl Session {
                 unsend: take_back,
                 ..
             } => {
+                self.state.messages.stop_joining();
                 cancel.cancel();
-                *take_back = unsend;
+                *take_back |= unsend;
                 true
             }
             _ => false,
@@ -1197,6 +1193,19 @@ impl Core {
         crate::core::saves::now(move || written.run())
     }
 
+    /// Keep membership in memory and on disk in sync if the write fails.
+    pub(super) fn save_membership(
+        &mut self,
+        at: usize,
+        team: Option<String>,
+    ) -> Result<(), String> {
+        let previous = std::mem::replace(&mut self.sessions.at_mut(at).state.team, team);
+        self.save_session(at).map_err(|e| {
+            self.sessions.at_mut(at).set_team(previous);
+            super::not_saved(&e)
+        })
+    }
+
     /// The save a turn ends with: the same write, handed to the saver thread.
     ///
     /// A turn is worth keeping even when it was interrupted, so this runs after
@@ -1239,10 +1248,17 @@ impl Core {
     pub fn rewind_to(&mut self, entry: agent::session::EntryId) -> (Rewound, anyhow::Result<()>) {
         // A rewind is refused while a run has the transcript, so this is the
         // idle path; without it there is nothing to go back through.
-        let Some(session) = self.session_mut().state.transcript.home_mut() else {
+        let Some(session) = self.sessions.ahead_mut().state.transcript.home_mut() else {
             return (Rewound::Nothing, Ok(()));
         };
         let unsent = session.unsent_text(entry);
+        let sources = session
+            .entries()
+            .iter()
+            .skip_while(|e| e.id() != entry)
+            .filter_map(|e| e.prompt())
+            .flat_map(|p| &p.context);
+        let withdrawn = self.team.withdraw(sources);
         let removed = match unsent {
             Some(_) => session.rollback_before(entry),
             None => session.rollback_to(entry),
@@ -1250,12 +1266,18 @@ impl Core {
         if removed == 0 {
             return (Rewound::Nothing, Ok(()));
         }
-        let saved = self.save();
+        let mut saved = self.save();
+        if withdrawn
+            && self.naming
+            && let Err(why) = self.save_team()
+        {
+            saved = Err(match saved {
+                Ok(()) => anyhow::anyhow!("{why}"),
+                Err(e) => anyhow::anyhow!("{e:#} / {why}"),
+            });
+        }
         let outcome = match unsent {
-            Some(text) => {
-                self.team.remove_prompt(&text);
-                Rewound::Unsent(text)
-            }
+            Some(text) => Rewound::Unsent(text),
             None => Rewound::Kept,
         };
         (outcome, saved)
@@ -1314,63 +1336,15 @@ impl Core {
     pub(super) fn new_session(&mut self) -> Result<String, String> {
         self.leave("new")?;
         let said = self.clear_team()?;
-        self.fresh_session();
+        let had_role = self.session().role().is_some();
+        self.fresh_session_with_role(None);
+        if had_role {
+            let notes = self.apply_role();
+            self.note_resolved(notes);
+        }
         Ok(said)
     }
 
-    /// The repository's team starts over — feed, roster and file — and what
-    /// that did is said. Open members become plain chats; a roled one rejoins
-    /// when it next speaks, since its role is still who it is. A team another
-    /// pi holds is that pi's, and is left as it is.
-    fn clear_team(&mut self) -> Result<String, String> {
-        let empty = self.team.entries().is_empty() && self.team.members().is_empty();
-        if empty && !self.team_path().exists() {
-            return Ok(String::new());
-        }
-        {
-            let mut held = self
-                .team_claim
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            if held.is_none() {
-                *held = self
-                    .store
-                    .claim_team(&self.team_root)
-                    .map_err(|e| format!("cannot hold the team: {e}"))?;
-            }
-            if held.is_none() {
-                return Ok(
-                    "new session — this repository's team is open in another pi, left as it is"
-                        .into(),
-                );
-            }
-        }
-        // The file goes first: a failure here leaves the team as it was,
-        // where clearing the memory first would report one team and keep none.
-        match std::fs::remove_file(self.team_path()) {
-            Ok(()) => {}
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-            Err(e) => return Err(format!("cannot clear the team file: {e}")),
-        }
-        self.team.replace_with(super::team::Team::new());
-        self.team_epoch
-            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        let mut detached = 0usize;
-        for session in self.sessions.all_mut() {
-            if session.team().is_some() {
-                session.set_team(None);
-                detached += 1;
-            }
-        }
-        if detached > 0 {
-            self.sync_service_teammates();
-        }
-        let said = match detached {
-            0 => "new team — the feed and roster start empty".to_string(),
-            n => format!("new team — the feed and roster start empty, {n} open member(s) detached"),
-        };
-        Ok(said)
-    }
     // Fresh, unnamed session; the old transcript stays on disk. Says nothing:
     // the rebuilt screen is already empty and the id is the surface's business.
     pub(super) fn fresh_session(&mut self) {
@@ -1420,8 +1394,7 @@ impl Core {
         )
         .map_err(|e| refused("resume", e))?;
         let spent = stored.spent;
-        let team_id = self.team_id();
-        let team = stored.team.clone().filter(|team| team == &team_id);
+        let team = self.team.contains(&id).then(|| self.team_id());
         let kept =
             pi_store::statusline::Shown::read(&self.store.session_dir(self.session().root(), &id));
         let mut state = SessionState::new(
@@ -1435,6 +1408,11 @@ impl Core {
         );
         state.team = team;
         state.messages = messages;
+        // Only detach once the replacement has been fully validated.
+        if self.team.contains(self.session().id()) && !self.team_store.read_only() {
+            self.save_membership(self.sessions.front(), None)?;
+            self.team_event(super::team::Event::Leave(self.session().id().to_owned()));
+        }
         self.becomes(state);
         self.session().checkout.agent.meter.reset(spent);
         let mut notes = if resolve_role && self.session().role() != was_role {
@@ -1477,6 +1455,9 @@ impl Core {
         let to = ws.root().to_path_buf();
         if to == from {
             return Ok(Step::Notice(format!("already in {}", to.display())));
+        }
+        if self.team_active() && super::worktree::main_root(&to) != self.team_root {
+            return Err("cannot move a team conversation to another repository".into());
         }
         let Some(empty) = self.session().session().map(|s| s.is_empty()) else {
             return Err("a run has the transcript — wait for it to end".into());
@@ -1535,6 +1516,9 @@ impl Core {
             from.display()
         ));
         said.insert(0, format!("now in {}", to.display()));
+        if self.team.contains(&id) {
+            self.join_member(self.sessions.front())?;
+        }
         Ok(Step::Moved(crate::input::notice(said)))
     }
     /// Record startup notes on the front session before the surface renders its banner.
@@ -1791,22 +1775,15 @@ impl Core {
         Some(role)
     }
 
-    /// Find an active local session in the same repo with `role`, or lazily
-    /// spawn one from its `.pi/agents/<role>.md` preset without stealing focus.
-    pub(super) fn ensure_role_session(
+    /// Reuse a local role or open its preset. The caller restores focus.
+    pub(super) fn open_role_session(
         &mut self,
         role: &str,
     ) -> Result<super::team::LocalTarget, String> {
-        let my_repo = super::worktree::main_root(self.session().root());
-        if let Some(existing) = self.sessions.iter().find(|s| {
-            s.role().as_deref() == Some(role) && super::worktree::main_root(s.root()) == my_repo
-        }) {
-            return Ok(super::team::LocalTarget {
-                token: existing.token(),
-                session_id: existing.id().to_string(),
-                role: Some(role.to_string()),
-                newly_spawned: false,
-            });
+        use super::team::LocalTarget;
+        if let Some(at) = self.local_role(role, None) {
+            self.join_member(at)?;
+            return Ok(LocalTarget::existing(&self.sessions[at]));
         }
         let preset = self
             .session()
@@ -1814,86 +1791,30 @@ impl Core {
             .agents
             .iter()
             .find(|a| a.name == role)
-            .cloned()
             .ok_or_else(|| format!("no active session or agent preset named @{role}"))?;
 
-        let was_front = self.sessions.ahead().token();
         let origin = self.session().root().to_path_buf();
-        let res = (|| -> Result<super::team::LocalTarget, String> {
-            let use_worktree = preset.workspace == subagent::WorkspaceMode::Worktree
-                && super::worktree::list(&origin).is_ok();
-            if use_worktree {
-                self.open_worktree_session(&origin, role, true)?;
-                if self.session().role().as_deref() != Some(role) {
-                    self.grant_role(Some(role.to_string()));
-                    self.push_role_note(role);
-                    let _ = self.apply_role();
-                }
-            } else {
-                let ws = self.session().workspace().clone();
-                self.open_session_with_role(ws, self.sessions.front(), Some(role))?;
-                self.fresh_session_with_role(Some(role.to_string()));
+        let use_worktree = preset.workspace == subagent::WorkspaceMode::Worktree
+            && super::worktree::list(&origin).is_ok();
+        if use_worktree {
+            self.open_worktree_session(&origin, role, true)?;
+            if self.session().role().as_deref() != Some(role) {
+                self.grant_role(Some(role.to_string()));
                 self.push_role_note(role);
-                let _ = self.apply_role_model();
+                let _ = self.apply_role();
             }
-            let team_id = self.team_id();
-            self.session_mut().set_team(Some(team_id));
-            self.sync_service_teammates();
-            let _ = self.save();
-            let spawned = self.session();
-            let token = spawned.token();
-            let spawned_id = spawned.id().to_string();
-            let spawned_root = spawned.root().to_path_buf();
-            self.team
-                .upsert_member(&spawned_id, Some(role.to_string()), spawned_root);
-            Ok(super::team::LocalTarget {
-                token,
-                session_id: spawned_id,
-                role: Some(role.to_string()),
-                newly_spawned: true,
-            })
-        })();
-        if let Some(pos) = self.sessions.position_of(was_front) {
-            self.sessions.show(pos);
+        } else {
+            let ws = self.session().workspace().clone();
+            self.open_session_with_role(ws, self.sessions.front(), Some(role))?;
+            self.fresh_session_with_role(Some(role.to_string()));
+            self.push_role_note(role);
+            let _ = self.apply_role_model();
         }
-        res
-    }
-
-    /// Enqueue a prompt directly into any open session by `token`, injecting
-    /// incremental public team context and waking the execution loop.
-    pub fn submit_prompt_to(
-        &mut self,
-        token: u64,
-        mut prompt: agent::session::Prompt,
-        origin: crate::driver::Origin,
-        line: Option<String>,
-        note: String,
-    ) -> Result<(), String> {
-        let at = self
-            .position_of(token)
-            .ok_or_else(|| "target session is no longer open".to_string())?;
-        let session_id = self.sessions[at].id().to_string();
-        if let Some(delta) = self.team.unseen_for(&session_id) {
-            super::team::prepend_delta(&mut prompt, delta);
-        }
-        let admitted = self.sessions[at]
-            .messages()
-            .admit(origin, prompt)
-            .map_err(|e| e.to_string())?;
-        self.team.mark_seen(&session_id);
-        let request = crate::execution::Request::new(origin, token);
-        self.sessions[at]
-            .queue()
-            .push(crate::execution::queue::Queued {
-                input: crate::execution::queue::Pending::Prompt(admitted),
-                request,
-                line,
-                note,
-            });
-        if let Some(table) = &self.executions {
-            table.changed().notify_one();
-        }
-        Ok(())
+        self.join_member(self.sessions.front())?;
+        Ok(LocalTarget {
+            newly_spawned: true,
+            ..LocalTarget::existing(self.session())
+        })
     }
 
     fn push_role_note(&mut self, role: &str) {
@@ -1936,8 +1857,10 @@ impl Core {
         self.sessions.show(next);
         self.take_session(closing);
         if member {
-            self.team.remove_member(&id);
-            self.save_team();
+            self.team.leave(&id);
+            if self.naming {
+                self.save_team()?;
+            }
         }
         Ok(Step::Notice(self.refresh_front()))
     }

@@ -59,7 +59,7 @@ impl Replies {
 }
 
 // The images a typed line carries; a line from anywhere else brings none.
-fn typed_images(images: &[std::path::PathBuf], origin: Origin) -> &[std::path::PathBuf] {
+pub(super) fn typed_images(images: &[std::path::PathBuf], origin: Origin) -> &[std::path::PathBuf] {
     match origin == Origin::Typed {
         true => images,
         false => &[],
@@ -86,34 +86,13 @@ impl Tui {
         self.deliver_prompt_for(ask, request, line)
     }
 
-    // The user's line as the team feed keeps it, seen by every session it reached.
-    fn said_in_team(&mut self, target: Option<String>, body: String, seen: &[&str]) {
-        use pi_core::core::team::{TeamKind, TeamSender};
-        if !body.trim().is_empty() {
-            self.core
-                .team
-                .push(TeamSender::User, target, TeamKind::Message, body, None);
-        }
-        for id in seen {
-            self.core.team.mark_seen(id);
-        }
-        if self.core.naming {
-            self.core.save_team_behind();
-        }
-    }
-
     pub(super) fn deliver_prompt_for(
         &mut self,
-        mut ask: Prompt,
+        ask: Prompt,
         request: Request,
         line: Option<String>,
     ) -> bool {
-        let typed = request.origin == Origin::Typed;
-        let session_id = self.core.session().id().to_string();
-        if typed && let Some(delta) = self.core.team.unseen_for(&session_id) {
-            pi_core::core::team::prepend_delta(&mut ask, delta);
-        }
-        let admitted = match self.core.session().messages().admit(request.origin, ask) {
+        let admitted = match self.core.admit_prompt(request.origin, ask, line.as_deref()) {
             Ok(admitted) => admitted,
             Err(error) => {
                 self.complete(
@@ -124,19 +103,6 @@ impl Tui {
                 return false;
             }
         };
-        if typed {
-            let shown = line
-                .clone()
-                .unwrap_or_else(|| admitted.prompt().shown_text().to_owned());
-            // Typed while a member is in front, the line was said to that
-            // member: the feed reads `You → @role`, the way a routed line does.
-            let target = self.core.session().role().map(|role| format!("@{role}"));
-            self.said_in_team(target, shown, &[session_id.as_str()]);
-            // A person's line is where the director's own chain starts over,
-            // and the member it went to is who runs next: no pick runs beside
-            // it, the chain resumes when that turn settles.
-            self.core.director_reset();
-        }
         self.deliver_admitted(admitted, request, line)
     }
 
@@ -370,65 +336,17 @@ impl Tui {
     }
 
     pub(super) fn deliver_route(&mut self, plan: pi_core::core::team::RoutePlan, request: Request) {
-        use pi_core::input::mentions::Audience;
-
-        // A script's words are the person's, not the person's authority to reach
-        // another session: `/tell` and `@mentions` both stay with the keyboard.
-        if matches!(request.origin, Origin::Input(_)) {
-            let why = "a line from a script may not message another session".to_string();
-            self.complete(request, Output::Notice(String::new()), Outcome::Failed(why));
-            return;
-        }
-        let target_label = match &plan.audience {
-            Audience::Default => None,
-            Audience::All => Some("@all".to_string()),
-            Audience::Roles(roles) => Some(
-                roles
-                    .iter()
-                    .map(|r| format!("@{r}"))
-                    .collect::<Vec<_>>()
-                    .join(", "),
-            ),
-        };
-        let mut errors = Vec::new();
-        let mut delivered: Vec<&str> = Vec::new();
         let images = typed_images(&self.ui.images, request.origin);
-        for local in &plan.local {
-            let ask = super::clipboard::prompt(plan.body.clone().into(), None, images);
-            match self.core.submit_prompt_to(
-                local.token,
-                ask,
-                request.origin,
-                Some(plan.body.clone()),
-                String::new(),
-            ) {
-                Ok(()) => delivered.push(local.session_id.as_str()),
-                Err(why) => {
-                    let who = local
-                        .role
-                        .as_deref()
-                        .map(|r| format!("@{r}"))
-                        .unwrap_or_else(|| local.session_id.clone());
-                    errors.push(format!("{who}: {why}"));
-                }
-            }
-        }
-        self.said_in_team(target_label, plan.body, &delivered);
-        // The person named someone: that member is who runs next, and no pick
-        // runs beside it — the chain resumes when its turn settles.
-        self.core.director_reset();
-        if !plan.notes.is_empty() {
-            self.notice(plan.notes.join(pi_store::icons::PART_SEP));
-        }
-        if errors.is_empty() {
-            self.complete(request, Output::Notice(String::new()), Outcome::Done);
-        } else {
-            self.complete(
-                request,
-                Output::Notice(String::new()),
-                Outcome::Failed(errors.join("; ")),
-            );
-        }
+        let prompt = super::clipboard::prompt(plan.body.clone().into(), None, images);
+        let outcome = match self.core.deliver_route(&plan, prompt, request.origin) {
+            Ok(()) => Outcome::Done,
+            Err(why) => Outcome::Failed(why),
+        };
+        self.complete(
+            request,
+            Output::Notice(plan.notes.join(pi_store::icons::PART_SEP)),
+            outcome,
+        );
     }
 
     pub(super) fn land_told(&mut self, told: Told) {
@@ -893,6 +811,11 @@ impl Tui {
             eprintln!(
                 "some background executions did not stop in time; their last save is what is on disk"
             );
+        }
+        pi_core::core::saves::flush().await;
+        if let Some(why) = self.core.team.unsaved() {
+            self.ui.screen.leave();
+            eprintln!("not saved: {why}");
         }
     }
 }

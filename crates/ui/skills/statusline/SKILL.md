@@ -68,7 +68,7 @@ A field draws its own text. Treat that text as output for the user, not as a
 format to copy. To show the same facts in another shape, ask a script for the
 parts you want.
 
-`sessions` `flash` `model` `effort` `tier` `update` `spent` `state` `session`
+`sessions` `team_view` `flash` `model` `effort` `tier` `update` `spent` `state` `session`
 `role` `workspace` `branch` `diff` `elapsed` `in_out` `speed` `cache` `cost`
 `ctx` `compacted` `queued` `jobs` `services`
 
@@ -89,6 +89,25 @@ parts you want.
   resumed session opens with them rather than blank.
 
 ## The states of a session
+
+In Normal mode, switch sessions with `H` or `L`, or click or scroll the
+session list. Space toggles the shared feed and the selected transcript.
+Plain messages go to the selected session in either view. On an empty
+line, `x` closes the selected session.
+
+The `team_view` field displays `team` while the shared feed is visible
+and disappears in a single transcript. The default `sessions` field wraps
+the whole list in square brackets in the feed. Set `status.wrap` to a pair
+of strings to override both ends, or use `["", ""]` for no wrapping.
+Conditions on a row can contain `sessions`. For example, these two items
+use angle brackets in the feed and plain labels in a transcript.
+
+```json
+[
+  {"when":"team_view","items":[{"field":"sessions","status":{"wrap":["〈","〉"]}}]},
+  {"unless":"team_view","items":["sessions"]}
+]
+```
 
 `sessions` draws each member in the style of its own state, so a `style` on the
 item colours nothing: the states are set one at a time under `status`, by the
@@ -151,6 +170,7 @@ A script item carries exactly one of `command` or `name`.
     `cost`, `ctx` as `[used, window]`, `context_window`, `speed`, `compacted`,
     `queued`, `retry` (`attempt`, `wait` in seconds), and `outcome`
     (`ok`, `stopped` or `failed`) once a run ends;
+  - `team_view` — true while the shared team feed is visible.
   - `sessions` — every open session on the bar: `name` — its role, else its
     branch or directory name, disambiguated by `#2` when sessions share one —
     and `mark` (`front`, `working`, `asking`, `done`, `failed`, `plain`);

@@ -509,9 +509,8 @@ async fn interactive(start: Start, updated_from: Option<String>) -> Result<Ended
         surface: words,
         team: Default::default(),
         team_root,
-        team_claim: Default::default(),
-        team_epoch: Default::default(),
-        direction: Default::default(),
+        team_store: Default::default(),
+        director_reports: None,
     };
     core.restore_messages()?;
     let drivers = pi_core::driver::Drivers::default();
@@ -524,6 +523,9 @@ async fn interactive(start: Start, updated_from: Option<String>) -> Result<Ended
     // whichever checkout or session it happened to open on.
     if keeps {
         core.load_team();
+    }
+    if args.role.is_some() {
+        core.join_initial_role().map_err(anyhow::Error::msg)?;
     }
     core.reopen(&args.sessions());
     core.revive_commands();
@@ -633,9 +635,8 @@ async fn once(start: Start, prompt: String) -> Result<Ended> {
         surface: words,
         team: Default::default(),
         team_root,
-        team_claim: Default::default(),
-        team_epoch: Default::default(),
-        direction: Default::default(),
+        team_store: Default::default(),
+        director_reports: None,
     };
     core.restore_messages()?;
     let muted = config.theme.muted.codes();

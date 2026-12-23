@@ -442,7 +442,7 @@ pub fn resolve(
             .collect::<Vec<_>>()
             .join("\n");
         let block_text = format!(
-            "\n\nAvailable team agent presets (the user can summon them with `@name`, or you can coordinate with `tell`):\n{list}"
+            "\n\nAvailable team agent presets (the user can summon them with `@name`. Share findings in your closing reply):\n{list}"
         );
         prompt_blocks.push(crate::core::prompt::Block::new(
             "team",
