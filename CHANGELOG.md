@@ -52,8 +52,9 @@ Releases before 3.0.0 are recorded in the commit history, not here.
   the next user message.
 
 - A value identified only by its field name is masked at each matching
-  position. For example, `password=production` leaves `env=production`
-  readable. A bare copy elsewhere gets no protection from the name alone.
+  position. For example, the value after a `password` field is masked there,
+  while the same text after an `env` field stays readable. A bare copy elsewhere
+  gets no protection from the name alone.
 - Pi checks outgoing text for configured model API keys, including keys
   for other providers. Keys shorter than six characters match whole words.
   Recognizable credentials and URL logins stay protected across turns.
@@ -74,7 +75,7 @@ Releases before 3.0.0 are recorded in the commit history, not here.
 - When a reply reuses a placeholder in prose or a tool call, pi protects
   the restored value in later replies, tool results and summaries sent
   back to a model. New answers save byte offsets for session resume.
-- Quoted Bearer and Basic headers, inline password settings and `x-`
+- Quoted authorization headers, inline password settings and `x-`
   schema annotations are checked for credentials. A label before a
   password assignment no longer hides it during title generation. Debug
   logs omit the generated title. A short login no longer changes matching
