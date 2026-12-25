@@ -191,6 +191,17 @@ impl Ui {
             .any(|(place, at, range)| self.statusline_col(*place, *at, range, col, row).is_some())
     }
 
+    /// Session index backing a clicked row in the team live dock, if any.
+    pub(super) fn team_live_at(&self, col: u16, row: u16) -> Option<usize> {
+        if self.reading() || !self.regions.history.contains(Position::new(col, row)) {
+            return None;
+        }
+        match self.target_at(row)? {
+            Target::Live(i) => self.team_live_sessions.get(i).copied().flatten(),
+            _ => None,
+        }
+    }
+
     pub(super) fn target_at(&self, row: u16) -> Option<Target> {
         if self.over_menu(row) {
             return None;

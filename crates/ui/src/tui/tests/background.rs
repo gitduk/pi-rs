@@ -252,6 +252,7 @@ fn expanded_output_follows_the_heading_without_launch_details() {
     let open = OpenCommand {
         id: 1,
         body: (0..20).map(|i| format!("output {i}\n")).collect(),
+        settled: None,
     };
     for width in [12, 80] {
         let (lines, targets) = call::background_lines(

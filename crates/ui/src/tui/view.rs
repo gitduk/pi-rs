@@ -62,6 +62,24 @@ pub struct Surface {
     pub(super) tail: Option<EntryId>,
     // The shared feed carries its own separators and session strip styling.
     pub(super) team_feed: bool,
+    // Row indices updated by `update_live` last frame: last steps row,
+    // streaming thought row, and hovered row.
+    pub(super) prev_live_rows: [Option<usize>; 3],
+}
+
+impl Surface {
+    /// Clears transient hover, pending-tool and streaming-thought state on any
+    /// row indices tracked from the previous frame before indices shift.
+    pub(super) fn retire_live_rows(&mut self, spinner: usize) {
+        for idx in std::mem::take(&mut self.prev_live_rows)
+            .into_iter()
+            .flatten()
+        {
+            if let Some(row) = self.scrollback.get_mut(idx) {
+                row.update_live(None, spinner, Vec::new(), None);
+            }
+        }
+    }
 }
 
 // What this run is doing, as far as the screen knows; ends with the run, the

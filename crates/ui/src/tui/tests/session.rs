@@ -1892,3 +1892,96 @@ fn group_chat_team_completes_mentions_renders_concurrent_live_dock_and_focuses()
     assert!(!tui.ui.zoomed);
     assert_eq!(tui.core.session().token(), was);
 }
+
+#[tokio::test]
+async fn team_live_click_head_trim_and_cost_scope() {
+    use crate::tui::mouse::Target;
+    use crate::tui::search::{Anchor, Spot};
+    use pi_core::input::Step;
+    use ratatui::layout::Rect;
+
+    let dir = tempfile::tempdir().unwrap();
+    let mut tui = surface(dir.path());
+    let mut coder = running_session_as(dir.path(), "coder-1");
+    coder.set_role(Some("coder".into()));
+    let coder_token = coder.token();
+    tui.core.sessions.push(coder);
+    let Step::Route(plan) = tui.core.dispatch(Intent::Prompt("@coder work".into())) else {
+        panic!("expected routed plan");
+    };
+    let coder_pos = tui.core.position_of(coder_token).unwrap();
+    tui.core
+        .deliver_route(&plan, plan.body.clone().into(), Origin::Typed)
+        .unwrap();
+
+    // Detached solo session spend must not be included in `team_cost`.
+    let solo = running_session_as(dir.path(), "solo-1");
+    solo.agent().meter.reset(llm::Totals {
+        cost: 99.0,
+        ..Default::default()
+    });
+    tui.core.sessions.push(solo);
+    tui.core.sessions[coder_pos]
+        .agent()
+        .meter
+        .reset(llm::Totals {
+            cost: 1.5,
+            ..Default::default()
+        });
+    tui.refresh_sessions();
+    assert_eq!(tui.ui.team_cost, Some(1.5));
+
+    // Clicking live dock spacer returns None; clicking member row returns its index.
+    tui.team_view.sync(&tui.core, &tui.views, &mut tui.ui);
+    let coder_idx = tui.core.sessions.position_of(coder_token).unwrap();
+    let coder_row = tui
+        .ui
+        .team_live_sessions
+        .iter()
+        .position(|s| *s == Some(coder_idx))
+        .expect("coder row in live dock");
+    tui.ui.regions.history = Rect::new(0, 0, 80, 10);
+    tui.ui.row_targets = (0..tui.ui.team_live.len()).map(Target::Live).collect();
+    assert_eq!(tui.ui.team_live_at(0, 0), None);
+    assert_eq!(tui.ui.team_live_at(0, coder_row as u16), Some(coder_idx));
+    tui.ui.open_page(Vec::new());
+    assert_eq!(tui.ui.team_live_at(0, coder_row as u16), None);
+    tui.ui.close_page();
+
+    // Pushing past the feed cap trims the front without leaving a blank row 0,
+    // and shifts `scroll.top` by the evicted row count.
+    for i in 0..505 {
+        let _ = tui
+            .core
+            .admit_prompt(Origin::Typed, format!("msg-{i}").into(), None)
+            .unwrap();
+    }
+    tui.team_view.sync(&tui.core, &tui.views, &mut tui.ui);
+    tui.team_view
+        .shown(&mut tui.views, tui.core.session())
+        .surface
+        .scroll
+        .top = Some(Anchor {
+        spot: Spot::Row(10, 0),
+        rows: 0,
+    });
+    for i in 505..510 {
+        let _ = tui
+            .core
+            .admit_prompt(Origin::Typed, format!("msg-{i}").into(), None)
+            .unwrap();
+    }
+    tui.team_view.sync(&tui.core, &tui.views, &mut tui.ui);
+    let view = tui.team_view.shown(&mut tui.views, tui.core.session());
+    assert!(
+        !drawn_rows(view).first().is_none_or(|r| r.trim().is_empty()),
+        "trimmed head must not start with a blank separator row"
+    );
+    assert!(matches!(
+        view.surface.scroll.top,
+        Some(Anchor {
+            spot: Spot::Row(idx, 0),
+            ..
+        }) if idx < 10
+    ));
+}

@@ -400,6 +400,7 @@ impl Ui {
 
     // The asides gone from the screen, the line left as typed.
     pub(super) fn tidy(&mut self, view: &mut View) {
+        view.surface.retire_live_rows(self.spinner);
         if view.surface.scrollback.tidy() {
             view.surface.scroll = super::view::Scroll::newest();
             self.rows_moved();
@@ -407,7 +408,7 @@ impl Ui {
     }
 
     // What holds a row by its index lets go: the rows are new ones now.
-    fn rows_moved(&mut self) {
+    pub(super) fn rows_moved(&mut self) {
         // A page held to a transcript row.
         if let Some(read) = &mut self.read
             && read

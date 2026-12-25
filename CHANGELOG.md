@@ -28,6 +28,9 @@ Releases before 3.0.0 are recorded in the commit history, not here.
   someone in a group chat — only when it has unread team messages; with
   nothing unread the mention does nothing. A sleeping role is still just
   summoned.
+- The team live dock names the tool each running member is in and shows
+  queued-only members without a spinner. Clicking a member there switches to
+  its session.
 
 ### Fixed
 
@@ -38,6 +41,9 @@ Releases before 3.0.0 are recorded in the commit history, not here.
   the previous role and preset. Worktrees reject conflicting role requests.
 - Mentions recognize Chinese and dotted role names. `/session stop` offers
   open roles and `all`. External messages explain where replies appear.
+- The team view's cost counts only team sessions, not unrelated chats, and
+  trimming old feed entries at the history cap keeps the scroll position.
+  An expanded background command's output stays put after it finishes.
 
 ## 3.3.1 - 2026-12-23
 

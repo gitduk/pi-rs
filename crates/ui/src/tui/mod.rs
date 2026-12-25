@@ -7,6 +7,7 @@ mod call;
 mod clipboard;
 mod editor;
 mod execute;
+mod firefly;
 mod frame;
 mod keys;
 pub(crate) mod statusline;
@@ -634,18 +635,30 @@ impl Tui {
         let mut stale_branches = false;
         let mut newly_asking: Vec<String> = Vec::new();
         let mut active_roles = Vec::new();
-        let mut total_cost = 0.0f64;
+        let team_active = self.core.team_active();
+        let team_primary = team_active.then(|| {
+            self.core.sessions[self.core.default_recipient()]
+                .id()
+                .to_owned()
+        });
+        let mut team_cost = 0.0f64;
+        let mut team_count = 0usize;
         let entries: Vec<(Mark, String)> = self
             .core
             .sessions
             .iter()
             .enumerate()
             .map(|(at, session)| {
-                total_cost += session.spent().cost;
                 let token = session.token();
+                let sid = session.id();
+                if team_active
+                    && (self.core.team.contains(sid) || team_primary.as_deref() == Some(sid))
+                {
+                    team_cost += session.spent().cost;
+                    team_count += 1;
+                }
                 let is_asking =
                     executions.has_questions_for(session.root(), session.ctx().session());
-                let sid = session.id();
                 let waiting_changed = if is_asking {
                     !self.reported_waiting.contains(sid)
                         && self.reported_waiting.insert(sid.to_string())
@@ -759,7 +772,7 @@ impl Tui {
                 .collect()
         };
         self.ui.active_roles = active_roles;
-        self.ui.team_cost = (self.core.sessions.len() > 1).then_some(total_cost);
+        self.ui.team_cost = (team_active && team_count > 1).then_some(team_cost);
         if !newly_asking.is_empty() {
             let verb = if newly_asking.len() == 1 { "is" } else { "are" };
             self.notice(format!(
@@ -929,6 +942,7 @@ impl Tui {
             _ => Some(ui::OpenCommand {
                 id,
                 body: String::new(),
+                settled: None,
             }),
         };
     }
@@ -1118,10 +1132,20 @@ impl Tui {
                 self.ui.said = said_of(self.core.session());
             }
             let open = self.ui.background_open.take();
-            let shown = |id: u64| self.ui.executions.iter().any(|j| j.id == id);
-            self.ui.background_open = open.filter(|o| shown(o.id)).and_then(|o| {
+            self.ui.background_open = open.and_then(|o| {
+                use pi_core::driver::background::State;
+                let job = self.ui.executions.iter().find(|j| j.id == o.id)?;
+                let final_state = matches!(job.state, State::Stopped | State::Exited);
+                let started = job.started.into();
+                if final_state && o.settled == Some(started) {
+                    return Some(o);
+                }
                 let body = executions.body(root, o.id)?;
-                Some(ui::OpenCommand { id: o.id, body })
+                Some(ui::OpenCommand {
+                    id: o.id,
+                    body,
+                    settled: final_state.then_some(started),
+                })
             });
             self.team_view.sync(&self.core, &self.views, &mut self.ui);
             let view = self.team_view.shown(&mut self.views, self.core.session());

@@ -632,6 +632,9 @@ impl Ui {
                 self.toggle_jobs();
                 return Some(Deed::Nothing);
             }
+            if let Some(at) = self.team_live_at(col, row) {
+                return Some(Deed::SelectSession(at));
+            }
         }
         self.page_command_at(col, row).map(Deed::ReadCommand)
     }

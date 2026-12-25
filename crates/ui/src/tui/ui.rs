@@ -193,9 +193,11 @@ pub(super) struct Ui {
     pub(super) team_unsaved: Option<String>,
     // Concurrent per-member live dock lines when rendering the unified team view.
     pub(super) team_live: Vec<ratatui::text::Line<'static>>,
+    // Session index in `Core::sessions` backing each `team_live` row.
+    pub(super) team_live_sessions: Vec<Option<usize>>,
     // Question id -> owner label (`@coder`, `pi`) for cross-member inline prompts.
     pub(super) question_owners: std::collections::HashMap<u64, String>,
-    // Total spend across all sessions in the team while multi-member view is active.
+    // Total spend across team sessions while the team view is active.
     pub(super) team_cost: Option<f64>,
     // The execution a click opened under its row.
     pub(super) background_open: Option<OpenCommand>,
@@ -339,6 +341,7 @@ impl Ui {
             zoomed: false,
             team_unsaved: None,
             team_live: Vec::new(),
+            team_live_sessions: Vec::new(),
             question_owners: std::collections::HashMap::new(),
             team_cost: None,
             background_open: None,
@@ -488,4 +491,6 @@ pub(super) struct Press {
 pub(super) struct OpenCommand {
     pub(super) id: u64,
     pub(super) body: String,
+    // Set to `job.started` once a stopped/exited command's final body is read.
+    pub(super) settled: Option<Instant>,
 }

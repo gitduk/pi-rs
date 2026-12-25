@@ -14,14 +14,19 @@ use crate::render::{self, Paint};
 use pi_core::core;
 use pi_store::icons;
 
-/// The settled rows, oldest first. Rows only go on the end and change in
-/// place, so an index names the same row for good.
+/// The settled rows, oldest first. Rows normally append on the end and change
+/// in place; `drain_front` evicts the oldest rows when a capped feed slides.
 #[derive(Default)]
 pub(super) struct Scrollback(Vec<Row>);
 
 impl Scrollback {
     pub(super) fn push(&mut self, row: Row) {
         self.0.push(row);
+    }
+
+    pub(super) fn drain_front(&mut self, count: usize) {
+        let n = count.min(self.0.len());
+        self.0.drain(..n);
     }
 
     pub(super) fn push_attached_skill(&mut self, name: &str, id: EntryId, paint: &Paint) {
