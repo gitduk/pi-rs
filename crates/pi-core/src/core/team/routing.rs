@@ -15,8 +15,27 @@ use agent::session::Prompt;
 use std::sync::Arc;
 
 impl Core {
+    fn enter_team(&mut self) -> Result<(), String> {
+        self.ensure_team()?;
+        if self.team_active() || self.team.members().is_empty() {
+            return Ok(());
+        }
+        let previous = self.session();
+        let token = previous.token();
+        let blank = previous.role().is_none()
+            && previous.title().is_none()
+            && !previous.is_running()
+            && previous.queue().is_empty()
+            && previous.session().is_some_and(|chat| chat.is_empty())
+            && !self.store.filed(previous.root(), previous.id());
+        self.select_session(self.default_recipient())?;
+        if blank {
+            self.take_session(token);
+        }
+        Ok(())
+    }
+
     fn ensure_role_session(&mut self, role: &str) -> Result<LocalTarget, String> {
-        self.team_store.ensure_writable()?;
         if let Some(member) = self.team.member(role) {
             return self
                 .sessions
@@ -55,8 +74,23 @@ impl Core {
             return ParsedLine::Default;
         }
         let known = self.known_roles();
-        let roles: Vec<_> = known.iter().map(String::as_str).collect();
-        mentions::parse(line, &roles)
+        let mut roles: Vec<_> = known.iter().map(String::as_str).collect();
+        let parsed = mentions::parse(line, &roles);
+        // Saved roles can outlive their presets. The roster is read once while
+        // the store is unopened; a typo must not claim the team.
+        if self.team_store.unopened()
+            && (matches!(parsed, ParsedLine::UnknownLeading(_))
+                || matches!(parsed, ParsedLine::Default)
+                    && !line.starts_with(char::is_whitespace)
+                    && mentions::has_mention_candidate(line))
+        {
+            let saved = self.team_store.saved_roles(&self.team_roster_path());
+            if !saved.is_empty() {
+                roles.extend(saved.iter().map(String::as_str));
+                return mentions::parse(line, &roles);
+            }
+        }
+        parsed
     }
 
     /// Whether `line` addresses a teammate or `@all` rather than the front session.
@@ -79,7 +113,7 @@ impl Core {
                 };
                 Step::Notice(format!("no active teammate or preset named @{role}{avail}"))
             }
-            ParsedLine::Summon(roles) => self.summon_roles_step(&roles),
+            ParsedLine::Summon(roles) => self.summon_roles_step(&roles, &send),
             ParsedLine::Routed { audience, body } => {
                 if body.trim().is_empty() && matches!(audience, Audience::All) {
                     return Step::Notice("usage: @all <message>".into());
@@ -89,15 +123,40 @@ impl Core {
         }
     }
 
-    fn summon_roles_step(&mut self, roles: &[String]) -> Step {
+    // A bare mention brings a sleeping role into the team; a role already in
+    // the team is woken to read the feed since its last turn and carry on.
+    fn summon_roles_step(&mut self, roles: &[String], line: &str) -> Step {
+        if let Err(why) = self.enter_team() {
+            return Step::Notice(why);
+        }
         let mut started = Vec::new();
+        let mut awake = Vec::new();
         for role in roles {
-            let state = match self.ensure_role_session(role) {
-                Ok(target) if target.newly_spawned => "up",
-                Ok(_) => "already up",
+            let unread = self
+                .team
+                .member(role)
+                .map(|member| self.team.has_unread(&member.session));
+            match self.ensure_role_session(role) {
+                Ok(target) if target.newly_spawned => started.push(format!("@{role} is up")),
+                Ok(_) => match unread {
+                    Some(true) => awake.push(role.clone()),
+                    Some(false) => {}
+                    None => started.push(format!("@{role} is already up")),
+                },
                 Err(why) => return Step::Notice(why),
-            };
-            started.push(format!("@{role} is {state}"));
+            }
+        }
+        if !awake.is_empty() {
+            let audience = Audience::Roles(awake.clone());
+            self.team_event(Event::UserMessage {
+                audience: &audience,
+                body: line.trim().to_owned(),
+            });
+            for role in &awake {
+                if let Err(why) = self.wake_mentioned(role) {
+                    self.team_event(Event::System(format!("could not wake @{role}: {why}")));
+                }
+            }
         }
         Step::Notice(notice(started))
     }
@@ -116,6 +175,22 @@ impl Core {
                 vec![target]
             }
             Audience::All => {
+                let has_members = if self.team_store.unopened() {
+                    !self
+                        .team_store
+                        .saved_roles(&self.team_roster_path())
+                        .is_empty()
+                } else {
+                    self.sessions.iter().any(|s| self.team.contains(s.id()))
+                };
+                if !has_members {
+                    return Step::Notice(
+                        "no teammates are active yet — mention e.g. @coder first".into(),
+                    );
+                }
+                if let Err(why) = self.enter_team() {
+                    return Step::Notice(why);
+                }
                 let targets: Vec<_> = self
                     .sessions
                     .iter()
@@ -130,6 +205,26 @@ impl Core {
                 targets
             }
             Audience::Roles(roles) => {
+                if !roles.is_empty() {
+                    let known = self.known_roles();
+                    let saved = if self.team_store.unopened() {
+                        self.team_store.saved_roles(&self.team_roster_path())
+                    } else {
+                        &[]
+                    };
+                    if let Some(missing) = roles.iter().find(|role| {
+                        self.team.member(role).is_none()
+                            && !known.iter().any(|k| k == *role)
+                            && !saved.iter().any(|s| s == *role)
+                    }) {
+                        return Step::Notice(format!(
+                            "no active session or agent preset named @{missing}"
+                        ));
+                    }
+                    if let Err(why) = self.enter_team() {
+                        return Step::Notice(why);
+                    }
+                }
                 let mut targets: Vec<LocalTarget> = Vec::with_capacity(roles.len());
                 for role in roles {
                     let target = match self.ensure_role_session(role) {
@@ -148,7 +243,7 @@ impl Core {
         };
         Step::Route(RoutePlan {
             audience,
-            generation: self.team.id.clone(),
+            generation: self.team.id().to_owned(),
             body,
             local,
             notes,
@@ -168,7 +263,9 @@ impl Core {
             {
                 Audience::Roles(vec![role])
             } else if !self.team.members().is_empty()
-                && target == self.sessions[self.default_recipient()].id()
+                && self
+                    .team_recipient()
+                    .is_some_and(|at| target == self.sessions[at].id())
             {
                 Audience::Default
             } else {
@@ -213,7 +310,7 @@ impl Core {
     pub(crate) fn team_participant(&self, at: usize) -> bool {
         !self.team.members().is_empty()
             && !self.team_store.read_only()
-            && (self.team.contains(self.sessions[at].id()) || at == self.default_recipient())
+            && (self.team.contains(self.sessions[at].id()) || Some(at) == self.team_recipient())
     }
 
     pub fn team_active(&self) -> bool {
@@ -222,12 +319,21 @@ impl Core {
 
     /// Primary session for team configuration and explicit delivery by ID.
     pub fn default_recipient(&self) -> usize {
-        self.team
-            .primary
-            .and_then(|token| self.position_of(token))
-            .filter(|&at| self.sessions[at].role().is_none())
-            .or_else(|| self.sessions.iter().position(|s| s.role().is_none()))
-            .unwrap_or(0)
+        self.team_recipient().unwrap_or(self.sessions.front())
+    }
+
+    // Closing the primary must never promote a detached conversation.
+    pub(super) fn team_recipient(&self) -> Option<usize> {
+        let mut fallback = None;
+        for (at, s) in self.sessions.iter().enumerate() {
+            if self.team.is_primary(s.id()) && s.role().is_none() {
+                return Some(at);
+            }
+            if fallback.is_none() && self.team.contains(s.id()) {
+                fallback = Some(at);
+            }
+        }
+        fallback
     }
 
     pub fn admit_prompt(
@@ -255,10 +361,8 @@ impl Core {
                 audience: &audience,
                 body: shown,
             });
-            admitted.set_delivery(
-                self.team
-                    .delivery(self.sessions.ahead().id(), Some(self.team.post(1))),
-            );
+            let post = self.team.post(1);
+            admitted.set_delivery(self.team.delivery(self.sessions.ahead().id(), post));
         }
         Ok(admitted)
     }
@@ -275,7 +379,7 @@ impl Core {
             return Err("only the person can address another session".into());
         }
         self.team_store.ensure_writable()?;
-        if plan.generation != self.team.id {
+        if plan.generation != self.team.id() {
             return Err("team changed before delivery".into());
         }
         if plan.local.is_empty() {
@@ -290,7 +394,7 @@ impl Core {
                 .ok_or("target session changed")?;
             let current = match plan.audience {
                 Audience::Default => {
-                    !self.team.members().is_empty() && at == self.default_recipient()
+                    !self.team.members().is_empty() && Some(at) == self.team_recipient()
                 }
                 _ => {
                     self.team.contains(&target.session_id)
@@ -320,7 +424,7 @@ impl Core {
             body: plan.body.clone(),
         });
         let post = self.team.post(ready.len());
-        self.queue_team_inputs(ready, origin, Some(post), recall);
+        self.queue_team_inputs(ready, origin, post, recall);
         Ok(())
     }
 

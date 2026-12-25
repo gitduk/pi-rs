@@ -1,0 +1,250 @@
+//! Repository team identity, primary conversation, roster and read cursors.
+//! Stored separately from the append-only feed so membership checks never
+//! decode message history.
+
+use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
+use std::sync::{
+    Arc,
+    atomic::{AtomicU64, Ordering},
+};
+
+/// A member that reopens when the repository team is activated.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TeamMember {
+    pub session: String,
+    pub role: String,
+    pub workspace: PathBuf,
+}
+
+impl TeamMember {
+    pub(in crate::core) fn of(session: &crate::core::session::Session, role: String) -> Self {
+        Self {
+            session: session.id().to_owned(),
+            role,
+            workspace: session.root().to_owned(),
+        }
+    }
+}
+
+/// Outcome of inserting or updating a roster member.
+pub(super) enum MemberChange {
+    Unchanged,
+    Updated,
+    Joined(String),
+}
+
+/// Durable identity of the team's primary conversation.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub(super) enum Primary {
+    /// Fresh team whose primary has not been chosen yet.
+    Unset,
+    Closed,
+    Open {
+        session: message::SessionId,
+        workspace: PathBuf,
+    },
+}
+
+/// Small durable document holding everything needed before loading the feed.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub(super) struct Roster {
+    id: String,
+    next_seq: u64,
+    primary_session: Primary,
+    members: Vec<TeamMember>,
+    seen: HashMap<String, Arc<AtomicU64>>,
+}
+
+impl Default for Roster {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl Roster {
+    pub(super) fn new() -> Self {
+        Self {
+            id: pi_store::session::new_id(),
+            next_seq: 1,
+            primary_session: Primary::Unset,
+            members: Vec::new(),
+            seen: HashMap::new(),
+        }
+    }
+
+    pub(super) fn id(&self) -> &str {
+        &self.id
+    }
+
+    pub(super) fn next_seq(&self) -> u64 {
+        self.next_seq
+    }
+
+    pub(super) fn allocate_seq(&mut self) -> u64 {
+        let seq = self.next_seq;
+        self.next_seq += 1;
+        seq
+    }
+
+    pub(super) fn advance_next_seq(&mut self, seen_seq: u64) {
+        self.next_seq = self.next_seq.max(seen_seq.saturating_add(1));
+    }
+
+    pub(super) fn members(&self) -> &[TeamMember] {
+        &self.members
+    }
+
+    pub(super) fn member(&self, role: &str) -> Option<&TeamMember> {
+        self.members.iter().find(|m| m.role == role)
+    }
+
+    pub(super) fn member_for_session(&self, id: &str) -> Option<&TeamMember> {
+        self.members.iter().find(|m| m.session == id)
+    }
+
+    pub(super) fn contains(&self, id: &str) -> bool {
+        self.member_for_session(id).is_some()
+    }
+
+    pub(super) fn primary(&self) -> &Primary {
+        &self.primary_session
+    }
+
+    pub(super) fn is_primary_unset(&self) -> bool {
+        matches!(self.primary_session, Primary::Unset)
+    }
+
+    pub(super) fn is_primary(&self, session_id: &str) -> bool {
+        matches!(
+            &self.primary_session,
+            Primary::Open { session, .. } if session.as_str() == session_id
+        )
+    }
+
+    pub(super) fn set_primary(&mut self, session: message::SessionId, workspace: PathBuf) -> bool {
+        let next = Primary::Open { session, workspace };
+        if self.primary_session == next {
+            return false;
+        }
+        self.primary_session = next;
+        true
+    }
+
+    pub(super) fn clear_primary(&mut self) -> bool {
+        if matches!(self.primary_session, Primary::Closed) {
+            return false;
+        }
+        self.primary_session = Primary::Closed;
+        true
+    }
+
+    pub(super) fn upsert_member(&mut self, member: TeamMember) -> MemberChange {
+        if let Some(old) = self
+            .members
+            .iter_mut()
+            .find(|m| m.session == member.session)
+        {
+            if *old == member {
+                return MemberChange::Unchanged;
+            }
+            *old = member;
+            MemberChange::Updated
+        } else {
+            let role = member.role.clone();
+            self.members.push(member);
+            MemberChange::Joined(role)
+        }
+    }
+
+    pub(super) fn remove_member(&mut self, session_id: &str) -> bool {
+        let before = self.members.len();
+        self.members.retain(|member| member.session != session_id);
+        self.members.len() != before
+    }
+
+    pub(super) fn seen(&self, id: &str) -> u64 {
+        self.seen.get(id).map_or(0, |v| v.load(Ordering::Acquire))
+    }
+
+    pub(super) fn cursor(&mut self, id: &str) -> Arc<AtomicU64> {
+        self.seen.entry(id.to_owned()).or_default().clone()
+    }
+
+    /// Freeze read cursors at snapshot time so background writes never observe
+    /// later concurrent acknowledgments.
+    pub(super) fn snapshot(&self) -> Self {
+        let mut copy = self.clone();
+        for seen in copy.seen.values_mut() {
+            *seen = Arc::new(AtomicU64::new(seen.load(Ordering::Acquire)));
+        }
+        copy
+    }
+
+    /// Start fresh only when the file is absent. If it is unreadable,
+    /// try the previous snapshot and preserve the original error on failure.
+    pub(super) fn load(path: &Path) -> Result<Self, String> {
+        match Self::read(path) {
+            Ok(roster) => Ok(roster.unwrap_or_default()),
+            Err(why) => match Self::read(&backup(path)) {
+                Ok(Some(roster)) => {
+                    tracing::warn!(
+                        target: "pi::team",
+                        path = %path.display(),
+                        error = %why,
+                        "roster unreadable; loaded backup"
+                    );
+                    Ok(roster)
+                }
+                _ => Err(why),
+            },
+        }
+    }
+
+    fn read(path: &Path) -> Result<Option<Self>, String> {
+        match std::fs::read(path) {
+            Ok(bytes) => Self::decode(&bytes)
+                .map(Some)
+                .map_err(|e| format!("{}: {e}", path.display())),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+            Err(e) => Err(format!("{}: {e}", path.display())),
+        }
+    }
+
+    fn decode(bytes: &[u8]) -> Result<Self, String> {
+        let roster: Self = serde_json::from_slice(bytes).map_err(|e| e.to_string())?;
+        if roster.id.is_empty()
+            || roster.next_seq == 0
+            || roster.next_seq == u64::MAX
+            || roster
+                .seen
+                .values()
+                .any(|v| v.load(Ordering::Relaxed) >= roster.next_seq)
+        {
+            return Err("invalid team identity or cursor".into());
+        }
+        Ok(roster)
+    }
+
+    pub(super) fn save(&self, path: &Path) -> std::io::Result<()> {
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+        let json = serde_json::to_vec_pretty(self)
+            .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
+        // Only a valid snapshot can replace the recovery copy.
+        match std::fs::read(path) {
+            Ok(previous) if Self::decode(&previous).is_ok() => {
+                tool::state::write_private(&backup(path), &previous)?;
+            }
+            Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(e),
+            _ => {}
+        }
+        tool::state::write_private(path, &json)
+    }
+}
+
+pub(super) fn backup(path: &Path) -> PathBuf {
+    path.with_added_extension("bak")
+}

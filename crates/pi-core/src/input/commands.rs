@@ -87,7 +87,7 @@ pub(crate) const BUILTIN: &[Command] = &[
     Command::builtin(
         "/new",
         Args::None,
-        "start this repository's team over: an empty feed and roster, in a fresh session",
+        "start a fresh session and clear the feed and roster if this session is in a team",
         |_, _| Intent::Builtin(Builtin::New),
     ),
     Command::builtin(
@@ -114,7 +114,7 @@ pub(crate) const BUILTIN: &[Command] = &[
                 Subcommand {
                     word: STOP_SESSION,
                     help: "stop runs and queued work here, for `@role`, or for `all` sessions",
-                    args: Args::optional("scope", Values::Fixed(|| vec!["all".into()])),
+                    args: Args::optional("all|@role", Values::StopScope),
                 },
                 Subcommand {
                     word: WORKTREE_SESSION,

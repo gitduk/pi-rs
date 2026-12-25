@@ -1,7 +1,16 @@
-//! One immutable timeline snapshot per queued delivery. Its reader advances
-//! only when the input is taken, including inputs joining a running turn.
-use super::*;
+//! Append-only team timeline and immutable per-delivery snapshots.
+//! A delivery holds the exact entry it can recall and advances its reader
+//! cursor only when execution takes the input.
+
 use agent::session::Prompt;
+use serde::{Deserialize, Serialize};
+use std::collections::HashSet;
+use std::io::{BufRead, Write};
+use std::path::Path;
+use std::sync::{
+    Arc,
+    atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
+};
 
 const DELTA_LIMIT_ENTRIES: usize = 20;
 const DELTA_LIMIT_BYTES: usize = 8_192;
@@ -74,6 +83,10 @@ impl TeamEntry {
     fn withdrawn(&self) -> bool {
         self.withdrawn.load(Ordering::Acquire)
     }
+
+    fn withdraw(&self) {
+        self.withdrawn.store(true, Ordering::Release);
+    }
 }
 
 /// Within one session only inputs for the same team and role can share a turn.
@@ -81,6 +94,31 @@ impl TeamEntry {
 pub(crate) struct TurnScope {
     team: String,
     pub(crate) role: Option<String>,
+}
+
+impl TurnScope {
+    pub(super) fn new(team: String, role: Option<String>) -> Self {
+        Self { team, role }
+    }
+}
+
+/// A shared post can be withdrawn only if every copy was still queued.
+/// A copy already taken by a run keeps the post in the conversation.
+pub(super) struct Post {
+    target: Arc<TeamEntry>,
+    rewind_source: Option<String>,
+    recipients: AtomicUsize,
+}
+
+impl Post {
+    pub(super) fn new(team_id: &str, target: Arc<TeamEntry>, recipients: usize) -> Arc<Self> {
+        Arc::new(Self {
+            // Rewinding a single transcript cannot retract another copy.
+            rewind_source: (recipients == 1).then(|| format!("team:{team_id}:{}", target.seq)),
+            target,
+            recipients: recipients.into(),
+        })
+    }
 }
 
 pub(crate) struct Delivery {
@@ -92,25 +130,35 @@ pub(crate) struct Delivery {
     post: Option<Arc<Post>>,
 }
 
-/// A shared post can be withdrawn only if every copy was still queued.
-/// A copy already taken by a run keeps the post in the conversation.
-pub(super) struct Post {
-    source: String,
-    recipients: std::sync::atomic::AtomicUsize,
-}
-
 impl Delivery {
+    pub(super) fn new(
+        scope: TurnScope,
+        entries: Arc<Vec<Arc<TeamEntry>>>,
+        through: u64,
+        cursor: Arc<AtomicU64>,
+        invalid: Arc<AtomicBool>,
+        post: Option<Arc<Post>>,
+    ) -> Self {
+        Self {
+            scope,
+            entries,
+            through,
+            cursor,
+            invalid,
+            post,
+        }
+    }
+
     pub(crate) fn valid(&self) -> bool {
         !self.invalid.load(Ordering::Acquire)
-            && (self.post.is_none() || self.entries.last().is_some_and(|e| !e.withdrawn()))
+            && self.post.as_ref().is_none_or(|p| !p.target.withdrawn())
     }
 
     pub(crate) fn recall(&self) {
         if let Some(post) = &self.post
             && post.recipients.fetch_sub(1, Ordering::AcqRel) == 1
-            && let Some(entry) = self.entries.last()
         {
-            entry.withdrawn.store(true, Ordering::Release);
+            post.target.withdraw();
         }
     }
 
@@ -120,82 +168,65 @@ impl Delivery {
         if let Some(delta) = page(&self.entries, session, after, Page::Summary { before }) {
             prepend_delta(prompt, delta);
         }
-        if let Some(post) = self.post {
-            prompt.context.push(post.source.clone());
+        if let Some(post) = &self.post
+            && let Some(source) = &post.rewind_source
+        {
+            prompt.context.push(source.clone());
         }
     }
 }
 
-impl Team {
-    pub(super) fn post(&self, recipients: usize) -> Arc<Post> {
-        Arc::new(Post {
-            source: format!("team:{}:{}", self.id, self.next_seq - 1),
-            recipients: recipients.into(),
+/// How one feed mutation should be persisted.
+pub(super) enum FeedWrite {
+    Append(Arc<TeamEntry>),
+    Compact(Arc<Vec<Arc<TeamEntry>>>),
+}
+
+/// Pure in-memory feed backed by an append-only JSONL log.
+#[derive(Debug, Default, Clone)]
+pub(super) struct Feed {
+    entries: Arc<Vec<Arc<TeamEntry>>>,
+}
+
+impl Feed {
+    pub(super) fn from_entries(entries: Vec<Arc<TeamEntry>>) -> Self {
+        Self {
+            entries: Arc::new(entries),
+        }
+    }
+
+    pub(super) fn entries(&self) -> &[Arc<TeamEntry>] {
+        &self.entries
+    }
+
+    pub(super) fn snapshot(&self) -> Arc<Vec<Arc<TeamEntry>>> {
+        self.entries.clone()
+    }
+
+    pub(super) fn last(&self) -> Option<&Arc<TeamEntry>> {
+        self.entries.last()
+    }
+
+    pub(super) fn has_activity(&self) -> bool {
+        self.entries.iter().any(|entry| {
+            entry.target.is_some()
+                || matches!(
+                    entry.sender,
+                    TeamSender::Member { role: Some(_), .. } | TeamSender::System
+                )
         })
     }
 
-    pub(super) fn delivery(&mut self, session: &str, post: Option<Arc<Post>>) -> Delivery {
-        let through = self.next_seq - 1;
-        Delivery {
-            scope: TurnScope {
-                team: self.id.clone(),
-                role: self.member_for_session(session).map(|m| m.role.clone()),
-            },
-            entries: self.entries.clone(),
-            through,
-            invalid: self.invalid.clone(),
-            cursor: self.seen.entry(session.to_owned()).or_default().clone(),
-            post,
-        }
-    }
-
-    pub(in crate::core) fn withdraw<'a>(
+    pub(super) fn push(
         &mut self,
-        sources: impl Iterator<Item = &'a String>,
-    ) -> bool {
-        let prefix = format!("team:{}:", self.id);
-        let seqs: std::collections::HashSet<u64> = sources
-            .filter_map(|s| s.strip_prefix(&prefix)?.parse().ok())
-            .collect();
-        if seqs.is_empty() {
-            return false;
-        }
-        for entry in self.entries() {
-            if matches!(entry.sender, TeamSender::User) && seqs.contains(&entry.seq) {
-                entry.withdrawn.store(true, Ordering::Release);
-            }
-        }
-        self.remove_withdrawn()
-    }
-
-    pub(super) fn remove_withdrawn(&mut self) -> bool {
-        if !self.entries.iter().any(|e| e.withdrawn()) {
-            return false;
-        }
-        Arc::make_mut(&mut self.entries).retain(|e| !e.withdrawn());
-        self.generation += 1;
-        self.schedule.invalidate();
-        true
-    }
-
-    pub(super) fn system(&mut self, text: String) {
-        self.push(TeamSender::System, None, TeamKind::System, text, None);
-    }
-
-    /// Append a public entry with a monotonic sequence number.
-    pub(in crate::core) fn push(
-        &mut self,
+        seq: u64,
         sender: TeamSender,
         target: Option<String>,
         kind: TeamKind,
         text: String,
         tools_summary: Option<String>,
-    ) {
-        let seq = self.next_seq;
-        self.next_seq += 1;
-        self.schedule.invalidate();
-        let entries = Arc::make_mut(&mut self.entries);
-        entries.push(Arc::new(TeamEntry {
+    ) -> FeedWrite {
+        let entry = Arc::new(TeamEntry {
             withdrawn: AtomicBool::default(),
             seq,
             at: agent::session::now(),
@@ -204,57 +235,152 @@ impl Team {
             kind,
             text,
             tools_summary,
-        }));
+        });
+        let entries = Arc::make_mut(&mut self.entries);
+        entries.push(entry.clone());
         if entries.len() > TEAM_HISTORY_CAP {
             let excess = entries.len() - TEAM_HISTORY_CAP;
             entries.drain(..excess);
+            FeedWrite::Compact(self.entries.clone())
+        } else {
+            FeedWrite::Append(entry)
         }
     }
 
-    fn seen(&self, id: &str) -> u64 {
-        self.seen.get(id).map_or(0, |v| v.load(Ordering::Acquire))
+    pub(super) fn mark_withdrawn(&self, seqs: &HashSet<u64>) {
+        for entry in self.entries.iter() {
+            if matches!(entry.sender, TeamSender::User) && seqs.contains(&entry.seq) {
+                entry.withdraw();
+            }
+        }
     }
 
-    #[cfg(test)]
-    fn unseen_for(&self, session: &str) -> Option<String> {
-        page(
-            &self.entries,
-            session,
-            self.seen(session),
-            Page::Summary { before: None },
-        )
+    pub(super) fn remove_withdrawn(&mut self) -> Option<Arc<Vec<Arc<TeamEntry>>>> {
+        if !self.entries.iter().any(|e| e.withdrawn()) {
+            return None;
+        }
+        Arc::make_mut(&mut self.entries).retain(|e| !e.withdrawn());
+        Some(self.entries.clone())
     }
 
-    /// The `unread` tool's page: entries whole and in order, the newest page
-    /// when `before` is `None` and else the one just older than it. Reading
-    /// leaves the cursor alone.
-    pub fn unread_page(
+    pub(super) fn unread_page(
         &self,
         session_id: &str,
+        after: u64,
         before: Option<u64>,
         limit: usize,
     ) -> Option<String> {
         page(
             &self.entries,
             session_id,
-            if before.is_some() {
-                0
-            } else {
-                self.seen(session_id)
-            },
+            if before.is_some() { 0 } else { after },
             Page::Unread { before, limit },
         )
     }
+
+    #[cfg(test)]
+    pub(super) fn summary_for(&self, session_id: &str, after: u64) -> Option<String> {
+        page(
+            &self.entries,
+            session_id,
+            after,
+            Page::Summary { before: None },
+        )
+    }
+
+    pub(super) fn has_unread(&self, session_id: &str, after: u64) -> bool {
+        self.entries
+            .iter()
+            .rev()
+            .take_while(|entry| entry.seq > after)
+            .any(|entry| readable(entry, session_id))
+    }
+
+    pub(super) fn load(path: &Path) -> Result<Vec<Arc<TeamEntry>>, String> {
+        let file = match std::fs::File::open(path) {
+            Ok(file) => file,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+            Err(e) => return Err(format!("{}: {e}", path.display())),
+        };
+        let mut reader = std::io::BufReader::new(file);
+        let mut line = String::new();
+        let mut entries = Vec::new();
+        let mut previous = 0u64;
+        let mut line_no = 0usize;
+        loop {
+            line.clear();
+            let read = reader
+                .read_line(&mut line)
+                .map_err(|e| format!("{}: {e}", path.display()))?;
+            if read == 0 {
+                break;
+            }
+            line_no += 1;
+            if line.trim().is_empty() {
+                continue;
+            }
+            let entry: TeamEntry = serde_json::from_str(&line)
+                .map_err(|e| format!("{}:{line_no}: {e}", path.display()))?;
+            if entry.seq <= previous || entry.seq >= u64::MAX - 1 {
+                return Err(format!(
+                    "{}:{line_no}: invalid team message order",
+                    path.display()
+                ));
+            }
+            previous = entry.seq;
+            entries.push(Arc::new(entry));
+        }
+        Ok(entries)
+    }
+
+    pub(super) fn append(path: &Path, entry: &TeamEntry) -> std::io::Result<()> {
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+        let mut line = Vec::with_capacity(128);
+        write_entry_line(&mut line, entry)?;
+        let mut options = std::fs::OpenOptions::new();
+        options.create(true).append(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.mode(0o600);
+        }
+        let mut file = options.open(path)?;
+        let prev_len = file.metadata()?.len();
+        if let Err(err) = file.write_all(&line) {
+            let _ = file.set_len(prev_len);
+            return Err(err);
+        }
+        Ok(())
+    }
+
+    pub(super) fn compact(path: &Path, entries: &[Arc<TeamEntry>]) -> std::io::Result<()> {
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+        let mut bytes = Vec::with_capacity(entries.len() * 128);
+        for entry in entries {
+            write_entry_line(&mut bytes, entry)?;
+        }
+        tool::state::write_private(path, &bytes)
+    }
 }
 
-impl Core {
-    /// A recalled input has left its queue. Remove its post from the feed
-    /// and invalidate any scheduling decision that depended on it.
-    pub fn finish_recall(&mut self) {
-        if self.team.remove_withdrawn() {
-            self.persist_team();
-        }
-    }
+fn write_entry_line(bytes: &mut Vec<u8>, entry: &TeamEntry) -> std::io::Result<()> {
+    serde_json::to_writer(&mut *bytes, entry)
+        .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
+    bytes.push(b'\n');
+    Ok(())
+}
+
+/// Whether a delivery for `session_id` shows this entry: someone else's
+/// message with text, not withdrawn.
+fn readable(entry: &TeamEntry, session_id: &str) -> bool {
+    !entry.withdrawn()
+        && entry.sender.session_id() != Some(session_id)
+        && matches!(entry.kind, TeamKind::Message)
+        && !entry.text.trim().is_empty()
 }
 
 fn page(entries: &[Arc<TeamEntry>], session_id: &str, after: u64, page: Page) -> Option<String> {
@@ -268,13 +394,7 @@ fn page(entries: &[Arc<TeamEntry>], session_id: &str, after: u64, page: Page) ->
         .iter()
         .rev()
         .take_while(|e| e.seq > after)
-        .filter(|e| {
-            e.seq < ceiling
-                && !e.withdrawn()
-                && e.sender.session_id() != Some(session_id)
-                && matches!(e.kind, TeamKind::Message)
-                && !e.text.trim().is_empty()
-        })
+        .filter(|e| e.seq < ceiling && readable(e, session_id))
         .peekable();
     let mut lines = Vec::new();
     let mut used = 0usize;
@@ -327,17 +447,25 @@ fn page(entries: &[Arc<TeamEntry>], session_id: &str, after: u64, page: Page) ->
     let retry = cut && (!whole || limit < UNREAD_LIMIT_BYTES);
     let left = candidates.count() + usize::from(retry);
     let reach = oldest + u64::from(retry);
+    use std::fmt::Write as _;
     if left > 0 {
-        out.push_str(&if whole {
-            format!("\n- …{left} more, whole: call `unread` with before={reach} for the next page")
+        let _ = if whole {
+            write!(
+                out,
+                "\n- …{left} more, whole: call `unread` with before={reach} for the next page"
+            )
         } else {
-            format!("\n- …{left} more, whole: the `unread` tool pages back from before={reach}")
-        });
+            write!(
+                out,
+                "\n- …{left} more, whole: the `unread` tool pages back from before={reach}"
+            )
+        };
     }
     if cut && !retry {
-        out.push_str(&format!(
+        let _ = write!(
+            out,
             "\n- …the first entry is over the {UNREAD_LIMIT_BYTES}-byte page ceiling and is shown cut"
-        ));
+        );
     }
     Some(out)
 }
@@ -352,6 +480,9 @@ fn prepend_delta(prompt: &mut Prompt, mut delta: String) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::core::team::{Event, Team};
+    use crate::driver::Ended;
+
     // The summary is model context. Recall keeps the person’s original line.
     #[test]
     fn a_prepended_delta_leaves_the_persons_words_as_shown() {
@@ -404,7 +535,11 @@ mod tests {
             "cursor advanced idempotently"
         );
 
-        team.started(17, "coder-1", Some("coder".into()));
+        team.apply(Event::TurnStarted {
+            request: 17,
+            session: "coder-1".into(),
+            role: Some("coder".into()),
+        });
         team.push(
             TeamSender::Member {
                 role: Some("qa".into()),
@@ -415,7 +550,7 @@ mod tests {
             "new finding".into(),
             None,
         );
-        team.apply(Event::Finished {
+        team.apply(Event::TurnFinished {
             request: 17,
             ended: &Ended::Done,
             text: "Done implementing".into(),

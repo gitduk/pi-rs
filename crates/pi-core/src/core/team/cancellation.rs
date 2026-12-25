@@ -1,6 +1,6 @@
 //! Stop at the point the person asks. A late completion still returns its
 //! transcript to the session, but cannot restart the team or pause a new task.
-use super::Core;
+use super::{Core, Event};
 use crate::execution::Request;
 use crate::input::{Step, notice};
 use ::execution::channel::{Outcome, Response};
@@ -24,21 +24,21 @@ struct Stopped {
 impl Core {
     fn cancel_work(&mut self, scope: Scope) -> Stopped {
         let mut stopped = Stopped::default();
-        let mut changed = false;
+        let mut effects = Vec::new();
         let targets = match scope {
             Scope::Run { at, .. } | Scope::Session(at) => at..at + 1,
             Scope::All | Scope::Reset | Scope::Shutdown => {
-                stopped.director = self.team.schedule.pause();
+                effects.extend(self.team.apply(Event::Pause));
                 0..self.sessions.len()
             }
         };
         let unsend = matches!(scope, Scope::Run { unsend: true, .. });
         for at in targets {
-            let tracked = self.team.schedule.run_for(self.sessions[at].id());
+            let tracked = self.team.run_for(self.sessions[at].id());
             if matches!(scope, Scope::Run { .. } | Scope::Session(_))
                 && (tracked.is_some() || self.team_participant(at))
             {
-                stopped.director = self.team.schedule.pause();
+                effects.extend(self.team.apply(Event::Pause));
             }
 
             // Reset replaces the selected session and releases the other
@@ -46,12 +46,11 @@ impl Core {
             let session = self.sessions.at_mut(at);
             if (scope != Scope::Reset || tracked.is_some()) && session.stop(unsend) {
                 stopped.runs += 1;
-                if let Some(sender) = tracked.and_then(|id| self.team.schedule.finish(id))
-                    && !unsend
-                    && scope != Scope::Reset
-                {
-                    self.team.system(format!("{} stopped", sender.label()));
-                    changed = true;
+                if let Some(request) = tracked {
+                    effects.extend(self.team.apply(Event::RunStopped {
+                        request,
+                        record: !unsend && scope != Scope::Reset,
+                    }));
                 }
             }
             if !matches!(scope, Scope::Run { .. }) {
@@ -62,9 +61,10 @@ impl Core {
                     .cancel(team_only, &mut stopped.queued);
             }
         }
-        if scope != Scope::Reset && (self.team.remove_withdrawn() || changed) {
-            self.persist_team();
+        if scope != Scope::Reset {
+            effects.extend(self.team.apply(Event::RemoveWithdrawn));
         }
+        stopped.director = self.execute_team_effects(effects);
         if scope != Scope::Shutdown
             && let Some(table) = &self.executions
         {

@@ -212,9 +212,9 @@ fn a_description_is_folded_and_capped_at_word_boundaries() {
     assert_eq!(described("long"), "x".repeat(1000));
 }
 
-// One past one result's worth is reported, and no larger than that is read.
+// A skill past one result's worth is still offered, warned about at discovery.
 #[test]
-fn a_skill_md_too_big_for_one_result_is_a_problem() {
+fn a_skill_md_too_big_for_one_result_warns_but_stays_available() {
     let dir = tempfile::tempdir().unwrap();
     for (name, len) in [
         ("at", tool::limit::MAX_TEXT),
@@ -232,12 +232,13 @@ fn a_skill_md_too_big_for_one_result_is_a_problem() {
     let names: Vec<_> = found.skills.iter().map(|s| s.name.as_str()).collect();
     // The header and the name list ride beside the body, so the one that fills
     // the limit exactly is already over it.
-    assert!(names.is_empty(), "{names:?}");
-    assert_eq!(found.problems.len(), 2, "{:?}", found.problems);
+    assert_eq!(names, ["at", "over"]);
+    assert!(found.problems.is_empty(), "{:?}", found.problems);
+    assert_eq!(found.warnings.len(), 2, "{:?}", found.warnings);
     assert!(
-        found.problems.iter().all(|p| p.contains("over the")),
+        found.warnings.iter().all(|w| w.contains("over the")),
         "{:?}",
-        found.problems
+        found.warnings
     );
 }
 
@@ -306,10 +307,10 @@ async fn a_builtin_skill_serves_only_its_compiled_in_files() {
     );
 }
 
-// What grew since discovery is refused at load rather than carried in halves:
-// a SKILL.md over one result, a referenced file past the read limit.
+// A SKILL.md that grew past one result still loads whole; a referenced file
+// past the read limit is named, not read.
 #[tokio::test]
-async fn loading_refuses_files_that_grew_past_the_limits() {
+async fn loading_reads_a_grown_skill_and_refuses_refs_past_the_read_limit() {
     use tool::limit::{MAX_BYTES, MAX_TEXT};
     let dir = tempfile::tempdir().unwrap();
     let skill = dir.path().join("big");
@@ -323,11 +324,8 @@ async fn loading_refuses_files_that_grew_past_the_limits() {
     };
 
     grow(skill.join("SKILL.md"), MAX_TEXT as u64 + 1);
-    let over = loader.execute(json!({ "name": "big" }), &c).await;
-    assert!(
-        matches!(&over, Err(ToolError::Invalid(m)) if m.contains("one result carries")),
-        "{over:?}"
-    );
+    let over = text_of(&loader.execute(json!({ "name": "big" }), &c).await.unwrap());
+    assert!(over.starts_with("Skill: `big`"), "{}", &over[..80]);
 
     grow(skill.join("ref.txt"), MAX_TEXT as u64 + 1);
     let at = text_of(

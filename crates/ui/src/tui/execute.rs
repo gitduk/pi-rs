@@ -137,7 +137,13 @@ impl Tui {
                 self.complete(request, output, Outcome::Done);
             }
             Action::Tell(plan) => self.start_tell(plan, request, &replies.told),
-            Action::Route(plan) => self.deliver_route(plan, request),
+            Action::Route(plan) => self.deliver_route(
+                plan,
+                Request {
+                    session: self.core.session().token(),
+                    ..request
+                },
+            ),
             Action::Prompt { send, typed } => {
                 let images = typed_images(&self.ui.images, request.origin);
                 let ask = clipboard::prompt(send, typed, images);

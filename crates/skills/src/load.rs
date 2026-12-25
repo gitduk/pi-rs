@@ -1,3 +1,4 @@
+use std::fmt;
 use std::sync::OnceLock;
 
 use async_trait::async_trait;
@@ -151,100 +152,117 @@ fn sibling_files(dir: &std::path::Path) -> (Vec<String>, bool) {
     (out, cut)
 }
 
-/// Compose a complete delivery before counting it, including how to reach references.
-pub(crate) fn compose_fit(skill: &Skill, text: &str) -> Result<String, String> {
-    let source = match skill.builtin {
-        Some(_) => "built-in".to_string(),
-        None => skill.dir.join("SKILL.md").display().to_string(),
-    };
-    let mut out = format!(
-        "Skill: `{}`\nSource: {source}\n\n{}",
-        skill.name,
-        body(text)
-    );
-    let Some(team) = MAX_TEXT.checked_sub(out.len()) else {
-        return Err(over_delivery(&skill.name, out.len()));
-    };
-    if team == 0 {
-        return Ok(out);
+struct ByteCount(usize);
+
+impl fmt::Write for ByteCount {
+    fn write_str(&mut self, s: &str) -> fmt::Result {
+        self.0 += s.len();
+        Ok(())
     }
+}
+
+/// Compose a complete delivery before counting it, including how to reach references.
+pub(crate) fn compose(skill: &Skill, text: &str) -> String {
+    let mut out = String::new();
+    write_delivery(&mut out, skill, text);
+    out
+}
+
+/// Byte length of what [`compose`] would produce, without allocating the delivery.
+pub(crate) fn composed_len(skill: &Skill, text: &str) -> usize {
+    let mut len = ByteCount(0);
+    write_delivery(&mut len, skill, text);
+    len.0
+}
+
+fn write_delivery(out: &mut impl fmt::Write, skill: &Skill, text: &str) {
+    let _ = write!(out, "Skill: `{}`\nSource: ", skill.name);
+    match skill.builtin {
+        Some(_) => {
+            let _ = out.write_str("built-in");
+        }
+        None => {
+            let _ = write!(out, "{}", skill.dir.join("SKILL.md").display());
+        }
+    }
+    let _ = write!(out, "\n\n{}", body(text));
 
     // Skills usually live outside the workspace; instructions that point at a
     // sibling are useless unless the way to fetch it arrives with them.
-    let (siblings, cut) = if skill.builtin.is_some() {
-        let names = skill.builtin_files.iter().map(|(name, _)| name.clone());
-        (names.collect::<Vec<_>>(), false)
+    if skill.builtin.is_some() {
+        write_listing(
+            out,
+            &skill.name,
+            skill.builtin_files.iter().map(|(name, _)| name.as_str()),
+            false,
+            &skill.dir,
+        );
     } else {
-        sibling_files(&skill.dir)
-    };
-    if !siblings.is_empty() {
-        let dir = (!skill.dir.as_os_str().is_empty()).then(|| skill.dir.display().to_string());
-        out.push_str(&listing(&skill.name, &siblings, cut, dir.as_deref(), team));
+        let (siblings, cut) = sibling_files(&skill.dir);
+        write_listing(
+            out,
+            &skill.name,
+            siblings.iter().map(String::as_str),
+            cut,
+            &skill.dir,
+        );
     }
-    Ok(out)
 }
 
-/// What `compose_fit` makes, as the model gets it: the one call a load cannot
-/// skip.
+/// What `compose` makes, as the model gets it.
 ///
-/// Every delivery is counted here, and only one that fits.
-pub fn delivery(skill: &Skill, text: &str) -> Result<String, String> {
-    let out = compose_fit(skill, text)?;
+/// Every delivery is counted here.
+pub fn delivery(skill: &Skill, text: &str) -> String {
+    let out = compose(skill, text);
     count(&skill.name, out.len());
-    Ok(out)
+    out
 }
 
 /// File that `len` bytes of `name` reached the model, for a caller holding the
-/// delivery [`compose_fit`] made.
+/// delivery [`compose`] made.
 pub(crate) fn count(name: &str, len: usize) {
     if let Some(sink) = DELIVERED.get() {
         sink(name, len);
     }
 }
 
-/// What a skill too big for one result is told: where to put the detail, since
-/// refusing is the only alternative to delivering half of it.
-fn over_delivery(name: &str, len: usize) -> String {
+/// Warned at startup when a skill exceeds one result: it still loads, and the
+/// overflow spills to a file the model can read back.
+pub(crate) fn over_delivery(name: &str, len: usize) -> String {
     format!(
-        "{name}: {len} bytes of instructions, over the {MAX_TEXT} bytes one result carries. \
-         Move detail into the skill's own files and name them in `SKILL.md`."
+        "{name}: {len} bytes of instructions, over the {MAX_TEXT} bytes one result carries; \
+         it still loads, spilling past that. Move detail into the skill's own files and name \
+         them in `SKILL.md`."
     )
 }
 
-// The skill's own files, named while the delivery has team left for them: the
-// body is the contract, the list is only a way in.
-fn listing(name: &str, siblings: &[String], cut: bool, dir: Option<&str>, team: usize) -> String {
-    let header = "\n---\nFiles in this skill:\n";
-    let footer = format!("\nRead a file with `skill(name: \"{name}\", file: \"<path>\")`.\n");
-    let more_line = |partial: bool| -> String {
-        if !cut && !partial {
-            return String::new();
-        }
-        let where_ = dir.map_or_else(
-            || "beside `SKILL.md`".to_string(),
-            |dir| format!("in {dir}"),
-        );
-        format!("- …and more {where_}\n")
-    };
-    // The fixed overhead: header, footer, and the worst-case "more" line.
-    let fixed = header.len() + footer.len() + more_line(true).len();
-    if fixed > team {
-        return String::new();
+// The skill's own files as a way into the references, past `CAP` only a marker.
+fn write_listing<'a>(
+    out: &mut impl fmt::Write,
+    name: &str,
+    siblings: impl IntoIterator<Item = &'a str>,
+    cut: bool,
+    dir: &std::path::Path,
+) {
+    let mut siblings = siblings.into_iter().peekable();
+    if siblings.peek().is_none() {
+        return;
     }
-    let mut body = String::new();
-    let mut shown = 0;
+    let _ = out.write_str("\n---\nFiles in this skill:\n");
     for sib in siblings {
-        let line_len = "- `".len() + sib.len() + "`\n".len();
-        if body.len() + line_len + fixed > team {
-            break;
-        }
-        body.push_str("- `");
-        body.push_str(sib);
-        body.push_str("`\n");
-        shown += 1;
+        let _ = writeln!(out, "- `{sib}`");
     }
-    let more = more_line(shown < siblings.len());
-    format!("{header}{body}{more}{footer}")
+    if cut {
+        if dir.as_os_str().is_empty() {
+            let _ = out.write_str("- …and more beside `SKILL.md`\n");
+        } else {
+            let _ = writeln!(out, "- …and more in {}", dir.display());
+        }
+    }
+    let _ = writeln!(
+        out,
+        "\nRead a file with `skill(name: \"{name}\", file: \"<path>\")`."
+    );
 }
 
 #[async_trait]

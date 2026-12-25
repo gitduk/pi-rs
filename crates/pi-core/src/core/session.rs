@@ -710,7 +710,9 @@ impl Session {
                 unsend: take_back,
                 ..
             } => {
+                let pending = self.state.queue.lock();
                 self.state.messages.stop_joining();
+                drop(pending);
                 cancel.cancel();
                 *take_back |= unsend;
                 true
@@ -1010,10 +1012,6 @@ impl Session {
         self.state.team = team;
     }
 
-    pub(super) fn team(&self) -> Option<&str> {
-        self.state.team.as_deref()
-    }
-
     pub(super) fn is_team_child(&self) -> bool {
         self.state.team.is_some()
     }
@@ -1193,6 +1191,32 @@ impl Core {
         crate::core::saves::now(move || written.run())
     }
 
+    /// File the proposed role and its note before changing the live preset or roster.
+    pub(super) fn save_role_change(
+        &mut self,
+        role: Option<String>,
+        note: &str,
+    ) -> Result<(), String> {
+        let team = role.as_ref().map(|_| self.team_id());
+        if let Some(mut written) = Written::of(self.session(), &self.store) {
+            written.save.role = Arc::new(Mutex::new(role.clone()));
+            written.save.team = team.clone();
+            written.save.unsaved = Arc::default();
+            written.session.push_note(note.to_owned());
+            let chat = super::saves::now(move || written.run().map(|()| written.session))
+                .map_err(|e| super::not_saved(&e))?;
+            let state = &mut self.session_mut().state;
+            state.transcript = Transcript::Home(chat);
+            state.filed = false;
+        } else {
+            // The active run files held notes when it returns the transcript.
+            self.session_mut().push_note(note);
+        }
+        self.session_mut().set_team(team);
+        self.grant_role(role);
+        Ok(())
+    }
+
     /// Keep membership in memory and on disk in sync if the write fails.
     pub(super) fn save_membership(
         &mut self,
@@ -1204,6 +1228,10 @@ impl Core {
             self.sessions.at_mut(at).set_team(previous);
             super::not_saved(&e)
         })
+    }
+
+    fn is_active_primary(&self, id: &str) -> bool {
+        !self.team_store.read_only() && self.team.is_primary(id) && !self.team.members().is_empty()
     }
 
     /// The save a turn ends with: the same write, handed to the saver thread.
@@ -1410,11 +1438,22 @@ impl Core {
         state.messages = messages;
         // Only detach once the replacement has been fully validated.
         if self.team.contains(self.session().id()) && !self.team_store.read_only() {
+            let was_id = self.session().id().to_owned();
             self.save_membership(self.sessions.front(), None)?;
-            self.team_event(super::team::Event::Leave(self.session().id().to_owned()));
+            self.team_event(super::team::Event::Leave(was_id));
         }
+        let was_primary = self.is_active_primary(self.session().id());
         self.becomes(state);
         self.session().checkout.agent.meter.reset(spent);
+        if was_primary {
+            if self.session().role().is_none() {
+                let session = self.session().messages().session();
+                let workspace = self.session().root().to_owned();
+                self.team_event(super::team::Event::SetPrimary { session, workspace });
+            } else {
+                self.team_event(super::team::Event::ClearPrimary);
+            }
+        }
         let mut notes = if resolve_role && self.session().role() != was_role {
             self.apply_role()
         } else {
@@ -1518,6 +1557,12 @@ impl Core {
         said.insert(0, format!("now in {}", to.display()));
         if self.team.contains(&id) {
             self.join_member(self.sessions.front())?;
+        } else if self.is_active_primary(&id) {
+            let session = self.session().messages().session();
+            self.team_event(super::team::Event::SetPrimary {
+                session,
+                workspace: to,
+            });
         }
         Ok(Step::Moved(crate::input::notice(said)))
     }
@@ -1693,12 +1738,25 @@ impl Core {
         let ws = tool::Workspace::new(&tree.path).map_err(|e| {
             crate::input::refused("session", anyhow::anyhow!("{}: {e}", tree.path.display()))
         })?;
+        let check_role = |role: Option<&str>| -> Result<(), String> {
+            if set_role
+                && let Some(existing) = role
+                && existing != name
+            {
+                return Err(format!(
+                    "worktree {name} already has role @{existing}, cannot join as @{name}"
+                ));
+            }
+            Ok(())
+        };
         let already_here = ws.root() == self.session().root();
         let (opened, mut notes, pre_resolved) = if already_here {
+            check_role(self.session().role().as_deref())?;
             (false, Vec::new(), false)
         } else {
             self.leave("session")?;
             if let Some(i) = self.session_at(ws.root()) {
+                check_role(self.sessions[i].role().as_deref())?;
                 self.sessions.show(i);
                 let reload = self.refresh_front();
                 let notes = (!reload.is_empty()).then_some(reload).into_iter().collect();
@@ -1706,6 +1764,7 @@ impl Core {
             } else {
                 match self.store.take_latest(ws.root()) {
                     Ok((stored, claim)) => {
+                        check_role(stored.role.as_deref())?;
                         let had_role = stored.role.is_some();
                         let target_role = stored
                             .role
@@ -1781,8 +1840,9 @@ impl Core {
         role: &str,
     ) -> Result<super::team::LocalTarget, String> {
         use super::team::LocalTarget;
+        let caller = self.session().token();
         if let Some(at) = self.local_role(role, None) {
-            self.join_member(at)?;
+            self.join_member_from(at, self.position_of(caller))?;
             return Ok(LocalTarget::existing(&self.sessions[at]));
         }
         let preset = self
@@ -1810,7 +1870,7 @@ impl Core {
             self.push_role_note(role);
             let _ = self.apply_role_model();
         }
-        self.join_member(self.sessions.front())?;
+        self.join_member_from(self.sessions.front(), self.position_of(caller))?;
         Ok(LocalTarget {
             newly_spawned: true,
             ..LocalTarget::existing(self.session())
@@ -1834,14 +1894,14 @@ impl Core {
         }
         // Closing a teammate ends the part it played, so the team it leaves
         // keeps one feed rather than a member nobody can reach.
-        let team = self.session().team().map(str::to_string);
-        let member = team.is_some();
+        self.load_team_for_member();
         let id = self.session().id().to_string();
-        if member {
-            self.session_mut().set_team(None);
-        }
+        let member = self.team.contains(&id) && !self.team_store.read_only();
+        let prev_team = member
+            .then(|| self.session_mut().state.team.take())
+            .flatten();
         if let Err(why) = self.leave("session") {
-            if let Some(team) = team {
+            if let Some(team) = prev_team {
                 self.session_mut().set_team(Some(team));
                 self.sync_service_teammates();
             }
@@ -1856,10 +1916,17 @@ impl Core {
         };
         self.sessions.show(next);
         self.take_session(closing);
-        if member {
-            self.team.leave(&id);
+        let event = if member {
+            Some(super::team::Event::Leave(id))
+        } else if self.is_active_primary(&id) {
+            Some(super::team::Event::ClearPrimary)
+        } else {
+            None
+        };
+        if let Some(event) = event {
+            let _ = self.team.apply(event);
             if self.naming {
-                self.save_team()?;
+                self.save_team_roster()?;
             }
         }
         Ok(Step::Notice(self.refresh_front()))
@@ -1989,7 +2056,7 @@ impl Core {
     }
     // Back on the model the session last ran, as a `--resume` start is; says
     // only what that start would.
-    fn rejoin(&mut self, model: &str) -> Vec<String> {
+    pub(super) fn rejoin(&mut self, model: &str) -> Vec<String> {
         let root = self.session().root().display().to_string();
         match self.dial_for(model, pi_store::config::ModelOrigin::Resumed) {
             Ok(None) => Vec::new(),

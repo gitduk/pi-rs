@@ -38,12 +38,12 @@ impl Core {
     pub fn settle_execution(&mut self, done: Done) -> Settlement {
         let peer_sender = self.runtime.peer_senders.remove(&done.request.id);
         let Some(at) = self.position_of(done.request.session) else {
-            self.team.forget_request(done.request.id);
+            self.team_event(crate::core::team::Event::TurnForgotten(done.request.id));
             return Settlement::Removed(done.completion());
         };
         if !self.sessions[at].accepts_completion(done.request) {
             tracing::warn!(target:"pi::session",request=done.request.id,session=done.request.session,"ignored stale execution completion");
-            self.team.forget_request(done.request.id);
+            self.team_event(crate::core::team::Event::TurnForgotten(done.request.id));
             return Settlement::Ignored;
         }
         let unsend = self.sessions.at_mut(at).finish();

@@ -18,7 +18,8 @@ pub enum Audience {
 pub enum ParsedLine {
     /// No `@` routing applies; use the selected session.
     Default,
-    /// Only `@role` mentions with no message body (summon / ensure ready).
+    /// Only `@role` mentions with no message body: bring the role into the
+    /// team, or wake it when it is already there.
     Summon(Vec<String>),
     /// Addressed message to one or more roles or `@all`.
     Routed { audience: Audience, body: String },
@@ -35,8 +36,20 @@ fn push_unique<'a>(out: &mut Vec<String>, seen: &mut HashSet<&'a str>, role: &'a
 }
 
 /// The name after an @ and the rest of the line. Paths and qualified
-/// identifiers are literal text in both leading and inline positions.
-fn mention(raw: &str) -> Option<(&str, &str)> {
+/// identifiers that do not name a known role stay literal in both positions.
+fn mention<'a>(raw: &'a str, known: &HashSet<&str>) -> Option<(&'a str, &'a str)> {
+    // Explicit roles may contain Unicode or dots. Prefer the longest complete name.
+    if let Some(end) = known
+        .iter()
+        .filter_map(|name| {
+            let suffix = raw.strip_prefix(name)?;
+            (!name.is_empty() && !suffix.starts_with(tool::name_char) && !next_is_qualified(suffix))
+                .then_some(name.len())
+        })
+        .max()
+    {
+        return Some(raw.split_at(end));
+    }
     let end = raw.find(|c| !tool::name_char(c)).unwrap_or(raw.len());
     let (name, suffix) = raw.split_at(end);
     (!name.is_empty() && !next_is_qualified(suffix)).then_some((name, suffix))
@@ -47,7 +60,7 @@ fn parse_leading(line: &str, known: &HashSet<&str>) -> ParsedLine {
     let mut seen = HashSet::new();
     let mut all = false;
     let mut rest = line;
-    while let Some((name, suffix)) = rest.strip_prefix('@').and_then(mention) {
+    while let Some((name, suffix)) = rest.strip_prefix('@').and_then(|raw| mention(raw, known)) {
         if name == "all" {
             all = true;
         } else if known.contains(name) {
@@ -87,14 +100,20 @@ fn next_is_qualified(after: &str) -> bool {
     }
 }
 
+/// Whether the `@` at `at` opens a mention rather than sitting inside a
+/// path, address or identifier.
+fn opens_mention(line: &str, at: usize) -> bool {
+    !line[..at].ends_with(|c| tool::name_char(c) || matches!(c, '@' | '.' | '/'))
+}
+
 fn parse_inline(line: &str, known: &HashSet<&str>) -> ParsedLine {
     let mut roles = Vec::new();
     let mut seen = HashSet::new();
     for (at, _) in line.match_indices('@') {
-        if line[..at].ends_with(|c| tool::name_char(c) || matches!(c, '@' | '.' | '/')) {
+        if !opens_mention(line, at) {
             continue;
         }
-        let Some((name, _)) = mention(&line[at + 1..]) else {
+        let Some((name, _)) = mention(&line[at + 1..], known) else {
             continue;
         };
         if name == "all" {
@@ -114,6 +133,14 @@ fn parse_inline(line: &str, known: &HashSet<&str>) -> ParsedLine {
         audience: Audience::Roles(roles),
         body: line.to_string(),
     }
+}
+
+/// Whether `line` has an unescaped `@` that may name a role.
+pub fn has_mention_candidate(line: &str) -> bool {
+    line.match_indices('@').any(|(at, _)| {
+        opens_mention(line, at)
+            && line[at + 1..].starts_with(|c: char| tool::name_char(c) || !c.is_ascii())
+    })
 }
 
 /// Parse `@mention` addressing from `line` against `known` live roles and presets.

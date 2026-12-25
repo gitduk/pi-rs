@@ -131,6 +131,7 @@ impl Ui {
             servers: Some(&servers),
             prompt_blocks: &self.prompt_blocks,
             agents: &self.agents,
+            active_roles: &self.active_roles,
         });
         // Bottom-up: the best match belongs right above the input.
         Assistance::new(

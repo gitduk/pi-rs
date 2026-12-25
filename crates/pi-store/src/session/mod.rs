@@ -204,8 +204,10 @@ const TRANSCRIPT: &str = file::FILE;
 const LOCK: &str = ".lock";
 const BACKGROUND: &str = "background.json";
 const HISTORY: &str = "history";
-const TEAM: &str = "team-v2.json";
-const TEAM_LOCK: &str = ".team-v2.lock";
+// Repository team files and writer lock under `.teams/team-<hash>/`.
+const TEAM_ROSTER: &str = "roster.json";
+const TEAM_FEED: &str = "feed.jsonl";
+const TEAM_LOCK: &str = ".team.lock";
 
 /// One session held by this process; the system lets go if pi dies.
 pub struct Claim {
@@ -320,8 +322,12 @@ impl Store {
         self.root.join(".teams").join(self.team_id(workspace))
     }
 
-    pub fn team_path(&self, workspace: &Path) -> PathBuf {
-        self.team_dir(workspace).join(TEAM)
+    pub fn team_roster_path(&self, workspace: &Path) -> PathBuf {
+        self.team_dir(workspace).join(TEAM_ROSTER)
+    }
+
+    pub fn team_feed_path(&self, workspace: &Path) -> PathBuf {
+        self.team_dir(workspace).join(TEAM_FEED)
     }
 
     /// Session buckets can share a sanitized name. A team has a single
@@ -329,7 +335,7 @@ impl Store {
     pub fn team_id(&self, workspace: &Path) -> String {
         use sha2::{Digest, Sha256};
         let digest = Sha256::digest(workspace.as_os_str().as_encoded_bytes());
-        format!("team-v2-{digest:x}")
+        format!("team-{digest:x}")
     }
 
     /// Hold this repository's team for this process. `None` when another pi
@@ -769,11 +775,21 @@ mod tests {
             store.claim_team(ws).unwrap().is_some(),
             "let go, taken again"
         );
-        assert_eq!(store.team_path(ws), store.team_dir(ws).join("team-v2.json"));
+        assert_eq!(
+            store.team_roster_path(ws),
+            store.team_dir(ws).join("roster.json")
+        );
+        assert_eq!(
+            store.team_feed_path(ws),
+            store.team_dir(ws).join("feed.jsonl")
+        );
         let other = std::path::Path::new("/a-b");
         let nested = std::path::Path::new("/a/b");
         assert_eq!(store.dir_of(other), store.dir_of(nested));
-        assert_ne!(store.team_path(other), store.team_path(nested));
+        assert_ne!(
+            store.team_roster_path(other),
+            store.team_roster_path(nested)
+        );
     }
 
     #[test]

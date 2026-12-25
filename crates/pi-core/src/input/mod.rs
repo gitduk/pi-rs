@@ -198,10 +198,7 @@ fn expanded(skill: &Skill, args: &str, again: bool) -> Result<agent::session::Pr
             let why = refused(&skill.name, anyhow::anyhow!("{}: {e}", skill.dir.display()));
             format!("cannot run {} — {why}", skill.name)
         })?;
-        let delivered = skills::delivery(skill, &text).map_err(|why| {
-            let why = refused(&skill.name, anyhow::anyhow!(why));
-            format!("cannot run {} — {why}", skill.name)
-        })?;
+        let delivered = skills::delivery(skill, &text);
         format!(
             "Run the `{}` skill. Its instructions follow.\n\n{delivered}",
             skill.name

@@ -245,6 +245,21 @@ pub fn missing_role_tools(registry: &tool::Registry, names: &[String]) -> Option
         .then(|| format!("role tool skipped — {}: no such tool", missing.join(", ")))
 }
 
+/// Lines the shelf's discovery reports: skills it could not offer, and skills
+/// long enough to warn about at startup.
+pub(super) fn shelf_notes(found: &skills::Found) -> impl Iterator<Item = String> + '_ {
+    found
+        .problems
+        .iter()
+        .map(|p| format!("skill skipped — {p}"))
+        .chain(
+            found
+                .warnings
+                .iter()
+                .map(|w| format!("skill too long — {w}")),
+        )
+}
+
 /// Fails whole or not at all. A half-applied config is worse than a stale one,
 /// which is why a reload computes all of this before touching anything.
 ///
@@ -292,12 +307,7 @@ pub fn resolve(
     let (found, shelf_seen) = shelf.as_ref().map(|s| s.now()).unwrap_or_default();
     // A skill that silently fails to appear is one the user goes looking
     // for in the wrong place.
-    notes.extend(
-        found
-            .problems
-            .iter()
-            .map(|p| format!("skill skipped — {p}")),
-    );
+    notes.extend(shelf_notes(&found));
     // Named on the banner the way a project's own scripts are.
     let mut project_skill_names = Vec::new();
     if let Some(dir) = &project_skills {

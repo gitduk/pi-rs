@@ -274,18 +274,22 @@ impl agent::seams::Input for Input {
         let calls = self.messages.as_ref()?;
         let queue = self.queue.as_ref()?;
         loop {
+            // Stop takes the same lock before closing admission to this run.
+            let mut pending = queue.lock();
             let Queued {
                 input,
                 request,
                 note,
                 ..
-            } = queue.pop_joining(&calls.parent)?;
+            } = pending.pop_joining(&calls.parent)?;
             let Pending::Prompt(admitted) = input else {
                 unreachable!("a host operation forms a boundary")
             };
             let linked = admitted.message().id().clone();
             // Refused: the input left the queue elsewhere, answered or stopped.
-            let Ok((prompt, responder)) = admitted.join(&calls.parent) else {
+            let joined = admitted.join(&calls.parent);
+            drop(pending);
+            let Ok((prompt, responder)) = joined else {
                 super::tell_operation(
                     &self.executions,
                     request,

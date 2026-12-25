@@ -7,6 +7,38 @@ session store or the tool script protocol changed shape.
 
 Releases before 3.0.0 are recorded in the commit history, not here.
 
+## Unreleased
+
+### Breaking
+
+- **Team storage switched to split files under `team-<hash>/`.** pi now stores
+  the roster, primary session and read cursors in `roster.json` (with
+  `roster.json.bak`) and the timeline in append-only `feed.jsonl`, locked by
+  `.team.lock`. Previous `team-v2.json` files are left untouched and are not
+  imported.
+
+### Changed
+
+- A skill whose instructions exceed one tool result (30,000 bytes) is no longer
+  skipped at startup or refused when loaded. Startup still lists it and warns
+  `skill too long — …`; loading returns the full instructions, spilling past one
+  result the way any large output does.
+- Mentioning an awake teammate with a bare `@role` wakes it to read the
+  team feed since its last turn and carry on its work, like addressing
+  someone in a group chat — only when it has unread team messages; with
+  nothing unread the mention does nothing. A sleeping role is still just
+  summoned.
+
+### Fixed
+
+- Closing the primary team session keeps unrelated chats private. Rewinding
+  one recipient's history leaves other copies of a broadcast intact. Stopping
+  a session can no longer lose track of a queued team message during delivery.
+- Repeating `--role` reopens the existing member. A failed role save keeps
+  the previous role and preset. Worktrees reject conflicting role requests.
+- Mentions recognize Chinese and dotted role names. `/session stop` offers
+  open roles and `all`. External messages explain where replies appear.
+
 ## 3.3.1 - 2026-12-23
 
 ### Breaking

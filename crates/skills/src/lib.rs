@@ -8,7 +8,7 @@ use serde::Deserialize;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
-use tool::limit::{MAX_BYTES, over_limit};
+use tool::limit::{MAX_BYTES, MAX_TEXT, over_limit};
 use tool::stamp::{Stamp, Stamped};
 
 // One line in the tool catalog: past this, the description costs more than
@@ -66,7 +66,7 @@ impl Skill {
     /// Load the complete instructions and count the delivery.
     ///
     /// # Errors
-    /// Returns an error if the instructions cannot be read or delivered whole.
+    /// Returns an error if the instructions cannot be read.
     pub async fn instructions(&self) -> Result<String, tool::ToolError> {
         let text = self.read_instructions().await?;
         self.record_delivery(text.len()).await;
@@ -76,7 +76,7 @@ impl Skill {
     /// Prepare complete instructions without counting a delivery.
     ///
     /// # Errors
-    /// Returns an error if the instructions cannot be read or delivered whole.
+    /// Returns an error if the instructions cannot be read.
     pub async fn read_instructions(&self) -> Result<String, tool::ToolError> {
         let skill = self.clone();
         tokio::task::spawn_blocking(move || skill.compose_instructions())
@@ -115,7 +115,7 @@ impl Skill {
                 &text
             }
         };
-        load::compose_fit(self, raw).map_err(tool::ToolError::Invalid)
+        Ok(load::compose(self, raw))
     }
 }
 
@@ -154,7 +154,8 @@ pub fn body(text: &str) -> &str {
 
 // What a skill directory turned out to be.
 enum Read {
-    Skill(Box<Skill>),
+    // A usable skill, warned about when its delivery exceeds one result.
+    Skill(Box<Skill>, Option<String>),
     // Present but unusable, and worth saying so: a skill that silently fails
     // to appear is one the user goes looking for in the wrong place.
     Problem(String),
@@ -209,17 +210,17 @@ fn read_one(dir: &Path) -> Read {
         builtin: None,
         builtin_files: Vec::new(),
     };
-    if let Err(why) = load::compose_fit(&skill, &text) {
-        return Read::Problem(why);
-    }
-    Read::Skill(Box::new(skill))
+    let len = load::composed_len(&skill, &text);
+    let warning = (len > MAX_TEXT).then(|| load::over_delivery(&skill.name, len));
+    Read::Skill(Box::new(skill), warning)
 }
 
-/// Skills, and what could not be read.
+/// Skills, what could not be read, and skills worth warning about.
 #[derive(Debug, Default)]
 pub struct Found {
     pub skills: Vec<Skill>,
     pub problems: Vec<String>,
+    pub warnings: Vec<String>,
 }
 
 // How far below the skills directory a skill may sit — collections group by
@@ -269,7 +270,7 @@ impl Shelf {
     /// Load named instructions in order from the current catalog, including their sources.
     ///
     /// # Errors
-    /// Returns an error if any name is missing, unreadable, or too large for one result.
+    /// Returns an error if any name is missing or unreadable.
     pub async fn preload(&self, names: &[String]) -> Result<Vec<String>, tool::ToolError> {
         let (found, _) = self.now();
         let selected = names
@@ -366,7 +367,7 @@ fn walk(dir: &Path, depth: usize, found: &mut Found) {
     match read_one(dir) {
         // A skill's own subdirectories are its scripts and references, not more
         // skills; descending into them would find its own fragments.
-        Read::Skill(skill) => {
+        Read::Skill(skill, warning) => {
             if let Some(first) = found.skills.iter().find(|s| s.name == skill.name) {
                 found.problems.push(format!(
                     "{}: `{}` is already defined by {}",
@@ -375,6 +376,7 @@ fn walk(dir: &Path, depth: usize, found: &mut Found) {
                     first.dir.display()
                 ));
             } else {
+                found.warnings.extend(warning);
                 found.skills.push(*skill);
             }
             return;

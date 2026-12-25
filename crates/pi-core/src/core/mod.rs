@@ -232,12 +232,7 @@ impl Core {
                 &mut notes,
             ));
             fresh.shelf_seen = seen;
-            said.extend(
-                found
-                    .problems
-                    .iter()
-                    .map(|p| format!("skill skipped — {p}")),
-            );
+            said.extend(resolve::shelf_notes(&found));
             said.extend(notes);
             session.keep(std::sync::Arc::new(fresh));
             moved = true;
@@ -381,6 +376,9 @@ impl Core {
             })
             .collect();
         let mut flags = self.pinned.args();
+        if !self.team.members().is_empty() && !self.team_store.read_only() {
+            flags.push("--restore-team".into());
+        }
         // The chat in front is where the person was typing, not what they come
         // back to: the team belongs to the repository, so the first session is
         // the one the next pi opens on.
@@ -645,6 +643,11 @@ impl Core {
 
     fn worktree_session_step(&mut self, names: &[&str]) -> Step {
         let origin = self.session().root().to_path_buf();
+        if names.iter().any(|name| name.starts_with('@'))
+            && let Err(why) = self.ensure_team()
+        {
+            return Step::Notice(why);
+        }
         if names.is_empty() {
             let generated = match worktree::next_name(&origin) {
                 Ok(name) => name,
@@ -664,6 +667,7 @@ impl Core {
         let mut notes = Vec::new();
         let mut unsaved = None;
         let mut any_opened = false;
+        let caller = self.session().token();
         let mut results = Vec::with_capacity(names.len());
         for (i, raw) in names.iter().enumerate() {
             let outcome = parse_worktree_target(raw)
@@ -672,7 +676,8 @@ impl Core {
                 Ok(mut res) => {
                     any_opened |= res.opened;
                     let saved = if raw.starts_with('@') {
-                        match self.join_member(self.sessions.front()) {
+                        match self.join_member_from(self.sessions.front(), self.position_of(caller))
+                        {
                             Ok(saved) => saved,
                             Err(why) => return step_with_swap(any_opened, why),
                         }
@@ -801,8 +806,15 @@ impl Core {
         let role = (!role.is_empty()).then(|| role.to_string());
         let id = self.session().id().to_string();
         let had = self.session().role();
-        if let Err(why) = self.team_store.ensure_writable() {
-            return Step::Notice(why);
+        if role.is_some() {
+            if let Err(why) = self.ensure_team() {
+                return Step::Notice(why);
+            }
+        } else {
+            self.load_team_for_member();
+            if let Err(why) = self.team_store.ensure_writable() {
+                return Step::Notice(why);
+            }
         }
         if let Some(name) = &role {
             if self.local_role(name, Some(&id)).is_some() {
@@ -816,34 +828,29 @@ impl Core {
             Some(role) => format!("{id} is now “{role}”"),
             None => format!("{id} plays no role again"),
         }];
-        if role != had {
-            if !self.session().queue().is_empty() {
-                return Step::Notice("wait for pending inputs before changing role".into());
+        if role == had {
+            if let Err(why) = self.join_member(self.sessions.front()) {
+                return Step::Notice(why);
             }
-            self.grant_role(role.clone());
-            let note = match &role {
-                Some(name) => {
-                    format!("This session's id is {id} and its team role is now @{name}.")
-                }
-                None => format!("This session's team role was cleared (session {id})."),
-            };
-            self.session_mut().push_note(&note);
-            said.extend(self.apply_role());
+            return Step::Notice(notice(said));
         }
-        if role.is_some() {
-            match self.join_member(self.sessions.front()) {
-                Ok(true) => return Step::Notice(notice(said)),
-                Ok(false) => {}
-                Err(why) => said.push(why),
-            }
+        if !self.session().queue().is_empty() {
+            return Step::Notice("wait for pending inputs before changing role".into());
+        }
+        let note = match &role {
+            Some(name) => format!("This session's id is {id} and its team role is now @{name}."),
+            None => format!("This session's team role was cleared (session {id})."),
+        };
+        if let Err(why) = self.save_role_change(role.clone(), &note) {
+            return Step::Notice(why);
+        }
+        said.extend(self.apply_role());
+        if let Some(role) = role {
+            let member = team::TeamMember::of(self.session(), role);
+            self.publish_member(member);
         } else if self.team.contains(&id) {
-            self.session_mut().set_team(None);
             self.sync_service_teammates();
             self.team_event(team::Event::Leave(id));
-        }
-        // A resume reads the role off the file, so it has to land now.
-        if let Err(e) = self.save() {
-            said.push(not_saved(&e));
         }
         Step::Notice(notice(said))
     }
@@ -1800,6 +1807,75 @@ output_per_mtok = 5.0
     }
 
     #[test]
+    fn a_bare_mention_wakes_an_awake_role_to_read_the_feed() {
+        let repo = super::worktree::test_repo();
+        let root = repo.path().canonicalize().unwrap();
+        preset(
+            &root,
+            "coder",
+            "---\ndescription: Code author\n---\nWrite code.\n",
+        );
+
+        let mut core = a_repl(&root, std::sync::Arc::new(Recording::default()), "model-a");
+        let _ = core.reload();
+
+        // Not awake yet: the mention brings the role in and starts no turn.
+        let Step::Notice(_) = core.dispatch(Intent::Prompt("@coder".into())) else {
+            panic!("expected a summon notice");
+        };
+        let coder = core
+            .team
+            .members()
+            .iter()
+            .find(|m| m.role == "coder")
+            .unwrap()
+            .session
+            .clone();
+        assert!(core.take_ready_inputs().is_empty());
+
+        // With nothing unread, a bare mention does nothing at all.
+        let entries = core.team.entries().len();
+        let Step::Notice(said) = core.dispatch(Intent::Prompt("@coder".into())) else {
+            panic!("expected nothing to say");
+        };
+        assert!(said.is_empty(), "{said}");
+        assert_eq!(core.team.entries().len(), entries);
+        assert!(core.take_ready_inputs().is_empty());
+
+        core.team.push(
+            super::team::TeamSender::User,
+            None,
+            super::team::TeamKind::Message,
+            "carry on with the login work".into(),
+            None,
+        );
+        let Step::Notice(said) = core.dispatch(Intent::Prompt("@coder".into())) else {
+            panic!("expected nothing to say");
+        };
+        assert!(said.is_empty(), "{said}");
+        let last = core.team.entries().last().unwrap();
+        assert_eq!(last.target.as_deref(), Some("@coder"));
+        assert_eq!(last.text, "@coder");
+
+        let ready = core.take_ready_inputs();
+        assert_eq!(ready.len(), 1);
+        let crate::execution::queue::Pending::Prompt(admitted) =
+            ready.into_iter().next().unwrap().input
+        else {
+            panic!("prompt");
+        };
+        let limit = crate::core::team::UNREAD_LIMIT_BYTES;
+        assert!(core.team.unread_page(&coder, None, limit).is_some());
+        let (prompt, _owner) = admitted.start().unwrap();
+        assert!(
+            prompt.text.contains("carry on with the login work"),
+            "{}",
+            prompt.text
+        );
+        assert!(core.team.unread_page(&coder, None, limit).is_none());
+    }
+
+    #[test]
     fn the_team_belongs_to_the_workspace_whichever_session_opens_it() {
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path().canonicalize().unwrap();
@@ -1822,7 +1898,7 @@ output_per_mtok = 5.0
         let mut second = a_repl(&root, transport.clone(), "model-a");
         second.load_team();
         assert_eq!(second.team.entries().len(), 1, "one feed per repository");
-        assert_eq!(first.team_path(), second.team_path());
+        assert_eq!(first.team_roster_path(), second.team_roster_path());
 
         let mut elsewhere = a_repl(&other, transport, "model-a");
         elsewhere.load_team();
@@ -1830,7 +1906,7 @@ output_per_mtok = 5.0
             elsewhere.team.entries().is_empty(),
             "another checkout's sessions are not this team"
         );
-        assert_ne!(first.team_path(), elsewhere.team_path());
+        assert_ne!(first.team_roster_path(), elsewhere.team_roster_path());
     }
 
     // One team has one writer: the pi that does not hold it leaves it, and
@@ -1858,7 +1934,7 @@ output_per_mtok = 5.0
         };
         assert!(said.contains("left as it is"), "{said}");
         assert_eq!(second.team.entries().len(), 1, "the held team is untouched");
-        assert!(second.team_path().exists());
+        assert!(second.team_roster_path().exists());
         assert_ne!(second.session().id(), was, "a fresh session all the same");
         first.team.push(
             super::team::TeamSender::User,
@@ -1872,7 +1948,7 @@ output_per_mtok = 5.0
         assert!(second.save_team().is_err());
         assert!(second.team.unsaved().is_some());
         assert_eq!(
-            super::team::Team::load(&second.team_path())
+            super::team::Team::load(&second.team_roster_path(), &second.team_feed_path())
                 .unwrap()
                 .entries()
                 .len(),
@@ -1894,14 +1970,18 @@ output_per_mtok = 5.0
             None,
         );
         first.save_team().unwrap();
-        assert!(first.team_path().exists());
+        assert!(first.team_roster_path().exists());
+        assert!(first.team_feed_path().exists());
 
         first.builtin(Builtin::New);
         assert!(
             first.team.entries().is_empty() && first.team.members().is_empty(),
             "the feed and roster start empty"
         );
-        assert!(!first.team_path().exists(), "no team file left to reload");
+        assert!(
+            !first.team_roster_path().exists() && !first.team_feed_path().exists(),
+            "no team files left to reload"
+        );
 
         let mut second = a_repl(&root, transport, "model-a");
         second.load_team();
@@ -1927,7 +2007,8 @@ output_per_mtok = 5.0
         let store = pi_store::session::Store::new(root.join("state"));
         let main = super::worktree::main_root(&worktree);
         assert_eq!(main, root);
-        assert_eq!(store.team_path(&main), store.team_path(&root));
+        assert_eq!(store.team_roster_path(&main), store.team_roster_path(&root));
+        assert_eq!(store.team_feed_path(&main), store.team_feed_path(&root));
         assert_eq!(store.team_id(&main), store.team_id(&root));
     }
 

@@ -404,7 +404,7 @@ impl<'a> EventEnvelope<'a> {
             )
         } else if self.is_user_tell() {
             format!(
-                "Direct instruction from the user ({}, source session: `{}`, event: `{}`{reply}). Answer in the team: your closing text is what the team reads next.",
+                "Direct instruction from the user ({}, source session: `{}`, event: `{}`{reply}). Reply in this session. Your answer is not automatically shared with the team.",
                 self.reason, self.source, self.event,
             )
         } else if self.is_peer() && self.no_reply() {
@@ -416,7 +416,7 @@ impl<'a> EventEnvelope<'a> {
             )
         } else if self.is_peer() {
             format!(
-                "Message {} (source: `{}`, event: `{}`{reply}). Answer in the team: your closing text is what the team reads next.",
+                "Message {} (source: `{}`, event: `{}`{reply}). Reply in this session. Your answer is not automatically shared with the team.",
                 self.reason, self.source, self.event,
             )
         } else {

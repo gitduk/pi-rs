@@ -188,8 +188,11 @@ impl Core {
             retry,
         )?;
         if let Some(scope) = scope {
-            self.team
-                .started(request.id, self.sessions[at].id(), scope.role);
+            self.team_event(crate::core::team::Event::TurnStarted {
+                request: request.id,
+                session: self.sessions[at].id().to_owned(),
+                role: scope.role,
+            });
         }
         let message = opened.run.message();
         entries.extend(opened.entries);

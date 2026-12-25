@@ -94,6 +94,9 @@ pub struct Args {
     /// nothing was filed there); repeated, in the order they were open.
     #[arg(long, value_name = "ID=ROOT", hide = true)]
     pub session: Vec<String>,
+    /// Preserve an active team across a process restart.
+    #[arg(long, hide = true)]
+    pub restore_team: bool,
 }
 
 /// One `--session` value.

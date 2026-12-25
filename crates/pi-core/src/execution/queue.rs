@@ -29,6 +29,25 @@ pub struct PendingQueue {
 }
 
 impl PendingQueue {
+    /// Reserve the next input the run owning `parent` takes instead of starting another.
+    pub fn pop_joining(&mut self, parent: &message::RequestId) -> Option<Queued> {
+        self.pop(|input| input.joins(parent))
+    }
+
+    fn pop(&mut self, ready: impl Fn(&super::messages::AdmittedInput) -> bool) -> Option<Queued> {
+        // Concurrent producers can enqueue in a different order from admission.
+        // The ticket decides readiness; a host operation still forms a boundary.
+        let at = self
+            .entries
+            .iter()
+            .map_while(|queued| match &queued.input {
+                Pending::Prompt(input) => Some(input),
+                Pending::Intent(_) => None,
+            })
+            .position(ready)?;
+        self.entries.remove(at)
+    }
+
     pub fn iter(&self) -> impl Iterator<Item = &Queued> {
         self.entries.iter()
     }
@@ -93,24 +112,7 @@ impl Queue {
 
     /// Reserve the next admitted model input without crossing a queued host operation.
     pub fn pop_ready(&self) -> Option<Queued> {
-        self.pop(|input| input.is_next())
-    }
-
-    /// Reserve the next input the run owning `parent` takes instead of starting another.
-    pub fn pop_joining(&self, parent: &message::RequestId) -> Option<Queued> {
-        self.pop(|input| input.joins(parent))
-    }
-
-    fn pop(&self, ready: impl Fn(&super::messages::AdmittedInput) -> bool) -> Option<Queued> {
-        let mut queue = self.lock();
-        // Concurrent producers can enqueue in a different order from admission.
-        // The ticket decides readiness; a host operation still forms a boundary.
-        let at = queue
-            .entries
-            .iter()
-            .take_while(|queued| matches!(queued.input, Pending::Prompt(_)))
-            .position(|queued| matches!(&queued.input, Pending::Prompt(input) if ready(input)))?;
-        queue.entries.remove(at)
+        self.lock().pop(|input| input.is_next())
     }
 
     pub fn has_host_operation(&self) -> bool {

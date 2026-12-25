@@ -19,6 +19,7 @@ pub enum Values {
     Worktrees,
     /// A team role: an agent preset's name, plain or after `@`.
     Roles,
+    StopScope,
     Editable,
     Said,
     Servers,
@@ -42,6 +43,7 @@ impl Parameter {
             | Values::Sessions
             | Values::Worktrees
             | Values::Roles
+            | Values::StopScope
             | Values::Editable
             | Values::Said
             | Values::Servers
@@ -146,6 +148,7 @@ pub struct Sources<'a> {
     pub prompt_blocks: &'a [Choice],
     /// Agent presets a role can name.
     pub agents: &'a [Choice],
+    pub active_roles: &'a [Choice],
 }
 
 enum Target {
@@ -340,6 +343,31 @@ fn values(
 ) -> Vec<Candidate> {
     match source {
         Values::Text | Values::Directory => Vec::new(),
+        Values::StopScope => {
+            let mut candidates = Vec::new();
+            if "all".starts_with(typed) && typed != "all" {
+                candidates.push(Candidate::argument(head, "all", "all", ""));
+            }
+            if let Some(prefix) = typed.strip_prefix('@').or(typed.is_empty().then_some("")) {
+                candidates.extend(
+                    sources
+                        .active_roles
+                        .iter()
+                        .filter(|role| role.name.starts_with(prefix) && role.name != prefix)
+                        .map(|role| {
+                            let show = format!("@{}", role.name);
+                            let line = format!("{head}{show}");
+                            Candidate {
+                                show,
+                                line,
+                                help: role.note.clone(),
+                                more: false,
+                            }
+                        }),
+                );
+            }
+            candidates
+        }
         Values::Fixed(names) => {
             let choices: Vec<_> = names()
                 .into_iter()

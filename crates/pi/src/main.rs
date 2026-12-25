@@ -519,15 +519,13 @@ async fn interactive(start: Start, updated_from: Option<String>) -> Result<Ended
     core.enable_background(drivers.background());
     core.enable_services(services);
     core.enable_team_bridge();
-    // The team belongs to the repository, so every kept run reads it back,
-    // whichever checkout or session it happened to open on.
-    if keeps {
+    core.reopen(&args.sessions());
+    if args.restore_team {
         core.load_team();
     }
     if args.role.is_some() {
         core.join_initial_role().map_err(anyhow::Error::msg)?;
     }
-    core.reopen(&args.sessions());
     core.revive_commands();
     // The brief already carries the role's preset; its model is the one thing
     // only a live connection can take up.
