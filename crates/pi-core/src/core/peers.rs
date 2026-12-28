@@ -147,9 +147,8 @@ impl Tool for Peers {
     fn description(&self) -> &str {
         "List teammates in the current pi team and other standalone pi instances \
          running on this machine.\n\n\
-         Within this team, address teammates by `@role` (e.g. `@coder`) in the \
-         team feed — `@role` never crosses between separate pi teams, and this \
-         run has no private line to another one."
+         Use handoff when available to assign a follow-up to an open local teammate. \
+         Writing @role in a reply only shares text. Other pi instances cannot receive handoffs."
     }
 
     fn schema(&self) -> Value {

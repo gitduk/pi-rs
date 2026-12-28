@@ -18,7 +18,7 @@ enum Scope {
 struct Stopped {
     runs: usize,
     queued: Vec<Request>,
-    director: bool,
+    handoffs: bool,
 }
 
 impl Core {
@@ -28,17 +28,17 @@ impl Core {
         let targets = match scope {
             Scope::Run { at, .. } | Scope::Session(at) => at..at + 1,
             Scope::All | Scope::Reset | Scope::Shutdown => {
-                effects.extend(self.team.apply(Event::Pause));
+                stopped.handoffs = self.team.schedule.pause();
                 0..self.sessions.len()
             }
         };
         let unsend = matches!(scope, Scope::Run { unsend: true, .. });
         for at in targets {
-            let tracked = self.team.run_for(self.sessions[at].id());
+            let tracked = self.team.schedule.run_for(self.sessions[at].id());
             if matches!(scope, Scope::Run { .. } | Scope::Session(_))
                 && (tracked.is_some() || self.team_participant(at))
             {
-                effects.extend(self.team.apply(Event::Pause));
+                stopped.handoffs = self.team.schedule.pause();
             }
 
             // Reset replaces the selected session and releases the other
@@ -62,9 +62,15 @@ impl Core {
             }
         }
         if scope != Scope::Reset {
+            if stopped.handoffs {
+                effects.extend(
+                    self.team
+                        .apply(Event::System("pending handoffs cancelled".into())),
+                );
+            }
             effects.extend(self.team.apply(Event::RemoveWithdrawn));
         }
-        stopped.director = self.execute_team_effects(effects);
+        self.execute_team_effects(effects);
         if scope != Scope::Shutdown
             && let Some(table) = &self.executions
         {
@@ -95,7 +101,7 @@ impl Core {
         } else {
             Scope::Session(at)
         });
-        stopped.runs != 0 || stopped.director || !stopped.queued.is_empty()
+        stopped.runs != 0 || stopped.handoffs || !stopped.queued.is_empty()
     }
 
     pub(super) fn cancel_for_reset(&mut self) {
@@ -137,8 +143,8 @@ impl Core {
                 stopped.queued.len()
             ));
         }
-        if stopped.director {
-            notes.push("cancelled pending director decision".into());
+        if stopped.handoffs {
+            notes.push("cancelled pending handoffs".into());
         }
         if notes.is_empty() {
             notes.push("nothing running or queued".into());

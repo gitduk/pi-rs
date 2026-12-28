@@ -70,7 +70,7 @@ impl Core {
     }
 
     fn parse_mentions(&self, line: &str) -> ParsedLine {
-        if !line.contains('@') {
+        if line.starts_with(char::is_whitespace) || !line.contains('@') {
             return ParsedLine::Default;
         }
         let known = self.known_roles();
@@ -80,9 +80,7 @@ impl Core {
         // the store is unopened; a typo must not claim the team.
         if self.team_store.unopened()
             && (matches!(parsed, ParsedLine::UnknownLeading(_))
-                || matches!(parsed, ParsedLine::Default)
-                    && !line.starts_with(char::is_whitespace)
-                    && mentions::has_mention_candidate(line))
+                || matches!(parsed, ParsedLine::Default) && mentions::has_mention_candidate(line))
         {
             let saved = self.team_store.saved_roles(&self.team_roster_path());
             if !saved.is_empty() {
@@ -175,6 +173,9 @@ impl Core {
                 vec![target]
             }
             Audience::All => {
+                let no_members = || {
+                    Step::Notice("no teammates are active yet — mention e.g. @coder first".into())
+                };
                 let has_members = if self.team_store.unopened() {
                     !self
                         .team_store
@@ -184,9 +185,7 @@ impl Core {
                     self.sessions.iter().any(|s| self.team.contains(s.id()))
                 };
                 if !has_members {
-                    return Step::Notice(
-                        "no teammates are active yet — mention e.g. @coder first".into(),
-                    );
+                    return no_members();
                 }
                 if let Err(why) = self.enter_team() {
                     return Step::Notice(why);
@@ -198,32 +197,13 @@ impl Core {
                     .map(LocalTarget::existing)
                     .collect();
                 if targets.is_empty() {
-                    return Step::Notice(
-                        "no teammates are active yet — mention e.g. @coder first".into(),
-                    );
+                    return no_members();
                 }
                 targets
             }
             Audience::Roles(roles) => {
-                if !roles.is_empty() {
-                    let known = self.known_roles();
-                    let saved = if self.team_store.unopened() {
-                        self.team_store.saved_roles(&self.team_roster_path())
-                    } else {
-                        &[]
-                    };
-                    if let Some(missing) = roles.iter().find(|role| {
-                        self.team.member(role).is_none()
-                            && !known.iter().any(|k| k == *role)
-                            && !saved.iter().any(|s| s == *role)
-                    }) {
-                        return Step::Notice(format!(
-                            "no active session or agent preset named @{missing}"
-                        ));
-                    }
-                    if let Err(why) = self.enter_team() {
-                        return Step::Notice(why);
-                    }
+                if let Err(why) = self.enter_team() {
+                    return Step::Notice(why);
                 }
                 let mut targets: Vec<LocalTarget> = Vec::with_capacity(roles.len());
                 for role in roles {
@@ -271,14 +251,26 @@ impl Core {
             } else {
                 return Step::Notice("that session is outside this team".into());
             }
-        } else if let Some(role) = target
-            .strip_prefix('@')
-            .map(str::to_owned)
-            .or_else(|| self.known_roles().into_iter().find(|known| known == target))
-        {
-            Audience::Roles(vec![role])
         } else {
-            return self.external_tell_step(target, text);
+            // Unlike parsed mentions, an explicit tell target can be an unknown
+            // role. Resolve it before claiming the team or opening any sessions.
+            let role = target.strip_prefix('@').unwrap_or(target).to_owned();
+            if !self.known_roles().contains(&role) {
+                if !target.starts_with('@') {
+                    return self.external_tell_step(target, text);
+                }
+                if !self.team_store.unopened()
+                    || !self
+                        .team_store
+                        .saved_roles(&self.team_roster_path())
+                        .contains(&role)
+                {
+                    return Step::Notice(format!(
+                        "no active session or agent preset named @{role}"
+                    ));
+                }
+            }
+            Audience::Roles(vec![role])
         };
         self.route_step(audience, text.to_owned())
     }
@@ -308,9 +300,11 @@ impl Core {
     }
 
     pub(crate) fn team_participant(&self, at: usize) -> bool {
+        let session = &self.sessions[at];
         !self.team.members().is_empty()
             && !self.team_store.read_only()
-            && (self.team.contains(self.sessions[at].id()) || Some(at) == self.team_recipient())
+            && (self.team.contains(session.id())
+                || self.team.is_primary(session.id()) && session.role().is_none())
     }
 
     pub fn team_active(&self) -> bool {

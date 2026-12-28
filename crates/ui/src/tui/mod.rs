@@ -635,12 +635,10 @@ impl Tui {
         let mut stale_branches = false;
         let mut newly_asking: Vec<String> = Vec::new();
         let mut active_roles = Vec::new();
-        let team_active = self.core.team_active();
-        let team_primary = team_active.then(|| {
-            self.core.sessions[self.core.default_recipient()]
-                .id()
-                .to_owned()
-        });
+        let team_primary = self
+            .core
+            .team_active()
+            .then(|| self.core.default_recipient());
         let mut team_cost = 0.0f64;
         let mut team_count = 0usize;
         let entries: Vec<(Mark, String)> = self
@@ -651,9 +649,10 @@ impl Tui {
             .map(|(at, session)| {
                 let token = session.token();
                 let sid = session.id();
-                if team_active
-                    && (self.core.team.contains(sid) || team_primary.as_deref() == Some(sid))
-                {
+                let role = session.role();
+                let member =
+                    (team_primary.is_some() || role.is_some()) && self.core.team.contains(sid);
+                if team_primary.is_some_and(|primary| at == primary || member) {
                     team_cost += session.spent().cost;
                     team_count += 1;
                 }
@@ -668,8 +667,8 @@ impl Tui {
                 if waiting_changed {
                     services.set_waiting(sid, is_asking);
                 }
-                if let Some(role) = session.role() {
-                    let status = if !self.core.team.contains(sid) {
+                if let Some(role) = &role {
+                    let status = if !member {
                         "detached"
                     } else if is_asking {
                         "asking"
@@ -679,7 +678,7 @@ impl Tui {
                         "idle"
                     };
                     active_roles.push(Choice {
-                        name: role,
+                        name: role.clone(),
                         note: status.to_string(),
                     });
                 }
@@ -726,10 +725,7 @@ impl Tui {
                 };
                 // The role first: with the same checkout open in several sessions,
                 // what each one is for tells them apart better than a branch.
-                let base = match session.role() {
-                    Some(role) => role,
-                    None => branch.unwrap_or_else(|| session_name(session)),
-                };
+                let base = role.or(branch).unwrap_or_else(|| session_name(session));
                 if at != current && is_asking && self.alerted_asking.insert(token) {
                     newly_asking.push(base.clone());
                 }
@@ -772,7 +768,7 @@ impl Tui {
                 .collect()
         };
         self.ui.active_roles = active_roles;
-        self.ui.team_cost = (team_active && team_count > 1).then_some(team_cost);
+        self.ui.team_cost = (team_count > 1).then_some(team_cost);
         if !newly_asking.is_empty() {
             let verb = if newly_asking.len() == 1 { "is" } else { "are" };
             self.notice(format!(

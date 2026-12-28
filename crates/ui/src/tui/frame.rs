@@ -67,11 +67,15 @@ impl Ui {
             .take_if(|at| at.elapsed() >= super::FLASH)
             .is_some();
         self.sync_live_rows(view, row_holds, now, copied_expired);
-        let parked_team_live = std::mem::take(&mut self.team_live);
-        let restore_team_live = !parked_team_live.is_empty();
-        let (live, live_targets, tool_ids) =
-            self.live_block(view, row_holds, now, parked_team_live);
-        self.tool_rows = tool_ids;
+        // The team dock has no tools. Its rows map directly to live targets.
+        let (live, live_targets) = if self.team_live.is_empty() {
+            let (live, targets, ids) = self.live(view, row_holds, now);
+            self.tool_rows = ids;
+            (live, Some(targets))
+        } else {
+            self.tool_rows.clear();
+            (std::mem::take(&mut self.team_live), None)
+        };
 
         let hovered_command = self.pointer.and_then(|(_, row)| {
             self.command_at(row)
@@ -238,8 +242,10 @@ impl Ui {
                 (item, Target::Scrollback(idx, line))
             });
 
-        let live_stream = live.iter().enumerate().map(move |(i, s)| {
-            let target = live_targets[i];
+        let live_stream = live.iter().enumerate().map(|(i, s)| {
+            let target = live_targets
+                .as_ref()
+                .map_or(Target::Live(i), |targets| targets[i]);
             // In hand already, and the window takes it as it is.
             (
                 Piece::Live(screen::Ready {
@@ -262,7 +268,7 @@ impl Ui {
             under,
             usize::MAX,
         );
-        if restore_team_live {
+        if live_targets.is_none() {
             self.team_live = live;
         }
         let mut output_at = None;
@@ -433,9 +439,7 @@ impl Ui {
             self.redraw = true;
             return;
         }
-        let firefly = (regions.editor.height > 0 && regions.editor.width > 0)
-            .then(|| self.editor_firefly(view, regions.editor))
-            .flatten();
+        let firefly = self.editor_firefly(view, regions.editor);
         let redraw = self.screen.draw(area, |frame| {
             frame.render_widget(Rows(&rows), regions.history);
             for (area, line) in &stamps {
@@ -761,15 +765,13 @@ impl Ui {
             self.hovered_scrollback.map(|h| h.0),
         ];
         let prev = std::mem::replace(&mut view.surface.prev_live_rows, current);
-        let mut dirty = [0usize; 6];
-        let mut dirty_len = 0;
-        for idx in prev.into_iter().chain(current).flatten() {
-            if !dirty[..dirty_len].contains(&idx) {
-                dirty[dirty_len] = idx;
-                dirty_len += 1;
+        let frames = [prev, current];
+        let dirty = frames.as_flattened();
+        for (i, &entry) in dirty.iter().enumerate() {
+            let Some(idx) = entry else { continue };
+            if dirty[..i].contains(&entry) {
+                continue;
             }
-        }
-        for &idx in &dirty[..dirty_len] {
             let Some(row) = view.surface.scrollback.get_mut(idx) else {
                 continue;
             };
@@ -788,7 +790,7 @@ impl Ui {
         }
         if copied_expired {
             for (idx, row) in view.surface.scrollback.iter_mut().enumerate() {
-                if !dirty[..dirty_len].contains(&idx) {
+                if !dirty.contains(&Some(idx)) {
                     row.update_live(None, self.spinner, Vec::new(), None);
                 }
             }
@@ -914,23 +916,6 @@ impl Ui {
             spot: Spot::Row(idx, line),
             rows: (height + i) as isize,
         })
-    }
-
-    // The rows under the transcript: the team's own dock while it is up, else
-    // this view's calls and stream.
-    fn live_block(
-        &self,
-        view: &View,
-        row_holds: bool,
-        now: std::time::Instant,
-        team_live: Vec<Line<'static>>,
-    ) -> (Vec<Line<'static>>, Vec<Target>, Vec<Option<String>>) {
-        if team_live.is_empty() {
-            return self.live(view, row_holds, now);
-        }
-        let targets = (0..team_live.len()).map(Target::Live).collect();
-        let ids = vec![None; team_live.len()];
-        (team_live, targets, ids)
     }
 
     pub(super) fn live(

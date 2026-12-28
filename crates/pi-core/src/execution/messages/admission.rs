@@ -90,6 +90,7 @@ impl Messages {
         let original = table.requests[id.message()].request.clone();
         Ok(Admission::Accepted(AdmittedInput {
             delivery: None,
+            handoff_limits: None,
             prompt,
             ticket: PendingInput {
                 messages: self.clone(),
@@ -208,6 +209,7 @@ pub enum Admission {
 
 /// An admitted immutable model input, owned by its queue until execution starts.
 pub struct AdmittedInput {
+    pub(crate) handoff_limits: Option<Arc<crate::core::team::HandoffLimits>>,
     delivery: Option<Box<crate::core::team::Delivery>>,
     prompt: agent::session::Prompt,
     ticket: PendingInput,
@@ -219,7 +221,9 @@ impl AdmittedInput {
         !table.stopping
             && table.active.as_ref() == owner
             && table.waiting.front() == Some(self.ticket.original.id())
-            && (owner.is_none() || table.active_scope.as_ref() == self.team_scope())
+            && (owner.is_none()
+                || (self.handoff_limits.is_none()
+                    && table.active_scope.as_ref() == self.team_scope()))
     }
 
     pub fn is_next(&self) -> bool {
@@ -286,6 +290,15 @@ impl AdmittedInput {
         if owner.is_none() {
             table.active = Some(self.ticket.original.id().clone());
             table.active_scope = self.team_scope().cloned();
+        }
+        // A running turn may consume a newer user instruction. Calls already
+        // created by that turn must not inherit the new instruction.
+        if let Some(delivery) = &self.delivery
+            && table
+                .active_instruction
+                .is_none_or(|(generation, _)| generation != delivery.instruction)
+        {
+            table.active_instruction = Some((delivery.instruction, table.base + table.order.len()));
         }
         self.ticket.started = true;
         let responder = Responder {

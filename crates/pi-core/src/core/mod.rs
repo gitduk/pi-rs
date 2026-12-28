@@ -806,21 +806,19 @@ impl Core {
         let role = (!role.is_empty()).then(|| role.to_string());
         let id = self.session().id().to_string();
         let had = self.session().role();
-        if role.is_some() {
+        if let Some(name) = &role {
             if let Err(why) = self.ensure_team() {
+                return Step::Notice(why);
+            }
+            if self.local_role(name, Some(&id)).is_some() {
+                return Step::Notice(format!("another session already plays @{name}"));
+            }
+            if let Err(why) = self.check_team_role(self.sessions.front(), name) {
                 return Step::Notice(why);
             }
         } else {
             self.load_team_for_member();
             if let Err(why) = self.team_store.ensure_writable() {
-                return Step::Notice(why);
-            }
-        }
-        if let Some(name) = &role {
-            if self.local_role(name, Some(&id)).is_some() {
-                return Step::Notice(format!("another session already plays @{name}"));
-            }
-            if let Err(why) = self.check_team_role(self.sessions.front(), name) {
                 return Step::Notice(why);
             }
         }
@@ -856,12 +854,16 @@ impl Core {
     }
 }
 
-fn at_list(roles: &[String]) -> String {
-    roles
-        .iter()
-        .map(|role| format!("@{role}"))
-        .collect::<Vec<_>>()
-        .join(", ")
+fn at_list<'a>(roles: impl IntoIterator<Item = &'a String>) -> String {
+    let mut list = String::new();
+    for role in roles {
+        if !list.is_empty() {
+            list.push_str(", ");
+        }
+        list.push('@');
+        list.push_str(role);
+    }
+    list
 }
 
 // What the team reads of a turn: its last non-empty text block — the closing

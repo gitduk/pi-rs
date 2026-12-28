@@ -4,8 +4,17 @@ use ratatui::layout::Rect;
 use ratatui::style::{Color as RColor, Style as RStyle};
 
 use super::Ui;
-use super::view::{FireflySeg, View, Work};
+use super::view::{View, Work};
 use pi_store::theme::PaletteColor;
+
+#[derive(Clone, Copy)]
+pub(super) struct FireflySeg {
+    k: u64,
+    x0: f64,
+    x1: f64,
+    y0: f64,
+    y1: f64,
+}
 
 pub(super) struct EditorFirefly {
     halo: Vec<(u16, u16, RStyle)>,
@@ -87,18 +96,17 @@ fn firefly_pos(work: &Work, width: usize, height: usize) -> (f64, f64, f64) {
 
     let phase = t / SEG_SECS;
     let k = phase.floor() as u64;
-    let mut seg = work.firefly.get();
-    if !seg.init {
+    let previous = work.firefly.get();
+    let mut seg = previous.unwrap_or_else(|| {
         let start_x = lo + rand01(seed ^ 3) * (hi - lo);
-        seg = FireflySeg {
+        FireflySeg {
             k: 0,
             x0: start_x,
             x1: next_x(start_x, 1),
             y0: next_y(0),
             y1: next_y(1),
-            init: true,
-        };
-    }
+        }
+    });
     while seg.k < k {
         seg.k += 1;
         seg.x0 = seg.x1;
@@ -106,7 +114,9 @@ fn firefly_pos(work: &Work, width: usize, height: usize) -> (f64, f64, f64) {
         seg.y0 = seg.y1;
         seg.y1 = next_y(seg.k + 1);
     }
-    work.firefly.set(seg);
+    if previous.is_none_or(|old| old.k != seg.k) {
+        work.firefly.set(Some(seg));
+    }
 
     let u = phase.fract();
     let s = u * u * u * (u * (u * 6.0 - 15.0) + 10.0);

@@ -19,6 +19,14 @@ Releases before 3.0.0 are recorded in the commit history, not here.
 
 ### Changed
 
+- A team member can use `handoff` to give a follow-up to one open teammate
+  after a successful turn, even without a director. Independent work can
+  start while other members are busy. The director now chooses only between
+  proposed alternatives. If no choice is reliable, the feed asks you to assign
+  the task. A reply alone never starts another turn.
+
+- Long team chats keep the latest 500 entries in view and compact the log
+  in batches of 100 as older entries expire.
 - A skill whose instructions exceed one tool result (30,000 bytes) is no longer
   skipped at startup or refused when loaded. Startup still lists it and warns
   `skill too long — …`; loading returns the full instructions, spilling past one
@@ -34,6 +42,16 @@ Releases before 3.0.0 are recorded in the commit history, not here.
 
 ### Fixed
 
+- Reassigning team work blocks late handoffs from the previous instruction.
+  Automatic handoffs respect role permissions. When an automatic turn limit
+  is reached, the feed lists each task that still needs an owner.
+- Waiting for busy teammates no longer rereads the director's credentials
+  on every scheduling pass.
+- A role requesting a worktree reports Git errors and main checkout name
+  conflicts before it can start work in a shared checkout.
+- Interrupted team resets finish when the next writer opens the team.
+  A feed with a missing roster and no reset marker stays on disk and
+  reports an error so a new team cannot inherit its messages.
 - Closing the primary team session keeps unrelated chats private. Rewinding
   one recipient's history leaves other copies of a broadcast intact. Stopping
   a session can no longer lose track of a queued team message during delivery.

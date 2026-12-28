@@ -421,6 +421,13 @@ pub(crate) fn arm_with_team(
     offer_builtin(Arc::make_mut(&mut brief), Arc::new(subagent), &mut said);
     if executions.is_some() {
         let patch = Arc::make_mut(&mut brief);
+        if let Some(bridge) = &team {
+            offer_builtin(
+                patch,
+                Arc::new(super::team::HandoffTool::new(bridge.clone(), &resolved)),
+                &mut said,
+            );
+        }
         offer_coordination(
             patch,
             Arc::new(super::ask::AskUser::new(ask.clone()).with_team(team.clone())),
@@ -947,6 +954,18 @@ impl Session {
         &self.checkout.agent
     }
 
+    /// Mask credentials before sharing this session's text with the team.
+    pub(super) fn team_redactor(&self) -> impl Fn(&str) -> String + use<> {
+        let mut keys = self
+            .environment()
+            .config
+            .connection_keys(self.agent().spec())
+            .all;
+        keys.retain(|key| !key.is_empty());
+        let restorations = llm::mask::Restorations::default();
+        move |text| restorations.redact(text, &keys)
+    }
+
     /// What runs of this session report as they go.
     pub fn sender(&self) -> &Sender {
         &self.runner.events
@@ -1447,9 +1466,7 @@ impl Core {
         self.session().checkout.agent.meter.reset(spent);
         if was_primary {
             if self.session().role().is_none() {
-                let session = self.session().messages().session();
-                let workspace = self.session().root().to_owned();
-                self.team_event(super::team::Event::SetPrimary { session, workspace });
+                self.team_event(self.primary_event(self.sessions.front()));
             } else {
                 self.team_event(super::team::Event::ClearPrimary);
             }
@@ -1558,11 +1575,7 @@ impl Core {
         if self.team.contains(&id) {
             self.join_member(self.sessions.front())?;
         } else if self.is_active_primary(&id) {
-            let session = self.session().messages().session();
-            self.team_event(super::team::Event::SetPrimary {
-                session,
-                workspace: to,
-            });
+            self.team_event(self.primary_event(self.sessions.front()));
         }
         Ok(Step::Moved(crate::input::notice(said)))
     }
@@ -1735,6 +1748,11 @@ impl Core {
     ) -> Result<WorktreeOpened, String> {
         let tree = super::worktree::enter(origin, name)
             .map_err(|e| crate::input::refused("session", e))?;
+        if set_role && tree.main {
+            return Err(format!(
+                "cannot isolate @{name}: {name} names the main checkout"
+            ));
+        }
         let ws = tool::Workspace::new(&tree.path).map_err(|e| {
             crate::input::refused("session", anyhow::anyhow!("{}: {e}", tree.path.display()))
         })?;
@@ -1750,9 +1768,9 @@ impl Core {
             Ok(())
         };
         let already_here = ws.root() == self.session().root();
-        let (opened, mut notes, pre_resolved) = if already_here {
+        let (opened, mut notes) = if already_here {
             check_role(self.session().role().as_deref())?;
-            (false, Vec::new(), false)
+            (false, Vec::new())
         } else {
             self.leave("session")?;
             if let Some(i) = self.session_at(ws.root()) {
@@ -1760,47 +1778,36 @@ impl Core {
                 self.sessions.show(i);
                 let reload = self.refresh_front();
                 let notes = (!reload.is_empty()).then_some(reload).into_iter().collect();
-                (false, notes, false)
+                (false, notes)
             } else {
-                match self.store.take_latest(ws.root()) {
-                    Ok((stored, claim)) => {
-                        check_role(stored.role.as_deref())?;
-                        let had_role = stored.role.is_some();
-                        let target_role = stored
-                            .role
-                            .clone()
-                            .or_else(|| (set_role && !tree.main).then(|| tree.name.clone()));
-                        self.open_session_with_role(
-                            ws,
-                            self.sessions.front(),
-                            target_role.as_deref(),
-                        )?;
-                        let mut notes =
-                            self.adopt_session_in(stored, claim, false)
-                                .unwrap_or_else(|why| {
-                                    self.fresh_session();
-                                    vec![why]
-                                });
-                        if had_role && self.session().role().is_some() {
-                            notes.extend(self.apply_role_model());
-                        }
-                        (true, notes, true)
+                let saved = self.store.take_latest(ws.root()).inspect_err(|e| {
+                    tracing::debug!(target: "pi::session", error = %e, "no session to resume in this workspace");
+                }).ok();
+                let stored_role = saved
+                    .as_ref()
+                    .and_then(|(stored, _)| stored.role.as_deref());
+                check_role(stored_role)?;
+                let target = stored_role.or(set_role.then_some(tree.name.as_str()));
+                self.open_session_with_role(ws, self.sessions.front(), target)?;
+                let mut notes = Vec::new();
+                if let Some((stored, claim)) = saved {
+                    let had_role = stored.role.is_some();
+                    notes = self
+                        .adopt_session_in(stored, claim, false)
+                        .unwrap_or_else(|why| {
+                            self.fresh_session();
+                            vec![why]
+                        });
+                    if had_role && self.session().role().is_some() {
+                        notes.extend(self.apply_role_model());
                     }
-                    Err(e) => {
-                        tracing::debug!(target: "pi::session", error = %e, "no session to resume in this workspace");
-                        let target_role = (set_role && !tree.main).then(|| tree.name.clone());
-                        self.open_session_with_role(
-                            ws,
-                            self.sessions.front(),
-                            target_role.as_deref(),
-                        )?;
-                        self.fresh_session();
-                        (true, Vec::new(), true)
-                    }
+                } else {
+                    self.fresh_session();
                 }
+                (true, notes)
             }
         };
-        let role = self.assign_worktree_role(&tree, set_role, pre_resolved, &mut notes);
+        let role = self.assign_worktree_role(&tree, set_role, opened, &mut notes);
         Ok(WorktreeOpened {
             tree,
             role,
@@ -1817,7 +1824,7 @@ impl Core {
         pre_resolved: bool,
         notes: &mut Vec<String>,
     ) -> Option<String> {
-        if !set_role || tree.main {
+        if !set_role {
             return self.session().role();
         }
         if let Some(existing) = self.session().role() {
@@ -1853,16 +1860,9 @@ impl Core {
             .find(|a| a.name == role)
             .ok_or_else(|| format!("no active session or agent preset named @{role}"))?;
 
-        let origin = self.session().root().to_path_buf();
-        let use_worktree = preset.workspace == subagent::WorkspaceMode::Worktree
-            && super::worktree::list(&origin).is_ok();
-        if use_worktree {
+        if preset.workspace == subagent::WorkspaceMode::Worktree {
+            let origin = self.session().root().to_path_buf();
             self.open_worktree_session(&origin, role, true)?;
-            if self.session().role().as_deref() != Some(role) {
-                self.grant_role(Some(role.to_string()));
-                self.push_role_note(role);
-                let _ = self.apply_role();
-            }
         } else {
             let ws = self.session().workspace().clone();
             self.open_session_with_role(ws, self.sessions.front(), Some(role))?;
@@ -1924,10 +1924,7 @@ impl Core {
             None
         };
         if let Some(event) = event {
-            let _ = self.team.apply(event);
-            if self.naming {
-                self.save_team_roster()?;
-            }
+            self.save_team_event(event)?;
         }
         Ok(Step::Notice(self.refresh_front()))
     }

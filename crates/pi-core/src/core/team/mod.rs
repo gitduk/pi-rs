@@ -2,12 +2,13 @@
 //! without belonging to the roster. Selection never grants membership.
 //!
 //! `Team` is a pure state machine: `Team::apply` consumes an `Event` and
-//! returns the `Effect`s to perform. `Core` acts as the host adapter that
-//! executes those effects against live sessions, the director and disk I/O.
+//! returns the writes to persist. The host drives live sessions and director
+//! requests through the team's transient schedule.
 //! Queued deliveries hold their own feed snapshot and exact recalled entry,
 //! advancing their cursor only when execution takes the input.
 mod cancellation;
 mod feed;
+mod handoff;
 mod lifecycle;
 mod roster;
 mod routing;
@@ -17,9 +18,11 @@ mod store;
 pub(crate) use feed::{Delivery, TurnScope};
 use feed::{Feed, FeedWrite, Post};
 pub use feed::{TeamEntry, TeamKind, TeamSender, UNREAD_LIMIT_BYTES};
+pub(crate) use handoff::HandoffLimits;
+pub(super) use handoff::HandoffTool;
 pub use roster::TeamMember;
 use roster::{MemberChange, Primary, Roster};
-use scheduling::{Decision, Schedule};
+use scheduling::Schedule;
 pub use store::TeamStore;
 
 use crate::core::{Core, director};
@@ -88,9 +91,16 @@ pub struct TeamSnapshot {
     pub presets: Vec<TeamPresetSnapshot>,
 }
 
-/// Request sent by `peers` into the active host loop so in-team collaboration
-/// stays cleanly bounded to this `pi` instance.
+/// Hosted coordination requests are local to this process.
 pub(crate) enum TeamRequest {
+    Handoff {
+        caller: String,
+        call: message::MessageId,
+        limits: Arc<HandoffLimits>,
+        roles: Vec<String>,
+        task: String,
+        reply: oneshot::Sender<Result<(), String>>,
+    },
     Peers {
         caller_session: String,
         reply: oneshot::Sender<TeamSnapshot>,
@@ -110,7 +120,7 @@ pub(crate) enum TeamRequest {
 pub(crate) struct TeamBridge(pub(crate) mpsc::UnboundedSender<TeamRequest>);
 
 /// Pure state machine combining the durable roster, append-only feed and
-/// transient scheduling state. Mutations go through `apply`, except
+/// transient scheduling state. Durable changes go through `apply`, except
 /// `withdraw` (called on transcript rewind, persisted by the caller).
 #[derive(Debug, Clone)]
 pub struct Team {
@@ -247,10 +257,6 @@ impl Team {
             .has_unread(session_id, self.roster.seen(session_id))
     }
 
-    fn run_for(&self, session_id: &str) -> Option<u64> {
-        self.schedule.run_for(session_id)
-    }
-
     fn post(&self, recipients: usize) -> Option<Arc<Post>> {
         self.feed
             .last()
@@ -268,6 +274,7 @@ impl Team {
         );
         Delivery::new(
             scope,
+            self.schedule.instruction,
             self.feed.snapshot(),
             through,
             self.roster.cursor(session),
@@ -298,14 +305,16 @@ impl Team {
             return false;
         }
         self.feed.mark_withdrawn(&seqs);
-        self.remove_withdrawn_entries().is_some()
+        self.remove_withdrawn_entries()
     }
 
-    fn remove_withdrawn_entries(&mut self) -> Option<Arc<Vec<Arc<TeamEntry>>>> {
-        let entries = self.feed.remove_withdrawn()?;
+    fn remove_withdrawn_entries(&mut self) -> bool {
+        if !self.feed.remove_withdrawn() {
+            return false;
+        }
         self.bump_generation();
         self.schedule.invalidate();
-        Some(entries)
+        true
     }
 
     #[cfg(test)]
@@ -364,23 +373,17 @@ pub(crate) enum Event<'a> {
         tools: Option<String>,
     },
     TurnForgotten(u64),
-    Pause,
     RunStopped {
         request: u64,
         record: bool,
     },
     RemoveWithdrawn,
     Decision(director::Said),
-    Woke(String),
 }
 
 pub(in crate::core) enum Effect {
     SaveRoster,
-    AppendFeed(Arc<TeamEntry>),
-    CompactFeed(Arc<Vec<Arc<TeamEntry>>>),
-    ConsultDirector,
-    WakeMember(String),
-    DirectorCancelled,
+    Feed(FeedWrite),
 }
 
 impl Team {
@@ -394,14 +397,14 @@ impl Team {
         tools_summary: Option<String>,
     ) {
         let seq = self.roster.allocate_seq();
-        self.schedule.invalidate();
-        match self
-            .feed
-            .push(seq, sender, target, kind, text, tools_summary)
-        {
-            FeedWrite::Append(entry) => effects.push(Effect::AppendFeed(entry)),
-            FeedWrite::Compact(entries) => effects.push(Effect::CompactFeed(entries)),
-        }
+        effects.push(Effect::Feed(self.feed.push(
+            seq,
+            sender,
+            target,
+            kind,
+            text,
+            tools_summary,
+        )));
         effects.push(Effect::SaveRoster);
     }
 
@@ -416,37 +419,62 @@ impl Team {
         );
     }
 
+    fn member_changed(&mut self, id: &str, effects: &mut Vec<Effect>) {
+        if self.schedule.member_changed(id) {
+            self.push_system(
+                effects,
+                "team membership changed — affected handoffs cancelled, please reassign".into(),
+            );
+        }
+    }
+
     pub(in crate::core) fn apply(&mut self, event: Event<'_>) -> Vec<Effect> {
         let mut effects = Vec::new();
         match event {
-            Event::Join(member) => match self.roster.upsert_member(member) {
-                MemberChange::Unchanged => {}
-                MemberChange::Joined(role) => {
-                    self.push_system(&mut effects, format!("@{role} joined"));
+            Event::Join(member) => {
+                let id = member.session.clone();
+                match self.roster.upsert_member(member) {
+                    MemberChange::Unchanged => {}
+                    MemberChange::Joined(role) => {
+                        self.push_system(&mut effects, format!("@{role} joined"));
+                    }
+                    MemberChange::Updated => {
+                        self.member_changed(&id, &mut effects);
+                        effects.push(Effect::SaveRoster);
+                    }
                 }
-                MemberChange::Updated => {
-                    self.schedule.invalidate();
-                    effects.push(Effect::SaveRoster);
-                }
-            },
+            }
             Event::Leave(id) => {
                 if self.roster.remove_member(&id) {
-                    self.schedule.invalidate();
+                    self.member_changed(&id, &mut effects);
                     effects.push(Effect::SaveRoster);
                 }
             }
             Event::SetPrimary { session, workspace } => {
+                if let Primary::Open { session: old, .. } = self.primary()
+                    && *old != session
+                {
+                    self.member_changed(old.clone().as_str(), &mut effects);
+                }
                 if self.roster.set_primary(session, workspace) {
                     effects.push(Effect::SaveRoster);
                 }
             }
             Event::ClearPrimary => {
+                if let Primary::Open { session, .. } = self.primary() {
+                    self.member_changed(session.clone().as_str(), &mut effects);
+                }
                 if self.roster.clear_primary() {
                     effects.push(Effect::SaveRoster);
                 }
             }
             Event::UserMessage { audience, body } => {
-                self.schedule.human(audience);
+                if self.schedule.human() {
+                    self.push_system(
+                        &mut effects,
+                        "pending handoffs cancelled by new input".into(),
+                    );
+                }
                 let target = match audience {
                     Audience::Default => None,
                     Audience::All => Some("@all".into()),
@@ -481,22 +509,30 @@ impl Team {
                 text,
                 tools,
             } => {
-                let Some(sender) = self.schedule.finish(request) else {
+                let Some(scheduling::Turn { sender, proposals }) = self.schedule.finish(request)
+                else {
                     return effects;
                 };
                 match ended {
-                    Ended::Done if !text.trim().is_empty() => {
-                        self.push_entry(&mut effects, sender, None, TeamKind::Message, text, tools);
-                        if self.schedule.can_consult() && !self.roster.members().is_empty() {
-                            effects.push(Effect::ConsultDirector);
+                    Ended::Done => {
+                        if !text.trim().is_empty() {
+                            self.push_entry(
+                                &mut effects,
+                                sender,
+                                None,
+                                TeamKind::Message,
+                                text,
+                                tools,
+                            );
+                        }
+                        for job in proposals {
+                            self.push_system(&mut effects, job.announcement());
+                            self.schedule.queue(job);
                         }
                     }
-                    Ended::Unsent => {
+                    Ended::Unsent | Ended::Stopped => {
                         self.schedule.pause();
-                    }
-                    Ended::Stopped => {
-                        self.schedule.pause();
-                        if self.has_team_activity() {
+                        if matches!(ended, Ended::Stopped) && self.has_team_activity() {
                             self.push_system(&mut effects, format!("{} stopped", sender.label()));
                         }
                     }
@@ -509,38 +545,22 @@ impl Team {
             Event::TurnForgotten(request) => {
                 self.schedule.finish(request);
             }
-            Event::Pause => {
-                if self.schedule.pause() {
-                    effects.push(Effect::DirectorCancelled);
-                }
-            }
             Event::RunStopped { request, record } => {
-                if self.schedule.pause() {
-                    effects.push(Effect::DirectorCancelled);
-                }
-                if let Some(sender) = self.schedule.finish(request)
+                if let Some(turn) = self.schedule.finish(request)
                     && record
                 {
-                    self.push_system(&mut effects, format!("{} stopped", sender.label()));
+                    self.push_system(&mut effects, format!("{} stopped", turn.sender.label()));
                 }
             }
             Event::RemoveWithdrawn => {
-                if let Some(entries) = self.remove_withdrawn_entries() {
-                    effects.push(Effect::CompactFeed(entries));
+                if self.remove_withdrawn_entries() {
+                    effects.push(Effect::Feed(FeedWrite::Compact));
                 }
             }
             Event::Decision(said) => {
-                match self
-                    .schedule
-                    .decide(said, |role| self.roster.member(role).is_some())
-                {
-                    Decision::Ignore => {}
-                    Decision::System(text) => self.push_system(&mut effects, text),
-                    Decision::Wake(role) => effects.push(Effect::WakeMember(role)),
+                if let Some(why) = self.schedule.decide(said) {
+                    self.push_system(&mut effects, why);
                 }
-            }
-            Event::Woke(role) => {
-                self.schedule.woke(&role);
             }
         }
         effects
@@ -559,10 +579,9 @@ fn record_save(slot: &Mutex<Option<String>>, error: Option<&str>) {
 
 impl Core {
     /// Apply an event to the team state machine and execute every resulting effect.
-    /// Returns true when the event cancelled a pending director decision.
-    pub(crate) fn team_event(&mut self, event: Event<'_>) -> bool {
+    pub(crate) fn team_event(&mut self, event: Event<'_>) {
         let effects = self.team.apply(event);
-        self.execute_team_effects(effects)
+        self.execute_team_effects(effects);
     }
 
     /// A recalled input has left its queue. Remove its post from the feed

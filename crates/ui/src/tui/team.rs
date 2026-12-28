@@ -21,7 +21,6 @@ pub(super) struct TeamView {
     view: View,
     // `(seq, has_leading_sep, rows_added)` for each synced entry.
     entry_rows: VecDeque<(u64, bool, usize)>,
-    last_seq: u64,
     generation: u64,
 }
 
@@ -40,66 +39,67 @@ impl TeamView {
         }
 
         self.view.surface.team_feed = !ui.zoomed && core.team_active();
+        ui.team_live.clear();
+        ui.team_live_sessions.clear();
         if !self.active() {
-            ui.team_live.clear();
-            ui.team_live_sessions.clear();
             return;
         }
         self.view.queued = core.session().queue().clone();
-        // Rebuild whole only on theme change or generation change (reset/recall).
-        // When `TEAM_HISTORY_CAP` evicts old entries from the front, drop only
-        // their rows so the rest of the scrollback stays laid out.
         let entries = core.team.entries();
         if self.view.painted != ui.painted || self.generation != core.team.generation() {
             self.clear();
             self.view.painted = ui.painted;
             self.generation = core.team.generation();
-        } else if let Some(first) = entries.first().map(|entry| entry.seq) {
-            let mut drop_rows = 0usize;
-            while self
-                .entry_rows
-                .front()
-                .is_some_and(|(seq, _, _)| *seq < first)
-            {
-                drop_rows += self.entry_rows.pop_front().map_or(0, |(_, _, rows)| rows);
-            }
-            if drop_rows > 0 {
-                if let Some((_, has_sep, rows)) = self.entry_rows.front_mut()
-                    && *has_sep
-                {
-                    drop_rows += 1;
-                    *has_sep = false;
-                    *rows = rows.saturating_sub(1);
-                }
-                self.view.surface.retire_live_rows(ui.spinner);
-                ui.hovered_scrollback = None;
-                self.view.surface.scrollback.drain_front(drop_rows);
-                if let Some(anchor) = &mut self.view.surface.scroll.top
-                    && let super::search::Spot::Row(idx, _) = &mut anchor.spot
-                {
-                    if *idx < drop_rows {
-                        self.view.surface.scroll.top = None;
-                    } else {
-                        *idx -= drop_rows;
-                    }
-                }
-                ui.rows_moved();
-                ui.selection = None;
-            }
+        } else if let Some(first) = entries.first() {
+            self.trim_before(first.seq, ui);
         } else if !self.entry_rows.is_empty() {
             self.clear();
         }
-        let start = entries.partition_point(|entry| entry.seq <= self.last_seq);
-        for entry in &entries[start..] {
-            let before = self.view.surface.scrollback.len();
-            let has_sep = append_entry(&mut self.view.surface.scrollback, entry, &ui.paint);
-            let added = self.view.surface.scrollback.len().saturating_sub(before);
-            self.entry_rows.push_back((entry.seq, has_sep, added));
-            self.last_seq = entry.seq;
+        // Within a generation, the feed only appends and evicts from the front.
+        // After trimming, each cached entry matches one entry in the prefix.
+        let rows = &mut self.view.surface.scrollback;
+        for entry in &entries[self.entry_rows.len()..] {
+            let before = rows.len();
+            let has_sep = append_entry(rows, entry, &ui.paint);
+            self.entry_rows
+                .push_back((entry.seq, has_sep, rows.len() - before));
         }
-        let (lines, sessions) = build_live_dock(core, views, ui);
-        ui.team_live = lines;
-        ui.team_live_sessions = sessions;
+        build_live_dock(core, views, ui);
+    }
+
+    fn trim_before(&mut self, first: u64, ui: &mut Ui) {
+        let mut drop_rows = 0;
+        while let Some(&(seq, _, rows)) = self.entry_rows.front()
+            && seq < first
+        {
+            drop_rows += rows;
+            self.entry_rows.pop_front();
+        }
+        if drop_rows == 0 {
+            return;
+        }
+        // The new first entry loses the separator it shared with its predecessor.
+        if let Some((_, has_sep, rows)) = self.entry_rows.front_mut()
+            && std::mem::take(has_sep)
+        {
+            drop_rows += 1;
+            *rows -= 1;
+        }
+        let surface = &mut self.view.surface;
+        surface.retire_live_rows(ui.spinner);
+        surface.scrollback.drain_front(drop_rows);
+        if let Some(anchor) = &mut surface.scroll.top
+            && let super::search::Spot::Row(idx, _) = &mut anchor.spot
+        {
+            if *idx < drop_rows {
+                surface.scroll.top = None;
+            } else {
+                *idx -= drop_rows;
+            }
+        }
+        ui.hovered_scrollback = None;
+        ui.rows_moved();
+        ui.selection = None;
     }
 
     /// Start the group view over from the feed: a rewind or a swap left the
@@ -113,7 +113,6 @@ impl TeamView {
         self.view.surface.scrollback = Default::default();
         self.view.surface.prev_live_rows = Default::default();
         self.entry_rows.clear();
-        self.last_seq = 0;
     }
 
     // The screen the keys and draws act on: the team feed, or the front session's own.
@@ -172,17 +171,13 @@ fn append_entry(rows: &mut Scrollback, entry: &TeamEntry, paint: &Paint) -> bool
     has_sep
 }
 
-fn build_live_dock(
-    core: &Core,
-    views: &Views,
-    ui: &Ui,
-) -> (Vec<Line<'static>>, Vec<Option<usize>>) {
+fn build_live_dock(core: &Core, views: &Views, ui: &mut Ui) {
     let spin = StepMark::Out(ui.spinner).glyph();
-    let primary = (!core.team.members().is_empty()).then(|| core.default_recipient());
-    let mut rows = Vec::new();
-    let mut targets = Vec::new();
+    let primary = core.default_recipient();
+    let rows = &mut ui.team_live;
+    let targets = &mut ui.team_live_sessions;
     for (session_idx, session) in core.sessions.iter().enumerate() {
-        if Some(session_idx) != primary && !core.team.contains(session.id()) {
+        if session_idx != primary && !core.team.contains(session.id()) {
             continue;
         }
         let token = session.token();
@@ -216,7 +211,6 @@ fn build_live_dock(
         ));
         targets.push(Some(session_idx));
     }
-    (rows, targets)
 }
 
 fn session_badge(session: &Session, main_repo: &std::path::Path) -> String {
@@ -236,20 +230,20 @@ fn session_live_status(view: Option<&View>, running: bool, queued: usize) -> Str
     if !running {
         return format!("{queued} queued");
     }
-    let Some(view) = view else {
-        return if queued > 0 {
-            format!("starting…{}{queued} queued", icons::PART_SEP)
-        } else {
-            "starting…".to_string()
-        };
-    };
-    let elapsed = view
-        .state
-        .work
-        .as_ref()
-        .map(|w| llm::figures::elapsed(w.since.elapsed()))
-        .unwrap_or_default();
-    let activity = if view.surface.stream.kind == StreamKind::Reasoning {
+    let mut status = view.map_or_else(|| "starting…".to_string(), session_activity);
+    if let Some(work) = view.and_then(|v| v.state.work.as_ref()) {
+        status.push_str(icons::PART_SEP);
+        status.push_str(&llm::figures::elapsed(work.since.elapsed()));
+    }
+    if queued > 0 {
+        use std::fmt::Write;
+        let _ = write!(status, "{}{queued} queued", icons::PART_SEP);
+    }
+    status
+}
+
+fn session_activity(view: &View) -> String {
+    if view.surface.stream.kind == StreamKind::Reasoning {
         THINKING.to_string()
     } else if !view.surface.stream.text().trim().is_empty() {
         "saying…".to_string()
@@ -271,15 +265,7 @@ fn session_live_status(view: Option<&View>, running: bool, queued: usize) -> Str
         }
     } else {
         "idle".to_string()
-    };
-    let mut parts = vec![activity];
-    if !elapsed.is_empty() {
-        parts.push(elapsed);
     }
-    if queued > 0 {
-        parts.push(format!("{queued} queued"));
-    }
-    parts.join(icons::PART_SEP)
 }
 
 #[cfg(test)]

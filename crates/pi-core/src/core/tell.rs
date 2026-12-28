@@ -1,5 +1,4 @@
-//! The `tell` tool and `/tell` plan: passing a notice to a teammate in this team
-//! or to another pi session on this machine.
+//! Resolve a person's message to a local teammate or another pi session.
 
 use crate::driver::services;
 

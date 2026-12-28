@@ -4,7 +4,6 @@ use super::{
 };
 use crate::core::{Core, session::Session, worktree};
 use std::collections::HashSet;
-use std::path::PathBuf;
 
 impl Core {
     /// Load the repository team for the session in front when this process
@@ -12,9 +11,6 @@ impl Core {
     pub(in crate::core) fn load_team_for_session(&mut self) -> bool {
         if worktree::main_root(self.session().root()) != self.team_root {
             return false;
-        }
-        if !self.team_store.unopened() {
-            return true;
         }
         self.load_team();
         true
@@ -40,46 +36,41 @@ impl Core {
     }
 
     /// Bring back the primary in its own checkout, leaving the caller selected.
-    pub(super) fn reopen_primary(
-        &mut self,
-    ) -> Result<Option<(message::SessionId, PathBuf)>, String> {
+    pub(super) fn reopen_primary(&mut self) -> Result<(), String> {
         if self.team.members().is_empty() {
-            return Ok(None);
+            return Ok(());
         }
         let Primary::Open {
             session: id,
             workspace: root,
         } = self.team.primary()
         else {
-            return Ok(None);
+            return Ok(());
         };
-        if !root.is_dir() || worktree::main_root(root) != self.team_root {
-            return Ok(None);
+        if self.sessions.iter().any(|s| s.id() == id.as_str())
+            || !root.is_dir()
+            || worktree::main_root(root) != self.team_root
+        {
+            return Ok(());
         }
-        if let Some(session) = self.sessions.iter().find(|s| s.id() == id.as_str()) {
-            return Ok((session.root() == root && session.role().is_none())
-                .then(|| (id.clone(), root.clone())));
-        }
-        let id = id.clone();
-        let root = root.clone();
         // Never relocate an archive on an implicit reopen.
-        let at = self.store.path_of(&root, id.as_str());
+        let at = self.store.path_of(root, id.as_str());
         if !at.path.try_exists().map_err(|e| e.to_string())? {
-            return Ok(None);
+            return Ok(());
         }
         let claim = self
             .store
-            .claim(&root, id.as_str())
+            .claim(root, id.as_str())
             .map_err(|e| format!("{e:#}"))?;
         let stored = pi_store::session::Store::read(&at).map_err(|e| format!("{e:#}"))?;
         if std::path::Path::new(&stored.workspace) != root
             || stored.role.is_some()
             || stored.team.is_some()
         {
-            return Ok(None);
+            return Ok(());
         }
         let was = self.sessions.front();
-        let ws = tool::Workspace::new(&root).map_err(|e| e.to_string())?;
+        let ws = tool::Workspace::new(root).map_err(|e| e.to_string())?;
         self.open_session(ws, was)?;
         let token = self.session().token();
         let model = stored.model.clone();
@@ -93,7 +84,7 @@ impl Core {
             self.note_resolved(notes);
         }
         self.sessions.show(was);
-        Ok(Some((id, root)))
+        Ok(())
     }
 
     pub(super) fn reopen_team_members(&mut self) {
@@ -161,6 +152,18 @@ impl Core {
 
     pub(crate) fn handle_team_request(&mut self, req: TeamRequest) {
         match req {
+            TeamRequest::Handoff {
+                caller,
+                call,
+                limits,
+                roles,
+                task,
+                reply,
+            } => {
+                if !reply.is_closed() {
+                    let _ = reply.send(self.propose_handoff(&caller, &call, limits, roles, task));
+                }
+            }
             TeamRequest::Peers {
                 caller_session,
                 reply,
@@ -295,7 +298,7 @@ impl Core {
         Ok(true)
     }
 
-    fn primary_event(&self, at: usize) -> Event<'static> {
+    pub(in crate::core) fn primary_event(&self, at: usize) -> Event<'static> {
         Event::SetPrimary {
             session: self.sessions[at].messages().session(),
             workspace: self.sessions[at].root().to_owned(),
@@ -339,7 +342,7 @@ impl Core {
     /// Whether the saved roster puts `session` in the repository team, as a
     /// member or as its primary (which is not itself in the roster).
     pub(in crate::core) fn saved_session_in_team(&self, session: &Session) -> bool {
-        let Ok(roster) = Roster::load(&self.team_roster_path()) else {
+        let Ok(Some(roster)) = Roster::load(&self.team_roster_path()) else {
             return false;
         };
         roster.contains(session.id())

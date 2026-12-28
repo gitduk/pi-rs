@@ -214,12 +214,11 @@ api_key  = "$ANTHROPIC_API_KEY" # `$` reads the environment; anything else is th
 # url     = "https://example.com/mcp"
 # headers = { Authorization = "$DOCS_AUTHORIZATION" }
 
-# Who picks the member that starts the next team turn. Not a provider: the
-# endpoint answers one fixed judgement question, so it is dialled here. Unset
-# is off — the team wakes nobody on its own and behaves as it always did. A
-# pick runs beside the team with its own timeout, and falls back on the feed
-# naming a member (@role) when the call fails. `min_confidence` is where a pick
-# turns into `none`; waking the wrong member costs a whole model turn.
+# Optional arbitration for a task with multiple candidate teammates.
+# pi sends the proposed task, eligible roles and recent team message excerpts
+# to <base_url>/systemone. The director can pick one candidate or none.
+# Missing configuration, errors or low confidence leave the choice to you.
+# A handoff to one named teammate works locally without this section.
 # [team_director]
 # base_url       = "https://api.typesafe.ai/v1"
 # api_key        = "$TYPESAFE_API_KEY"

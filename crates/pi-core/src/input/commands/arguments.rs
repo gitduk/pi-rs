@@ -334,6 +334,26 @@ impl<'a> Input<'a> {
     }
 }
 
+fn role_candidates(
+    roles: &[Choice],
+    head: &str,
+    before: &str,
+    word: &str,
+) -> impl Iterator<Item = Candidate> {
+    let (mark, prefix) = word
+        .strip_prefix('@')
+        .map_or(("", word), |name| ("@", name));
+    roles
+        .iter()
+        .filter(move |role| role.name.starts_with(prefix) && role.name != prefix)
+        .map(move |role| Candidate {
+            show: format!("{mark}{}", role.name),
+            line: format!("{head}{before}{mark}{}", role.name),
+            help: role.note.clone(),
+            more: false,
+        })
+}
+
 fn values(
     source: Values,
     head: &str,
@@ -348,23 +368,9 @@ fn values(
             if "all".starts_with(typed) && typed != "all" {
                 candidates.push(Candidate::argument(head, "all", "all", ""));
             }
-            if let Some(prefix) = typed.strip_prefix('@').or(typed.is_empty().then_some("")) {
-                candidates.extend(
-                    sources
-                        .active_roles
-                        .iter()
-                        .filter(|role| role.name.starts_with(prefix) && role.name != prefix)
-                        .map(|role| {
-                            let show = format!("@{}", role.name);
-                            let line = format!("{head}{show}");
-                            Candidate {
-                                show,
-                                line,
-                                help: role.note.clone(),
-                                more: false,
-                            }
-                        }),
-                );
+            let word = if typed.is_empty() { "@" } else { typed };
+            if word.starts_with('@') {
+                candidates.extend(role_candidates(sources.active_roles, head, "", word));
             }
             candidates
         }
@@ -387,21 +393,8 @@ fn values(
             let before = &typed[..typed.len() - word.len()];
             // The whole `@name` is the word, so the `@` rides on the choice;
             // a plain word names a role too, as `/role coder` does.
-            let at = word.starts_with('@');
-            let word = word.strip_prefix('@').unwrap_or(word);
-            if at || matches!(source, Values::Roles) {
-                let mark = if at { "@" } else { "" };
-                return sources
-                    .agents
-                    .iter()
-                    .filter(|agent| agent.name.starts_with(word) && agent.name != word)
-                    .map(|agent| Candidate {
-                        show: format!("{mark}{}", agent.name),
-                        line: format!("{head}{before}{mark}{}", agent.name),
-                        help: agent.note.clone(),
-                        more: false,
-                    })
-                    .collect();
+            if word.starts_with('@') || matches!(source, Values::Roles) {
+                return role_candidates(sources.agents, head, before, word).collect();
             }
             if !before.is_empty() {
                 return Vec::new();

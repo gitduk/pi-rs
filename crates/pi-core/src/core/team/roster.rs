@@ -182,11 +182,14 @@ impl Roster {
         copy
     }
 
-    /// Start fresh only when the file is absent. If it is unreadable,
-    /// try the previous snapshot and preserve the original error on failure.
-    pub(super) fn load(path: &Path) -> Result<Self, String> {
+    /// Only a missing file has no identity. If it is unreadable, try the
+    /// previous snapshot and preserve the original error on failure.
+    pub(super) fn load(path: &Path) -> Result<Option<Self>, String> {
+        if pending_reset(path)?.is_some() {
+            return Err("team reset in progress".into());
+        }
         match Self::read(path) {
-            Ok(roster) => Ok(roster.unwrap_or_default()),
+            Ok(roster) => Ok(roster),
             Err(why) => match Self::read(&backup(path)) {
                 Ok(Some(roster)) => {
                     tracing::warn!(
@@ -195,7 +198,7 @@ impl Roster {
                         error = %why,
                         "roster unreadable; loaded backup"
                     );
-                    Ok(roster)
+                    Ok(Some(roster))
                 }
                 _ => Err(why),
             },
@@ -247,4 +250,18 @@ impl Roster {
 
 pub(super) fn backup(path: &Path) -> PathBuf {
     path.with_added_extension("bak")
+}
+
+pub(super) fn reset_marker(path: &Path) -> PathBuf {
+    path.with_added_extension("reset")
+}
+
+pub(super) fn pending_reset(path: &Path) -> Result<Option<PathBuf>, String> {
+    let marker = reset_marker(path);
+    match marker.symlink_metadata() {
+        Ok(meta) if meta.is_file() && meta.len() == 0 => Ok(Some(marker)),
+        Ok(_) => Err(format!("invalid team reset marker at {}", marker.display())),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(format!("{}: {e}", marker.display())),
+    }
 }

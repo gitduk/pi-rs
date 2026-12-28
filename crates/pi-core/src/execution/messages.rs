@@ -48,6 +48,9 @@ struct Table {
     active: Option<MessageId>,
     stopping: bool,
     active_scope: Option<crate::core::team::TurnScope>,
+    // Instruction actually consumed by the model and the first message
+    // position at which a tool call can belong to that instruction.
+    active_instruction: Option<(u64, usize)>,
 }
 
 struct Record {
@@ -179,6 +182,7 @@ impl Messages {
             active: None,
             stopping: false,
             active_scope: None,
+            active_instruction: None,
         })))
     }
 
@@ -352,6 +356,22 @@ impl Messages {
 
     pub fn session(&self) -> SessionId {
         self.lock().session.clone()
+    }
+
+    pub(crate) fn owns_team_call(&self, call: &MessageId, instruction: u64) -> bool {
+        let table = self.lock();
+        let Some((current, first)) = table.active_instruction else {
+            return false;
+        };
+        !table.stopping
+            && current == instruction
+            && table.requests.get(call).is_some_and(|record| {
+                record.request_position >= first
+                    && record.parent.is_some()
+                    && record.parent == table.active
+                    && record.response.is_none()
+                    && !record.abandoned
+            })
     }
 
     /// Whether a request is currently running or queued in this conversation.
@@ -729,6 +749,7 @@ impl Table {
             self.active = None;
             self.stopping = false;
             self.active_scope = None;
+            self.active_instruction = None;
         }
         self.publish();
         let parent = self.requests[request].parent.clone();

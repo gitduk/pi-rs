@@ -95,18 +95,16 @@ pub struct Config {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub keep_days: Option<u32>,
 
-    /// Who picks the member that starts the next team turn. Unset, the team
-    /// wakes nobody on its own.
+    /// Optional arbitration between alternative teammates. Direct handoffs
+    /// work without it.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub team_director: Option<TeamDirector>,
 }
 
 /// An out-of-band model that picks which member starts the next team turn.
 ///
-/// Not a provider: its endpoint speaks one fixed judgement protocol, so it is
-/// dialled here rather than through the model table. Three fields make a call
-/// — `base_url`, `model` and the key `api_key` names; with any unset there is
-/// no director and the team behaves as it always did.
+/// The director uses its own endpoint and requires `base_url` and `model`.
+/// An optional `api_key` must resolve when supplied.
 #[derive(Debug, Clone, Default, PartialEq, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct TeamDirector {

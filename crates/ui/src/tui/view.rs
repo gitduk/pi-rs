@@ -146,17 +146,7 @@ pub(super) struct Work {
     pub(super) input_chars: usize,
     // Per-run random seed and current segment endpoints for the firefly walk.
     pub(super) seed: u64,
-    pub(super) firefly: Cell<FireflySeg>,
-}
-
-#[derive(Clone, Copy)]
-pub(super) struct FireflySeg {
-    pub(super) k: u64,
-    pub(super) x0: f64,
-    pub(super) x1: f64,
-    pub(super) y0: f64,
-    pub(super) y1: f64,
-    pub(super) init: bool,
+    pub(super) firefly: Cell<Option<super::firefly::FireflySeg>>,
 }
 
 impl Work {
@@ -176,14 +166,7 @@ impl Work {
             retry: None,
             input_chars: 0,
             seed,
-            firefly: Cell::new(FireflySeg {
-                k: 0,
-                x0: 0.0,
-                x1: 0.0,
-                y0: 0.0,
-                y1: 0.0,
-                init: false,
-            }),
+            firefly: Cell::new(None),
         }
     }
 

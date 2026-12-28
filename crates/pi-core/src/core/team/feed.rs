@@ -4,7 +4,7 @@
 
 use agent::session::Prompt;
 use serde::{Deserialize, Serialize};
-use std::collections::HashSet;
+use std::collections::{HashSet, VecDeque};
 use std::io::{BufRead, Write};
 use std::path::Path;
 use std::sync::{
@@ -17,6 +17,8 @@ const DELTA_LIMIT_BYTES: usize = 8_192;
 /// The ceiling for one `unread` page, and its default.
 pub const UNREAD_LIMIT_BYTES: usize = 64_000;
 const TEAM_HISTORY_CAP: usize = 500;
+// Bound extra rows on disk while amortizing a full rewrite across many appends.
+const COMPACT_INTERVAL: u64 = 100;
 
 enum Page {
     Summary { before: Option<u64> },
@@ -123,6 +125,7 @@ impl Post {
 
 pub(crate) struct Delivery {
     pub(crate) scope: TurnScope,
+    pub(crate) instruction: u64,
     entries: Arc<Vec<Arc<TeamEntry>>>,
     through: u64,
     cursor: Arc<AtomicU64>,
@@ -133,6 +136,7 @@ pub(crate) struct Delivery {
 impl Delivery {
     pub(super) fn new(
         scope: TurnScope,
+        instruction: u64,
         entries: Arc<Vec<Arc<TeamEntry>>>,
         through: u64,
         cursor: Arc<AtomicU64>,
@@ -141,6 +145,7 @@ impl Delivery {
     ) -> Self {
         Self {
             scope,
+            instruction,
             entries,
             through,
             cursor,
@@ -177,9 +182,9 @@ impl Delivery {
 }
 
 /// How one feed mutation should be persisted.
-pub(super) enum FeedWrite {
+pub(in crate::core) enum FeedWrite {
     Append(Arc<TeamEntry>),
-    Compact(Arc<Vec<Arc<TeamEntry>>>),
+    Compact,
 }
 
 /// Pure in-memory feed backed by an append-only JSONL log.
@@ -189,12 +194,6 @@ pub(super) struct Feed {
 }
 
 impl Feed {
-    pub(super) fn from_entries(entries: Vec<Arc<TeamEntry>>) -> Self {
-        Self {
-            entries: Arc::new(entries),
-        }
-    }
-
     pub(super) fn entries(&self) -> &[Arc<TeamEntry>] {
         &self.entries
     }
@@ -239,12 +238,12 @@ impl Feed {
         let entries = Arc::make_mut(&mut self.entries);
         entries.push(entry.clone());
         if entries.len() > TEAM_HISTORY_CAP {
-            let excess = entries.len() - TEAM_HISTORY_CAP;
-            entries.drain(..excess);
-            FeedWrite::Compact(self.entries.clone())
-        } else {
-            FeedWrite::Append(entry)
+            entries.remove(0);
+            if seq.is_multiple_of(COMPACT_INTERVAL) {
+                return FeedWrite::Compact;
+            }
         }
+        FeedWrite::Append(entry)
     }
 
     pub(super) fn mark_withdrawn(&self, seqs: &HashSet<u64>) {
@@ -255,12 +254,12 @@ impl Feed {
         }
     }
 
-    pub(super) fn remove_withdrawn(&mut self) -> Option<Arc<Vec<Arc<TeamEntry>>>> {
+    pub(super) fn remove_withdrawn(&mut self) -> bool {
         if !self.entries.iter().any(|e| e.withdrawn()) {
-            return None;
+            return false;
         }
         Arc::make_mut(&mut self.entries).retain(|e| !e.withdrawn());
-        Some(self.entries.clone())
+        true
     }
 
     pub(super) fn unread_page(
@@ -296,15 +295,15 @@ impl Feed {
             .any(|entry| readable(entry, session_id))
     }
 
-    pub(super) fn load(path: &Path) -> Result<Vec<Arc<TeamEntry>>, String> {
+    pub(super) fn load(path: &Path) -> Result<Self, String> {
         let file = match std::fs::File::open(path) {
             Ok(file) => file,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Self::default()),
             Err(e) => return Err(format!("{}: {e}", path.display())),
         };
         let mut reader = std::io::BufReader::new(file);
         let mut line = String::new();
-        let mut entries = Vec::new();
+        let mut entries = VecDeque::new();
         let mut previous = 0u64;
         let mut line_no = 0usize;
         loop {
@@ -328,17 +327,19 @@ impl Feed {
                 ));
             }
             previous = entry.seq;
-            entries.push(Arc::new(entry));
+            // Check the entire log, retaining only the current history window.
+            if entries.len() == TEAM_HISTORY_CAP {
+                entries.pop_front();
+            }
+            entries.push_back(Arc::new(entry));
         }
-        Ok(entries)
+        Ok(Self {
+            entries: Arc::new(entries.into()),
+        })
     }
 
-    pub(super) fn append(path: &Path, entry: &TeamEntry) -> std::io::Result<()> {
-        if let Some(parent) = path.parent() {
-            std::fs::create_dir_all(parent)?;
-        }
-        let mut line = Vec::with_capacity(128);
-        write_entry_line(&mut line, entry)?;
+    pub(super) fn append(path: &Path, entries: &[Arc<TeamEntry>]) -> std::io::Result<()> {
+        let bytes = prepare_write(path, entries)?;
         let mut options = std::fs::OpenOptions::new();
         options.create(true).append(true);
         #[cfg(unix)]
@@ -348,7 +349,7 @@ impl Feed {
         }
         let mut file = options.open(path)?;
         let prev_len = file.metadata()?.len();
-        if let Err(err) = file.write_all(&line) {
+        if let Err(err) = file.write_all(&bytes) {
             let _ = file.set_len(prev_len);
             return Err(err);
         }
@@ -356,22 +357,21 @@ impl Feed {
     }
 
     pub(super) fn compact(path: &Path, entries: &[Arc<TeamEntry>]) -> std::io::Result<()> {
-        if let Some(parent) = path.parent() {
-            std::fs::create_dir_all(parent)?;
-        }
-        let mut bytes = Vec::with_capacity(entries.len() * 128);
-        for entry in entries {
-            write_entry_line(&mut bytes, entry)?;
-        }
-        tool::state::write_private(path, &bytes)
+        tool::state::write_private(path, &prepare_write(path, entries)?)
     }
 }
 
-fn write_entry_line(bytes: &mut Vec<u8>, entry: &TeamEntry) -> std::io::Result<()> {
-    serde_json::to_writer(&mut *bytes, entry)
-        .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
-    bytes.push(b'\n');
-    Ok(())
+fn prepare_write(path: &Path, entries: &[Arc<TeamEntry>]) -> std::io::Result<Vec<u8>> {
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    let mut bytes = Vec::with_capacity(entries.len() * 128);
+    for entry in entries {
+        serde_json::to_writer(&mut bytes, entry)
+            .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
+        bytes.push(b'\n');
+    }
+    Ok(bytes)
 }
 
 /// Whether a delivery for `session_id` shows this entry: someone else's

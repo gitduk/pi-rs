@@ -152,6 +152,18 @@ impl Core {
         }
         let previous = self.sessions[at].session().map_or(0, |s| s.entries().len());
         let (notices, reconfigured) = self.prepare_model_session(at);
+        // Reloading the recipient's preset may have expanded its permissions
+        // since the handoff was queued.
+        if let Some(limits) = &input.handoff_limits
+            && !limits.permits(self.sessions[at].resolved())
+        {
+            let why = format!(
+                "{} — recipient permissions changed. Please assign the task.",
+                pi_store::text::clip(&input.prompt().text, 160)
+            );
+            self.team_event(crate::core::team::Event::System(why.clone()));
+            return Err(why);
+        }
         // The question this session opened with is what a row names it by
         // until someone names it: the model gets one go at a better line, on
         // the connection this turn ended up with. Only a person's own words
@@ -294,6 +306,7 @@ impl Core {
         self.runtime
             .events
             .extend(deferred.into_iter().map(Event::Deferred));
+        let published = self.advance_handoffs();
         for queued in self.take_ready_inputs() {
             let crate::execution::queue::Pending::Prompt(input) = queued.input else {
                 unreachable!("model input selection")
@@ -320,6 +333,9 @@ impl Core {
                 },
             };
             self.runtime.events.push_back(event);
+        }
+        if published && self.runtime.events.is_empty() {
+            self.runtime.events.push_back(Event::Activity);
         }
     }
 

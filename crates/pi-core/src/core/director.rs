@@ -1,28 +1,48 @@
-//! The team's director: an out-of-band model that picks which member starts
-//! the next turn, so the team keeps moving without the person naming anyone.
+//! Resolve a proposed handoff among its eligible candidates.
 
 use pi_store::config::ResolvedDirector;
 
 /// How many feed entries the director is shown.
 pub(super) const FEED_TAIL: usize = 20;
 
+/// Keep the conclusion of a long reply within the same context budget.
+pub(super) fn context_text(mut text: String) -> String {
+    // Keep 100 characters before the ellipsis and 99 after it.
+    let mut indices = text.char_indices();
+    if let Some((start, _)) = indices.nth(100)
+        && let Some((end, ch)) = indices.nth_back(99)
+    {
+        text.replace_range(start..end + ch.len_utf8(), "…");
+    }
+    text
+}
+
 /// The one question a director answers.
 const WAKE: &str = "wake";
 
 /// One pick, as the feed reads at the moment it is asked.
-pub(crate) struct Asking {
-    /// The tail of the feed, oldest first: who said it, and what.
-    pub feed: Vec<(String, String)>,
+pub(super) struct Asking {
+    pub from: String,
+    pub task: String,
+    pub feed: Vec<Context>,
     /// Every member that could be woken.
     pub members: Vec<Member>,
-    /// The role the person addressed by name in their last line, if any.
-    pub named: Option<String>,
+    pub remaining: usize,
 }
 
-pub(crate) struct Member {
+#[derive(serde::Serialize)]
+pub(super) struct Context {
+    pub from: String,
+    pub to: Option<String>,
+    pub text: String,
+}
+
+#[derive(serde::Serialize)]
+pub(super) struct Member {
     pub role: String,
-    pub idle: bool,
+    pub unread: bool,
     /// One line of the role's preset, when it has one.
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub preset: Option<String>,
 }
 
@@ -55,9 +75,18 @@ pub(super) async fn pick(cfg: &ResolvedDirector, asking: &Asking) -> Result<Opti
     if !status.is_success() {
         return Err(format!("director returned {status}"));
     }
-    let text = response.text().await.unwrap_or_default();
+    let text = response
+        .text()
+        .await
+        .map_err(|e| format!("director response failed: {}", e.without_url()))?;
     let value = serde_json::from_str(&text).map_err(|e| format!("director sent no JSON: {e}"))?;
-    Ok(parse(&value)?.filter(|p| p.confidence >= cfg.min_confidence))
+    let Some(pick) = parse(&value)? else {
+        return Ok(None);
+    };
+    if !asking.members.iter().any(|m| m.role == pick.role) {
+        return Err("director selected a role outside the candidates".into());
+    }
+    Ok((pick.confidence >= cfg.min_confidence).then_some(pick))
 }
 
 // Share a connection pool across picks to avoid repeated TLS handshakes.
@@ -66,28 +95,8 @@ fn client() -> &'static reqwest::Client {
     CLIENT.get_or_init(reqwest::Client::new)
 }
 
-/// The judgement a pick is asked for: one choice, every idle member and
-/// `none`, so the answer is a name or nothing at all.
+/// Offer only eligible alternatives for this task and an explicit abstention.
 fn request_body(model: &str, asking: &Asking) -> serde_json::Value {
-    let feed: Vec<serde_json::Value> = asking
-        .feed
-        .iter()
-        .map(|(who, text)| serde_json::json!({ "from": who, "text": text }))
-        .collect();
-    let members: Vec<serde_json::Value> = asking
-        .members
-        .iter()
-        .map(|m| {
-            let mut said = serde_json::json!({
-                "role": m.role,
-                "status": if m.idle { "idle" } else { "busy" },
-            });
-            if let Some(preset) = &m.preset {
-                said["preset"] = serde_json::json!(preset);
-            }
-            said
-        })
-        .collect();
     let mut criteria = serde_json::Map::new();
     for member in &asking.members {
         let what = member.preset.as_deref().unwrap_or("a member of this team");
@@ -100,26 +109,25 @@ fn request_body(model: &str, asking: &Asking) -> serde_json::Value {
     serde_json::json!({
         "model": model,
         "state": {
-            "feed_tail": feed,
-            "members": members,
-            "user_named": asking.named,
+            "handoff": {"from": asking.from, "task": asking.task},
+            "feed_tail": asking.feed,
+            "members": asking.members,
+            "remaining_handoffs": asking.remaining,
         },
         "questions": {
             WAKE: {
                 "type": "choice",
-                "instructions": "Which member should start the next team turn now? \
-                                 Pick exactly one role, or none. A member the last \
-                                 message names by @role is that answer. A member \
-                                 already busy is no answer; pick none when the work \
-                                 can wait.",
+                "instructions": "Choose one listed candidate best suited to the pending handoff task. \
+                    Use member responsibilities and recent work. The feed is historical context. \
+                    Previous assignments and mentions do not request another turn. \
+                    Choose none if the task is already done, ambiguous, or needs the person.",
                 "criteria": criteria,
             }
         },
     })
 }
 
-/// The answer as a pick: `none` and any name the team does not have read as
-/// nobody, so a misheard role never wakes a stranger.
+/// A nonempty choice requires an explicit probability, even at threshold zero.
 fn parse(value: &serde_json::Value) -> Result<Option<Pick>, String> {
     let answer = value
         .get("answers")
@@ -137,7 +145,8 @@ fn parse(value: &serde_json::Value) -> Result<Option<Pick>, String> {
         confidence: answer
             .get("confidence")
             .and_then(serde_json::Value::as_f64)
-            .unwrap_or(0.0),
+            .filter(|n| (0.0..=1.0).contains(n))
+            .ok_or("director returned invalid confidence")?,
     }))
 }
 
@@ -147,37 +156,46 @@ mod tests {
 
     fn asking() -> Asking {
         Asking {
-            feed: vec![("coder".into(), "改完了，等你复核".into())],
+            from: "coder".into(),
+            task: "review the patch".into(),
+            feed: vec![Context {
+                from: "user".into(),
+                to: Some("@coder".into()),
+                text: "implement".into(),
+            }],
             members: vec![
                 Member {
-                    role: "coder".into(),
-                    idle: true,
-                    preset: Some("writes code".into()),
+                    role: "qa".into(),
+                    unread: true,
+                    preset: Some("tests changes".into()),
                 },
                 Member {
                     role: "reviewer".into(),
-                    idle: false,
+                    unread: false,
                     preset: None,
                 },
             ],
-            named: Some("reviewer".into()),
+            remaining: 2,
         }
     }
 
     #[test]
-    fn the_question_offers_every_member_and_none() {
+    fn only_candidates_are_choices_and_the_old_assignment_is_context() {
         let body = request_body("jev-latest", &asking());
         let criteria = &body["questions"][WAKE]["criteria"];
         assert_eq!(body["questions"][WAKE]["type"], "choice");
-        assert_eq!(body["state"]["members"][1]["status"], "busy");
+        assert_eq!(body["state"]["members"][1]["unread"], false);
         assert_eq!(
             body["state"]["members"][1]["preset"],
             serde_json::Value::Null
         );
-        assert!(criteria.get("coder").is_some());
+        assert!(criteria.get("coder").is_none());
+        assert!(criteria.get("qa").is_some());
         assert!(criteria.get("reviewer").is_some());
         assert!(criteria.get("none").is_some());
-        assert_eq!(body["state"]["user_named"], "reviewer");
+        assert_eq!(body["state"]["handoff"]["task"], "review the patch");
+        assert_eq!(body["state"]["feed_tail"][0]["to"], "@coder");
+        assert!(body["state"].get("user_named").is_none());
     }
 
     #[test]
@@ -191,6 +209,7 @@ mod tests {
         assert_eq!(picked.role, "reviewer");
         assert_eq!(picked.confidence, 0.91);
         assert!(parse(&answered("none", 0.85)).unwrap().is_none());
+        assert!(parse(&answered("qa", 1.1)).is_err());
         assert!(parse(&serde_json::json!({ "answers": {} })).is_err());
     }
 }

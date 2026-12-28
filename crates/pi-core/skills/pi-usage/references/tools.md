@@ -1,8 +1,9 @@
 # Tools
 
 The built-in tools are `read`, `write`, `edit`, `glob`, `grep`, `bash`, `fetch`,
-`skill`, `subagent`, `models`, and `peers`; a team session also gets
-`ask` and `unread`.
+`skill`, `subagent`, `models`, and `peers`. A team session also gets
+`ask` and `unread`. Roles with a tool list must include
+[`handoff`](team.md#automatic-handoffs) to delegate follow-up tasks.
 MCP servers and scripts can add tools.
 
 ## Model catalog

@@ -1,9 +1,13 @@
 //! Host persistence adapter for the team's split storage:
 //! - `roster.json` (plus validated `roster.json.bak`) for identity, members,
 //!   primary conversation and read cursors.
-//! - `feed.jsonl` as an append-only timeline log compacted on cap or recall.
+//! - `feed.jsonl` as a timeline log compacted periodically or on recall.
+//! - `roster.json.reset` while the writer is clearing the team.
 
-use super::{Effect, Event, Feed, Roster, Team, roster::backup};
+use super::{
+    Effect, Event, Feed, FeedWrite, Roster, Team,
+    roster::{backup, pending_reset, reset_marker},
+};
 use crate::core::Core;
 use std::path::{Path, PathBuf};
 use std::sync::{
@@ -16,12 +20,19 @@ impl Team {
     /// `feed.jsonl` right before `roster.json` saved, advance `next_seq` past
     /// the tail so new entries remain strictly monotonic.
     pub(in crate::core) fn load(roster_path: &Path, feed_path: &Path) -> Result<Self, String> {
-        let mut roster = Roster::load(roster_path)?;
-        let entries = Feed::load(feed_path)?;
-        if let Some(last) = entries.last() {
+        let roster = Roster::load(roster_path)?;
+        let feed = Feed::load(feed_path)?;
+        if roster.is_none() && feed.last().is_some() {
+            return Err(format!(
+                "{} has messages but no team roster",
+                feed_path.display()
+            ));
+        }
+        let mut roster = roster.unwrap_or_default();
+        if let Some(last) = feed.last() {
             roster.advance_next_seq(last.seq);
         }
-        Ok(Self::from_parts(roster, Feed::from_entries(entries)))
+        Ok(Self::from_parts(roster, feed))
     }
 }
 
@@ -71,15 +82,14 @@ impl TeamStore {
     /// Member roles from the saved roster, cached while the store is unopened.
     pub(in crate::core) fn saved_roles(&self, roster_path: &Path) -> &[String] {
         self.saved.get_or_init(|| {
-            Roster::load(roster_path)
-                .map(|roster| {
-                    roster
-                        .members()
-                        .iter()
-                        .map(|member| member.role.clone())
-                        .collect()
-                })
-                .unwrap_or_default()
+            let Ok(Some(roster)) = Roster::load(roster_path) else {
+                return Vec::new();
+            };
+            roster
+                .members()
+                .iter()
+                .map(|member| member.role.clone())
+                .collect()
         })
     }
 
@@ -97,7 +107,12 @@ impl TeamStore {
         let mut access = self.access();
         if matches!(*access, Access::Unopened) {
             *access = match store.claim_team(root) {
-                Ok(Some(file)) => Access::Writer { _claim: file },
+                Ok(Some(file)) => {
+                    match finish_reset(&store.team_roster_path(root), &store.team_feed_path(root)) {
+                        Ok(()) => Access::Writer { _claim: file },
+                        Err(why) => Access::Reader(why),
+                    }
+                }
                 Ok(None) => Access::Reader(
                     "this repository's team is open in another pi — read-only here".into(),
                 ),
@@ -108,9 +123,20 @@ impl TeamStore {
     }
 }
 
-enum FeedOp {
-    Append(Arc<super::TeamEntry>),
-    Compact(Arc<Vec<Arc<super::TeamEntry>>>),
+// Keep the marker until every file is gone. Only the lock owner can finish a
+// reset, including one interrupted after removing just the roster.
+fn finish_reset(roster: &Path, feed: &Path) -> Result<(), String> {
+    let Some(marker) = pending_reset(roster)? else {
+        return Ok(());
+    };
+    for file in [backup(roster).as_path(), roster, feed, &marker] {
+        match std::fs::remove_file(file) {
+            Ok(()) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(format!("cannot clear {}: {e}", file.display())),
+        }
+    }
+    Ok(())
 }
 
 impl Core {
@@ -130,7 +156,10 @@ impl Core {
         match Team::load(&self.team_roster_path(), &self.team_feed_path()) {
             Ok(team) => self.team.replace_with(team),
             Err(why) => {
-                let why = format!("team file unreadable and no usable backup: {why}");
+                let why = claim.err().map_or_else(
+                    || format!("cannot load team: {why}"),
+                    |err| format!("{err} — cannot load team: {why}"),
+                );
                 *self.team_store.access() = Access::Reader(why.clone());
                 self.team_event(Event::System(why.clone()));
                 self.team.report_save(Some(&why));
@@ -141,25 +170,15 @@ impl Core {
             self.team.report_save(Some(&why));
             return;
         }
-        let fresh = self.team.is_primary_unset();
-        let reopened_primary = match self.reopen_primary() {
-            Ok(primary) => primary,
-            Err(why) => {
-                tracing::warn!(target: "pi::team", error = %why, "could not reopen the team's primary session");
-                self.team_event(Event::System(format!(
-                    "could not reopen the team's primary session: {why}"
-                )));
-                None
-            }
-        };
-        if let Some((session, workspace)) = reopened_primary {
-            self.team_event(Event::SetPrimary { session, workspace });
+        if let Err(why) = self.reopen_primary() {
+            tracing::warn!(target: "pi::team", error = %why, "could not reopen the team's primary session");
+            self.team_event(Event::System(format!(
+                "could not reopen the team's primary session: {why}"
+            )));
         }
         self.reopen_team_members();
-        if fresh && self.team.is_primary_unset() && self.session().role().is_none() {
-            let session = self.session().messages().session();
-            let workspace = self.session().root().to_owned();
-            self.team_event(Event::SetPrimary { session, workspace });
+        if self.team.is_primary_unset() && self.session().role().is_none() {
+            self.team_event(self.primary_event(self.sessions.front()));
         }
         let team_id = self.team_id();
         for session in self.sessions.all_mut() {
@@ -168,123 +187,93 @@ impl Core {
         self.sync_service_teammates();
     }
 
-    pub(super) fn execute_team_effects(&mut self, effects: Vec<Effect>) -> bool {
-        let mut director_cancelled = false;
-        let mut feed_ops = Vec::new();
-        let mut save_roster = false;
-        let mut consult = false;
-        let mut wake = Vec::new();
-
-        for effect in effects {
-            match effect {
-                Effect::SaveRoster => save_roster = true,
-                Effect::AppendFeed(entry) => feed_ops.push(FeedOp::Append(entry)),
-                Effect::CompactFeed(entries) => {
-                    feed_ops.clear();
-                    feed_ops.push(FeedOp::Compact(entries));
-                }
-                Effect::ConsultDirector => consult = true,
-                Effect::WakeMember(role) => wake.push(role),
-                Effect::DirectorCancelled => director_cancelled = true,
-            }
-        }
-
-        if (!feed_ops.is_empty() || save_roster) && self.naming && self.team_store.is_writer() {
-            let fallback = (!feed_ops.is_empty()).then(|| self.team.feed_snapshot());
-            let roster = save_roster.then(|| self.team.roster_snapshot());
-            let write = self.team_write_job(feed_ops, fallback, roster);
+    pub(super) fn execute_team_effects(&mut self, effects: Vec<Effect>) {
+        if self.naming && !effects.is_empty() && self.team_store.is_writer() {
+            let write = self.team_write_job(effects);
             crate::core::saves::behind(move || {
                 let _ = write();
             });
         }
-        if consult {
-            self.consult_director();
+    }
+
+    pub(in crate::core) fn save_team_event(&mut self, event: Event<'_>) -> Result<(), String> {
+        let effects = self.team.apply(event);
+        if self.naming && !effects.is_empty() {
+            crate::core::saves::now(self.team_write_job(effects))?;
         }
-        for role in wake {
-            self.wake_member(&role);
-        }
-        director_cancelled
+        Ok(())
+    }
+
+    pub(in crate::core) fn save_team(&self) -> Result<(), String> {
+        crate::core::saves::now(
+            self.team_write_job(vec![Effect::Feed(FeedWrite::Compact), Effect::SaveRoster]),
+        )
     }
 
     fn team_write_job(
         &self,
-        feed_ops: Vec<FeedOp>,
-        fallback: Option<Arc<Vec<Arc<super::TeamEntry>>>>,
-        roster: Option<Roster>,
+        effects: Vec<Effect>,
     ) -> impl FnOnce() -> Result<(), String> + Send + 'static {
+        let mut append = Vec::new();
+        let mut compact = false;
+        let mut save_roster = false;
+        for effect in effects {
+            match effect {
+                Effect::Feed(FeedWrite::Append(entry)) if !compact => append.push(entry),
+                Effect::Feed(_) => compact = true,
+                Effect::SaveRoster => save_roster = true,
+            }
+        }
+        // One final snapshot covers every mutation in this batch, including
+        // entries added after a compaction request or a failed earlier write.
+        let feed = (compact || !append.is_empty()).then(|| self.team.feed_snapshot());
+        let roster = save_roster.then(|| self.team.roster_snapshot());
         let unsaved = self.team.unsaved.clone();
         let access = self.team_store.clone();
-        let needs_compact = self.team_store.needs_compact.clone();
         let store = self.store.clone();
         let root = self.team_root.clone();
         move || {
             let saved = access.acquire(&store, &root).and_then(|()| {
-                if !feed_ops.is_empty() {
-                    let feed_path = store.team_feed_path(&root);
-                    let result = if needs_compact.load(Ordering::Acquire)
-                        && let Some(entries) = fallback.as_deref()
-                    {
-                        Feed::compact(&feed_path, entries)
+                if let Some(feed) = feed {
+                    let path = store.team_feed_path(&root);
+                    let result = if compact || access.needs_compact.load(Ordering::Acquire) {
+                        Feed::compact(&path, &feed)
                     } else {
-                        feed_ops.into_iter().try_for_each(|op| match op {
-                            FeedOp::Append(entry) => Feed::append(&feed_path, &entry),
-                            FeedOp::Compact(entries) => Feed::compact(&feed_path, &entries),
-                        })
+                        Feed::append(&path, &append)
                     };
-                    match result {
-                        Ok(()) => needs_compact.store(false, Ordering::Release),
-                        Err(e) => {
-                            needs_compact.store(true, Ordering::Release);
-                            return Err(format!("{}: {e}", feed_path.display()));
-                        }
-                    }
+                    access
+                        .needs_compact
+                        .store(result.is_err(), Ordering::Release);
+                    result.map_err(|e| format!("{}: {e}", path.display()))?;
                 }
                 if let Some(roster) = roster {
-                    let roster_path = store.team_roster_path(&root);
+                    let path = store.team_roster_path(&root);
                     roster
-                        .save(&roster_path)
-                        .map_err(|e| format!("{}: {e}", roster_path.display()))?;
+                        .save(&path)
+                        .map_err(|e| format!("{}: {e}", path.display()))?;
                 }
                 Ok(())
             });
-            if saved.is_err() || !needs_compact.load(Ordering::Acquire) {
+            if saved.is_err() || !access.needs_compact.load(Ordering::Acquire) {
                 super::record_save(&unsaved, saved.as_ref().err().map(String::as_str));
             }
             saved
         }
     }
 
-    pub(in crate::core) fn save_team_roster(&self) -> Result<(), String> {
-        crate::core::saves::now(self.team_write_job(
-            Vec::new(),
-            None,
-            Some(self.team.roster_snapshot()),
-        ))
-    }
-
-    pub(in crate::core) fn save_team(&self) -> Result<(), String> {
-        let snapshot = self.team.feed_snapshot();
-        let feed_ops = vec![FeedOp::Compact(snapshot.clone())];
-        crate::core::saves::now(self.team_write_job(
-            feed_ops,
-            Some(snapshot),
-            Some(self.team.roster_snapshot()),
-        ))
-    }
-
     pub(super) fn erase_team(&self) -> Result<(), String> {
         let roster_path = self.team_roster_path();
         let feed_path = self.team_feed_path();
         self.team_store.acquire(&self.store, &self.team_root)?;
+        let access = self.team_store.clone();
         crate::core::saves::now(move || {
-            for file in [backup(&roster_path), roster_path, feed_path] {
-                match std::fs::remove_file(&file) {
-                    Ok(()) => {}
-                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-                    Err(e) => return Err(format!("cannot clear {}: {e}", file.display())),
-                }
-            }
-            Ok(())
+            let marker = reset_marker(&roster_path);
+            tool::state::write_private(&marker, &[])
+                .map_err(|e| format!("cannot start team reset at {}: {e}", marker.display()))?;
+            finish_reset(&roster_path, &feed_path).inspect_err(|why| {
+                // Never append to a team another writer will finish clearing.
+                *access.access() = Access::Reader(why.clone());
+            })
         })
     }
 }
@@ -336,7 +325,7 @@ mod tests {
             "And auth".into(),
             None,
         );
-        Feed::append(&feed, team.entries().last().unwrap()).unwrap();
+        Feed::append(&feed, &team.entries()[1..]).unwrap();
         team.roster_snapshot().save(&roster).unwrap();
         std::fs::write(&roster, "{ truncated").unwrap();
         let loaded = Team::load(&roster, &feed).unwrap();
