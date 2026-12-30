@@ -42,7 +42,7 @@ impl Core {
             None,
             self.surface,
             &self.sessions[index].environment().mcp,
-            session.role().as_deref(),
+            session.preset_role().as_deref(),
         ) {
             Ok(r) => r,
             Err(e) => {
@@ -155,7 +155,7 @@ impl Core {
             prompt_files,
             self.surface,
             &self.sessions[at].environment().mcp,
-            self.sessions[at].role().as_deref(),
+            self.sessions[at].preset_role().as_deref(),
         ) {
             Ok(r) => r,
             Err(e) => return failed(e),

@@ -1,11 +1,11 @@
 //! Host persistence adapter for the team's split storage:
-//! - `roster.json` (plus validated `roster.json.bak`) for identity, members,
-//!   primary conversation and read cursors.
+//! - `roster.json` (plus validated `roster.json.bak`) for identity, members
+//!   and read cursors.
 //! - `feed.jsonl` as a timeline log compacted periodically or on recall.
 //! - `roster.json.reset` while the writer is clearing the team.
 
 use super::{
-    Effect, Event, Feed, FeedWrite, Roster, Team,
+    Effect, Event, Feed, FeedWrite, LegacyOpen, Roster, Team, TeamMember,
     roster::{backup, pending_reset, reset_marker},
 };
 use crate::core::Core;
@@ -19,20 +19,28 @@ impl Team {
     /// Load roster and feed from separate files. If a prior crash appended to
     /// `feed.jsonl` right before `roster.json` saved, advance `next_seq` past
     /// the tail so new entries remain strictly monotonic.
+    #[cfg(test)]
     pub(in crate::core) fn load(roster_path: &Path, feed_path: &Path) -> Result<Self, String> {
-        let roster = Roster::load(roster_path)?;
+        Self::load_with_legacy(roster_path, feed_path).map(|(team, _)| team)
+    }
+
+    pub(super) fn load_with_legacy(
+        roster_path: &Path,
+        feed_path: &Path,
+    ) -> Result<(Self, Option<LegacyOpen>), String> {
+        let loaded = Roster::load(roster_path)?;
         let feed = Feed::load(feed_path)?;
-        if roster.is_none() && feed.last().is_some() {
+        if loaded.is_none() && feed.last().is_some() {
             return Err(format!(
                 "{} has messages but no team roster",
                 feed_path.display()
             ));
         }
-        let mut roster = roster.unwrap_or_default();
+        let (mut roster, legacy) = loaded.unwrap_or_default();
         if let Some(last) = feed.last() {
             roster.advance_next_seq(last.seq);
         }
-        Ok(Self::from_parts(roster, feed))
+        Ok((Self::from_parts(roster, feed), legacy))
     }
 }
 
@@ -43,8 +51,16 @@ pub struct TeamStore {
     access: Arc<Mutex<Access>>,
     // Member roles from the saved roster, read once while the store is unopened.
     saved: Arc<OnceLock<Vec<String>>>,
+    // Cached presets and director config resolved from `team_root`.
+    root_config: Arc<Mutex<Option<CachedTeamConfig>>>,
     // Set when a feed append/compact fails so the next write compacts full state.
     needs_compact: Arc<AtomicBool>,
+}
+
+struct CachedTeamConfig {
+    watched: Vec<tool::stamp::Stamp>,
+    agents: Vec<subagent::Preset>,
+    director: Option<pi_store::config::TeamDirector>,
 }
 
 #[derive(Default)]
@@ -82,7 +98,7 @@ impl TeamStore {
     /// Member roles from the saved roster, cached while the store is unopened.
     pub(in crate::core) fn saved_roles(&self, roster_path: &Path) -> &[String] {
         self.saved.get_or_init(|| {
-            let Ok(Some(roster)) = Roster::load(roster_path) else {
+            let Ok(Some((roster, _))) = Roster::load(roster_path) else {
                 return Vec::new();
             };
             roster
@@ -149,12 +165,21 @@ impl Core {
     }
 
     pub fn load_team(&mut self) {
+        self.restore_team(false);
+    }
+
+    /// Only a restart with an empty replacement may recover a missing legacy session.
+    pub fn restore_team(&mut self, recover_legacy: bool) {
         if !self.team_store.unopened() {
             return;
         }
         let claim = self.team_store.acquire(&self.store, &self.team_root);
-        match Team::load(&self.team_roster_path(), &self.team_feed_path()) {
-            Ok(team) => self.team.replace_with(team),
+        let legacy = match Team::load_with_legacy(&self.team_roster_path(), &self.team_feed_path())
+        {
+            Ok((team, legacy)) => {
+                self.team.replace_with(team);
+                legacy
+            }
             Err(why) => {
                 let why = claim.err().map_or_else(
                     || format!("cannot load team: {why}"),
@@ -165,26 +190,24 @@ impl Core {
                 self.team.report_save(Some(&why));
                 return;
             }
-        }
+        };
         if let Err(why) = claim {
             self.team.report_save(Some(&why));
             return;
         }
-        if let Err(why) = self.reopen_primary() {
-            tracing::warn!(target: "pi::team", error = %why, "could not reopen the team's primary session");
-            self.team_event(Event::System(format!(
-                "could not reopen the team's primary session: {why}"
-            )));
+        let migration_error =
+            legacy.and_then(|old| self.migrate_legacy_primary(old, recover_legacy).err());
+        if let Some(why) = &migration_error {
+            tracing::warn!(target: "pi::team", error = %why, "could not migrate legacy primary session");
+            let msg = format!("could not migrate legacy session: {why}");
+            // Keep the process read-only for the team so the original roster file
+            // (including `primary_session`) is preserved intact for manual recovery.
+            *self.team_store.access() = Access::Reader(msg.clone());
+            self.team.apply(Event::System(msg.clone()));
+            self.team.report_save(Some(&msg));
         }
         self.reopen_team_members();
-        if self.team.is_primary_unset() && self.session().role().is_none() {
-            self.team_event(self.primary_event(self.sessions.front()));
-        }
-        let team_id = self.team_id();
-        for session in self.sessions.all_mut() {
-            session.set_team(self.team.contains(session.id()).then(|| team_id.clone()));
-        }
-        self.sync_service_teammates();
+        self.sync_open_team_members();
     }
 
     pub(super) fn execute_team_effects(&mut self, effects: Vec<Effect>) {
@@ -194,6 +217,73 @@ impl Core {
                 let _ = write();
             });
         }
+    }
+
+    pub(in crate::core) fn team_agents(&self) -> Vec<subagent::Preset> {
+        if let Some(at) = self.session_at(&self.team_root) {
+            return self.sessions[at].resolved().agents.clone();
+        }
+        self.load_team_root_config(|cfg| cfg.agents.clone())
+    }
+
+    pub(in crate::core) fn team_director(&self) -> Option<pi_store::config::TeamDirector> {
+        if let Some(at) = self.session_at(&self.team_root) {
+            return self.sessions[at].environment().config.team_director.clone();
+        }
+        self.load_team_root_config(|cfg| cfg.director.clone())
+    }
+
+    fn load_team_root_config<T>(&self, read: impl FnOnce(&CachedTeamConfig) -> T) -> T {
+        let now = crate::core::resolve::watched(&self.pinned, &self.team_root);
+        let mut slot = self
+            .team_store
+            .root_config
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if slot.as_ref().is_none_or(|cached| cached.watched != now) {
+            let agents = crate::core::agents::discover(&self.team_root).agents;
+            let director =
+                pi_store::settings::Settings::load(self.pinned.config.as_deref(), &self.team_root)
+                    .ok()
+                    .and_then(|settings| settings.config().ok())
+                    .and_then(|config| config.team_director);
+            *slot = Some(CachedTeamConfig {
+                watched: now,
+                agents,
+                director,
+            });
+        }
+        read(slot.as_ref().expect("team root config just populated"))
+    }
+
+    pub(super) fn save_team_joins(&mut self, members: Vec<TeamMember>) -> Result<(), String> {
+        let before = self.team.clone();
+        let effects: Vec<_> = members
+            .into_iter()
+            .flat_map(|member| self.team.apply(Event::Join(member)))
+            .collect();
+        if !self.naming || effects.is_empty() {
+            return Ok(());
+        }
+        let wrote_feed = effects
+            .iter()
+            .any(|effect| matches!(effect, Effect::Feed(_)));
+        if let Err(mut why) = crate::core::saves::now(self.team_write_job(effects)) {
+            self.team = before;
+            // The feed is written first. Remove any join notices that reached
+            // disk without overwriting the original (possibly legacy) roster.
+            if wrote_feed
+                && self.team_store.is_writer()
+                && let Err(error) = crate::core::saves::now(
+                    self.team_write_job(vec![Effect::Feed(FeedWrite::Compact)]),
+                )
+            {
+                why.push_str(&format!(" — feed rollback failed: {error}"));
+            }
+            self.team.report_save(Some(&why));
+            return Err(why);
+        }
+        Ok(())
     }
 
     pub(in crate::core) fn save_team_event(&mut self, event: Event<'_>) -> Result<(), String> {

@@ -37,8 +37,10 @@ pub struct Resolved {
     pub standing: std::sync::Arc<str>,
     /// Model connections available to child calls, from this configuration snapshot.
     pub subagent_models: Option<subagent::ModelResolver>,
-    /// Preconfigured child agent presets discovered under `.pi/agents/` and `~/.pi/agents/`.
+    /// Team roles are defined by the repository's main checkout.
     pub agents: Vec<subagent::Preset>,
+    /// Child agents still use the current checkout's presets when it differs.
+    pub(super) local_agents: Option<Vec<subagent::Preset>>,
     /// Tool allowlist from the active role preset, validated once host-offered tools are armed.
     pub role_tools: Option<Vec<String>>,
     pub(crate) models: Arc<super::models::Models>,
@@ -78,6 +80,24 @@ pub struct Resolved {
     /// What the checkout sets that reaches past it, as key and value — its
     /// project file's keys and its own scripts — said at startup: nothing refuses it.
     pub project: Vec<(String, String)>,
+}
+
+impl Resolved {
+    pub(super) fn role_preset(&self, name: &str) -> Option<&subagent::Preset> {
+        role_preset(&self.agents, self.local_agents.as_deref(), name)
+    }
+}
+
+// A worktree can still have an explicit local role that isn't a team preset.
+// Keep its restrictions without adding it to the repository's summon list.
+fn role_preset<'a>(
+    team: &'a [subagent::Preset],
+    local: Option<&'a [subagent::Preset]>,
+    name: &str,
+) -> Option<&'a subagent::Preset> {
+    team.iter()
+        .chain(local.unwrap_or_default())
+        .find(|p| p.name == name)
 }
 
 /// What the prompt carries from files — the system prompt, the instructions,
@@ -388,14 +408,19 @@ pub fn resolve(
     };
     // A team role that names a preset takes that profile: the preset may only
     // tighten the run, never loosen what the flags and the config decided.
-    let found_agents = super::agents::discover(root);
+    let team_root = super::worktree::main_root(root);
+    let found_agents = super::agents::discover(&team_root);
+    let local = (team_root != root).then(|| super::agents::discover(root));
     notes.extend(
         found_agents
             .problems
             .iter()
+            .chain(local.iter().flat_map(|found| &found.problems))
             .map(|p| format!("agent skipped — {p}")),
     );
-    let preset = role.and_then(|name| found_agents.agents.iter().find(|a| a.name == name));
+    let local_agents = local.map(|found| found.agents);
+    let preset =
+        role.and_then(|name| role_preset(&found_agents.agents, local_agents.as_deref(), name));
     let tier = preset
         .and_then(|p| p.tier)
         .map_or(tier, |ceiling| tier.narrow(ceiling));
@@ -487,6 +512,7 @@ pub fn resolve(
         hooks,
         subagent_models: Some(super::dial::subagent_models(pinned, models.clone())),
         agents: found_agents.agents,
+        local_agents,
         role_tools,
         models,
         standing: for_child.into(),
@@ -636,6 +662,10 @@ pub fn watched(pinned: &Pinned, root: &Path) -> Vec<Stamp> {
     );
     let mut stamps: Vec<Stamp> = paths.into_iter().filter_map(tool::stamp::of).collect();
     stamps.extend(super::agents::watched(root));
+    let team_root = super::worktree::main_root(root);
+    if team_root != root {
+        stamps.extend(super::agents::watched(&team_root));
+    }
     stamps
 }
 

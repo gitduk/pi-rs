@@ -3,14 +3,16 @@
 //! across every concurrently running session.
 
 use std::collections::VecDeque;
+use std::sync::Arc;
 
-use ratatui::text::Line;
+use ratatui::style::Style;
+use ratatui::text::{Line, Span};
 
 use super::row::{Row, StepMark};
 use super::scrollback::Scrollback;
 use super::view::{StreamKind, View, Views, front_view};
 use super::{THINKING, Ui, session_name};
-use crate::render::Paint;
+use crate::render::{Paint, Prefix};
 use pi_core::core::Core;
 use pi_core::core::session::Session;
 use pi_core::core::team::{TeamEntry, TeamKind, TeamSender};
@@ -143,24 +145,47 @@ fn append_entry(rows: &mut Scrollback, entry: &TeamEntry, paint: &Paint) -> bool
         }
         (TeamSender::User, _) => {
             if let Some(target) = &entry.target {
-                let header = Line::from(vec![
+                let mut header = Line::from(vec![
                     paint.span(&paint.theme.prompt.color, "You"),
-                    paint.span(&paint.theme.muted, " → "),
-                    paint.span(&paint.theme.emphasis, target.clone()),
+                    paint.span(&paint.theme.muted, " to "),
                 ]);
+                for (i, label) in target.split(", ").enumerate() {
+                    if i > 0 {
+                        header.push_span(paint.span(&paint.theme.muted, ", "));
+                    }
+                    header.push_span(paint.role_span(&paint.theme.emphasis, label));
+                }
                 rows.push(Row::notice(header));
             }
             rows.extend(Row::prompt(&entry.text, entry.at, paint));
         }
         (TeamSender::Member { .. }, kind) => {
-            let mut spans = vec![paint.span(&paint.theme.heading, entry.sender.label())];
+            let speaker = paint.role_span(&paint.theme.heading, entry.sender.label());
+            let accent = Style {
+                fg: speaker.style.fg,
+                ..Style::new()
+            };
+            let faded = paint.faded_style(accent, 50);
+            let margin = |first| {
+                Arc::new(Prefix {
+                    first: Span::styled("│ ", first).into(),
+                    rest: Span::styled("│ ", faded).into(),
+                    rule: false,
+                })
+            };
+            let mut spans = vec![speaker];
             if *kind == TeamKind::Ask {
                 spans.push(paint.span(&paint.theme.emphasis, " asks the person"));
             } else if let Some(summary) = &entry.tools_summary {
                 spans.push(paint.span(&paint.theme.muted, format!("{}{summary}", icons::PART_SEP)));
             }
-            rows.push(Row::notice(Line::from(spans)));
-            rows.extend(Row::answer(&entry.text, paint));
+            rows.push(Row::speaker(Line::from(spans)).with_margin(margin(accent)));
+            let body = margin(faded);
+            rows.extend(
+                Row::answer(&entry.text, paint)
+                    .into_iter()
+                    .map(|row| row.with_margin(body.clone())),
+            );
         }
         (TeamSender::System, _) => {
             rows.push(Row::notice(
@@ -173,11 +198,10 @@ fn append_entry(rows: &mut Scrollback, entry: &TeamEntry, paint: &Paint) -> bool
 
 fn build_live_dock(core: &Core, views: &Views, ui: &mut Ui) {
     let spin = StepMark::Out(ui.spinner).glyph();
-    let primary = core.default_recipient();
     let rows = &mut ui.team_live;
     let targets = &mut ui.team_live_sessions;
     for (session_idx, session) in core.sessions.iter().enumerate() {
-        if session_idx != primary && !core.team.contains(session.id()) {
+        if !core.team.contains(session.id()) {
             continue;
         }
         let token = session.token();
@@ -187,7 +211,9 @@ fn build_live_dock(core: &Core, views: &Views, ui: &mut Ui) {
         if !running && queued == 0 {
             continue;
         }
-        let who = session_badge(session, &core.team_root);
+        let who = session
+            .role()
+            .map_or_else(|| session.id().to_owned(), |role| format!("@{role}"));
         let status = session_live_status(view, running, queued);
         let mark = if running {
             ui.paint
@@ -195,12 +221,13 @@ fn build_live_dock(core: &Core, views: &Views, ui: &mut Ui) {
         } else {
             ui.paint.span(&ui.paint.theme.muted, "· ")
         };
-        let spans = vec![
-            mark,
-            ui.paint.span(&ui.paint.theme.emphasis, who),
-            ui.paint.span(&ui.paint.theme.muted, "  "),
-            ui.paint.span(&ui.paint.theme.muted, status),
-        ];
+        let mut spans = vec![mark, ui.paint.role_span(&ui.paint.theme.emphasis, who)];
+        if session.root() != core.team_root {
+            let wt = session_name(session);
+            let wt = if wt.is_empty() { "wt" } else { wt.as_str() };
+            spans.push(ui.paint.span(&ui.paint.theme.muted, format!(" [{wt}]")));
+        }
+        spans.push(ui.paint.span(&ui.paint.theme.muted, format!("  {status}")));
         if rows.is_empty() {
             rows.push(Line::default());
             targets.push(None);
@@ -211,19 +238,6 @@ fn build_live_dock(core: &Core, views: &Views, ui: &mut Ui) {
         ));
         targets.push(Some(session_idx));
     }
-}
-
-fn session_badge(session: &Session, main_repo: &std::path::Path) -> String {
-    let base = match session.role() {
-        Some(role) => format!("@{role}"),
-        None => "pi".to_string(),
-    };
-    if session.root() == main_repo {
-        return base;
-    }
-    let wt = session_name(session);
-    let wt = if wt.is_empty() { "wt" } else { wt.as_str() };
-    format!("{base} [{wt}]")
 }
 
 fn session_live_status(view: Option<&View>, running: bool, queued: usize) -> String {

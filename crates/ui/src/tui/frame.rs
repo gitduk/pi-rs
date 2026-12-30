@@ -710,6 +710,12 @@ impl Ui {
         if rows.is_empty() || width < 2 {
             return;
         }
+        // The first visible reply needs its speaker more than a repeated prompt.
+        if let Some(Target::Scrollback(idx, _)) = self.row_targets.first()
+            && view.surface.scrollback[*idx].is_speaker()
+        {
+            return;
+        }
         let Some(ask) = self.ask_heading(view) else {
             return;
         };
@@ -1051,11 +1057,11 @@ impl Ui {
             .filter(|k| !k.is_empty())
             .collect::<Vec<_>>()
             .join("/");
-        let owner = self
-            .question_owners
-            .get(&question.id)
-            .map(|who| format!("{who}{}", icons::PART_SEP))
-            .unwrap_or_default();
+        let mut line = Line::default();
+        if let Some(who) = self.question_owners.get(&question.id) {
+            line.push_span(self.paint.role_span(&theme.status.warn, who));
+            line.push_span(self.paint.span(&theme.muted, icons::PART_SEP));
+        }
         let asker = match &question.from {
             Asker::Background { name, .. } => format!("{name}{}", icons::PART_SEP),
             Asker::Tool { .. } => String::new(),
@@ -1065,8 +1071,8 @@ impl Ui {
             Part { at, of } if of > 1 => format!("{}/{of}{}", at + 1, icons::PART_SEP),
             _ => String::new(),
         };
-        let said = format!("{owner}{asker}{part}{}", question.text);
-        let mut team = width.saturating_sub(pi_store::text::width(&said));
+        let said = format!("{asker}{part}{}", question.text);
+        let mut remaining = width.saturating_sub(line.width() + pi_store::text::width(&said));
         let hint: String = [
             (key(Action::MenuMark), "mark"),
             (key(Action::MenuAccept), "take"),
@@ -1076,20 +1082,19 @@ impl Ui {
         ]
         .into_iter()
         .filter(|(k, _)| !k.is_empty())
-        .map(|(k, what)| format!("{}{k} {what}", icons::PART_SEP))
-        .take_while(|part| {
-            let fits = pi_store::text::width(part) <= team;
-            team = team.saturating_sub(pi_store::text::width(part));
-            fits
+        .map_while(|(k, what)| {
+            let hint = format!("{}{k} {what}", icons::PART_SEP);
+            remaining = remaining.checked_sub(pi_store::text::width(&hint))?;
+            Some(hint)
         })
         .collect();
-        Line::from(vec![
-            self.paint.span(&theme.status.warn, owner),
+        line.spans.extend([
             self.paint.span(&theme.muted, asker),
             self.paint.span(&theme.muted, part),
             self.paint.span(&theme.emphasis, question.text.clone()),
             self.paint.span(&theme.muted, hint),
-        ])
+        ]);
+        line
     }
 }
 

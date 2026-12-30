@@ -153,14 +153,42 @@ impl Paint {
         span
     }
 
+    /// A role keeps its hue across roster changes, worktrees and saved history.
+    pub(crate) fn role_span(&self, base: &Style, label: impl Into<String>) -> Span<'static> {
+        let mut span = self.span(base, label);
+        if self.color
+            && let Some(role) = span.content.strip_prefix('@')
+            && role != "all"
+            && !role.is_empty()
+        {
+            let hash = tool::stamp::fnv(role.as_bytes());
+            let hue = ((hash ^ (hash >> 32)) % 360_000) as f32 / 1000.0;
+            let lightness = match self.theme.syntax {
+                pi_store::theme::Syntax::CatppuccinLatte => 0.40,
+                _ => 0.73,
+            };
+            let hsl = ratatui::palette::Hsl::new(hue, 0.68, lightness);
+            span.style.fg = Some(ratatui::style::Color::from_hsl(hsl));
+            span.style = crate::theme::readable(span.style, self.background);
+        }
+        span
+    }
+
     /// Blend decorative foregrounds into the measured terminal background.
     pub(crate) fn faded(&self, style: &Style, strength: u16) -> ratatui::style::Style {
+        self.faded_style(style_to_ratatui(style), strength)
+    }
+
+    pub(crate) fn faded_style(
+        &self,
+        style: ratatui::style::Style,
+        strength: u16,
+    ) -> ratatui::style::Style {
         use ratatui::style::{Color, Modifier, Style as RStyle};
 
         if !self.color {
             return RStyle::default();
         }
-        let style = style_to_ratatui(style);
         let foreground = match style.fg {
             Some(Color::Rgb(r, g, b)) => Some((r, g, b)),
             None | Some(Color::Reset) => self.foreground,
@@ -464,15 +492,18 @@ impl Prefix {
         }
     }
 
+    pub(crate) fn body_width(&self, width: usize) -> usize {
+        width
+            .checked_sub(self.first.width())
+            .filter(|n| *n > 0)
+            .unwrap_or(width)
+    }
+
     pub fn fit_body(&self, mut line: Line<'static>, width: usize) -> Line<'static> {
-        if self.rule {
-            let team = width
-                .checked_sub(self.first.width())
-                .filter(|n| *n > 0)
-                .unwrap_or(width);
-            if let Some(span) = line.spans.first_mut() {
-                span.content = "─".repeat(team).into();
-            }
+        if self.rule
+            && let Some(span) = line.spans.first_mut()
+        {
+            span.content = "─".repeat(self.body_width(width)).into();
         }
         line
     }

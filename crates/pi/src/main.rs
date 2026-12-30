@@ -79,9 +79,9 @@ fn restart(core::Restart { sessions, flags }: core::Restart) -> Result<ExitCode>
 // the person reads, and the note the model does. The note points at the
 // built-in skills, since a released pi carries no checkout to read a changelog
 // from.
-fn updated(from: Option<&str>) -> Option<(String, String)> {
+fn updated(from: &str) -> (String, String) {
     let now = env!("CARGO_PKG_VERSION");
-    Some(match from? {
+    match from {
         was if was == now => (
             format!("restarted into a new build of v{now}"),
             format!(
@@ -98,6 +98,18 @@ fn updated(from: Option<&str>) -> Option<(String, String)> {
                  covers settings, providers and MCP."
             ),
         ),
+    }
+}
+
+// Older builds restarted an unfiled primary as a fresh session. A subsequent
+// restart may have saved just the update confirmations in that replacement.
+fn only_restart_notices(chat: &agent::session::Session) -> bool {
+    use agent::session::Entry;
+
+    let (notice, message) = updated(env!("CARGO_PKG_VERSION"));
+    chat.entries().chunks(2).all(|pair| {
+        matches!(pair, [Entry::Notice { text, .. }, Entry::Note { note, .. }]
+            if text == &notice && note == &message)
     })
 }
 
@@ -521,7 +533,9 @@ async fn interactive(start: Start, updated_from: Option<String>) -> Result<Ended
     core.enable_team_bridge();
     core.reopen(&args.sessions());
     if args.restore_team {
-        core.load_team();
+        let recover_primary =
+            updated_from.is_some() && core.session().session().is_some_and(only_restart_notices);
+        core.restore_team(recover_primary);
     }
     if args.role.is_some() {
         core.join_initial_role().map_err(anyhow::Error::msg)?;
@@ -535,7 +549,7 @@ async fn interactive(start: Start, updated_from: Option<String>) -> Result<Ended
     core.discover_unknown_model();
     core::update::watch();
     core::update::check(env!("CARGO_PKG_REPOSITORY"));
-    let out = tui::Tui::new(core, drivers, updated(updated_from.as_deref()))?
+    let out = tui::Tui::new(core, drivers, updated_from.as_deref().map(updated))?
         .run()
         .await;
     // Subagents handed their transcripts to a background save; wait for

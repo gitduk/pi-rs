@@ -5,8 +5,6 @@ use std::collections::HashSet;
 /// Who a message is addressed to.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Audience {
-    /// The primary team conversation.
-    Default,
     /// Explicitly addressed `@role` targets (deduplicated, in mention order).
     Roles(Vec<String>),
     /// Broadcast `@all` to active teammates.

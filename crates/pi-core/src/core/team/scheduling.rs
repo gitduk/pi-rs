@@ -375,15 +375,13 @@ impl Core {
             .clone()
             .filter(|tx| !tx.is_closed())
             .ok_or_else(|| job.ask("director unavailable"))?;
-        let at = self
-            .team_recipient()
-            .ok_or_else(|| job.ask("no team session"))?;
-        let default = &self.sessions[at];
-        let config = &default.environment().config;
-        let director = config
-            .team_director
-            .as_ref()
+        let director = self
+            .team_director()
             .ok_or_else(|| job.ask("director not configured"))?;
+        let redactor_at = self
+            .session_at(&self.team_root)
+            .or_else(|| self.first_team_member())
+            .ok_or_else(|| job.ask("no team session"))?;
         let mut eligible = Vec::new();
         let mut waiting = false;
         let mut permitted = false;
@@ -419,19 +417,15 @@ impl Core {
         let cfg = director
             .resolved()
             .ok_or_else(|| job.ask("director not configured"))?;
-        let redact = default.team_redactor();
+        let redact = self.sessions[redactor_at].team_redactor();
         let mut candidates = Vec::new();
         let mut members = Vec::new();
         for (member, at) in eligible {
             if member.role == "none" || redact(&member.role) != member.role {
                 continue;
             }
-            let preset = self.sessions[at]
-                .resolved()
-                .agents
-                .iter()
-                .find(|a| a.name == member.role)
-                .map(|a| {
+            let preset = self.sessions[at].preset_role().and_then(|role| {
+                self.sessions[at].resolved().role_preset(&role).map(|a| {
                     redact(&a.description)
                         .lines()
                         .next()
@@ -439,7 +433,8 @@ impl Core {
                         .chars()
                         .take(120)
                         .collect()
-                });
+                })
+            });
             members.push(director::Member {
                 role: member.role.clone(),
                 unread: self.team.has_unread(&member.session),
@@ -555,6 +550,7 @@ mod tests {
                         session: role.into(),
                         role: role.into(),
                         workspace: Default::default(),
+                        default_role: false,
                     })
                     .into(),
             },
@@ -576,7 +572,7 @@ mod tests {
         assert!(team.apply(pick("qa")).is_empty());
         team.schedule.pending = Some(pending());
         team.apply(Event::UserMessage {
-            audience: &Audience::Default,
+            audience: &Audience::All,
             body: "new task".into(),
         });
         team.apply(pick("qa"));

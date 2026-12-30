@@ -1962,7 +1962,7 @@ async fn team_live_click_head_trim_and_cost_scope() {
         .surface
         .scroll
         .top = Some(Anchor {
-        spot: Spot::Row(10, 0),
+        spot: Spot::Row(20, 0),
         rows: 0,
     });
     for i in 505..510 {
@@ -1982,6 +1982,6 @@ async fn team_live_click_head_trim_and_cost_scope() {
         Some(Anchor {
             spot: Spot::Row(idx, 0),
             ..
-        }) if idx < 10
+        }) if idx < 20
     ));
 }

@@ -20,8 +20,9 @@ use feed::{Feed, FeedWrite, Post};
 pub use feed::{TeamEntry, TeamKind, TeamSender, UNREAD_LIMIT_BYTES};
 pub(crate) use handoff::HandoffLimits;
 pub(super) use handoff::HandoffTool;
+pub(in crate::core) use roster::DEFAULT_ROLE;
 pub use roster::TeamMember;
-use roster::{MemberChange, Primary, Roster};
+use roster::{LegacyOpen, MemberChange, Roster};
 use scheduling::Schedule;
 pub use store::TeamStore;
 
@@ -197,7 +198,7 @@ impl Team {
         self.roster.member(role)
     }
 
-    fn member_for_session(&self, id: &str) -> Option<&TeamMember> {
+    pub(in crate::core) fn member_for_session(&self, id: &str) -> Option<&TeamMember> {
         self.roster.member_for_session(id)
     }
 
@@ -205,37 +206,12 @@ impl Team {
         self.roster.contains(id)
     }
 
-    fn primary(&self) -> &Primary {
-        self.roster.primary()
-    }
-
-    fn is_primary_unset(&self) -> bool {
-        self.roster.is_primary_unset()
-    }
-
-    pub(in crate::core) fn is_primary(&self, session_id: &str) -> bool {
-        self.roster.is_primary(session_id)
-    }
-
-    fn is_participant(&self, session_id: &str) -> bool {
-        !self.roster.members().is_empty()
-            && (self.roster.contains(session_id) || self.roster.is_primary(session_id))
-    }
-
     fn sender_for(&self, session_id: &str) -> Option<TeamSender> {
-        if let Some(member) = self.roster.member_for_session(session_id) {
-            Some(TeamSender::Member {
-                role: Some(member.role.clone()),
-                session: member.session.clone(),
-            })
-        } else if !self.roster.members().is_empty() && self.roster.is_primary(session_id) {
-            Some(TeamSender::Member {
-                role: None,
-                session: session_id.to_owned(),
-            })
-        } else {
-            None
-        }
+        let member = self.roster.member_for_session(session_id)?;
+        Some(TeamSender::Member {
+            role: Some(member.role.clone()),
+            session: member.session.clone(),
+        })
     }
 
     pub fn has_team_activity(&self) -> bool {
@@ -347,11 +323,6 @@ impl Team {
 pub(crate) enum Event<'a> {
     Join(TeamMember),
     Leave(String),
-    SetPrimary {
-        session: message::SessionId,
-        workspace: PathBuf,
-    },
-    ClearPrimary,
     UserMessage {
         audience: &'a Audience,
         body: String,
@@ -450,24 +421,6 @@ impl Team {
                     effects.push(Effect::SaveRoster);
                 }
             }
-            Event::SetPrimary { session, workspace } => {
-                if let Primary::Open { session: old, .. } = self.primary()
-                    && *old != session
-                {
-                    self.member_changed(old.clone().as_str(), &mut effects);
-                }
-                if self.roster.set_primary(session, workspace) {
-                    effects.push(Effect::SaveRoster);
-                }
-            }
-            Event::ClearPrimary => {
-                if let Primary::Open { session, .. } = self.primary() {
-                    self.member_changed(session.clone().as_str(), &mut effects);
-                }
-                if self.roster.clear_primary() {
-                    effects.push(Effect::SaveRoster);
-                }
-            }
             Event::UserMessage { audience, body } => {
                 if self.schedule.human() {
                     self.push_system(
@@ -476,7 +429,6 @@ impl Team {
                     );
                 }
                 let target = match audience {
-                    Audience::Default => None,
                     Audience::All => Some("@all".into()),
                     Audience::Roles(roles) => Some(crate::core::at_list(roles)),
                 };

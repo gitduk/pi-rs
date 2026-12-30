@@ -3,6 +3,7 @@
 
 use std::cell::{Cell, RefCell};
 use std::num::NonZeroUsize;
+use std::sync::Arc;
 
 use ratatui::style::Style as RStyle;
 use ratatui::text::{Line, Span};
@@ -33,7 +34,7 @@ pub use steps::{PendingTool, Stage, Step, StepMark, out_for};
 pub struct Row(
     Kind,
     Height,
-    Option<Box<render::Prefix>>,
+    Option<Arc<render::Prefix>>,
     Option<agent::session::EntryId>,
 );
 
@@ -206,6 +207,7 @@ enum Kind {
     // What the model answered, one row per markdown line, with what in it
     // reads as one. Its own kind, not a notice: it is half the conversation.
     Answer(Line<'static>, crate::unit::Units),
+    Speaker(Line<'static>),
     // A line of an answer's code block, indented by `CODE_INDENT`.
     CodeLine(Line<'static>),
     Code(Code),
@@ -365,6 +367,39 @@ impl Row {
         })
     }
 
+    pub(super) fn speaker(header: Line<'static>) -> Self {
+        Self::new(Kind::Speaker(header))
+    }
+
+    // Most lines in one reply share a margin. Lists and quotes keep their
+    // own markers inside it, including on continuation lines.
+    pub(super) fn with_margin(mut self, margin: Arc<render::Prefix>) -> Self {
+        if let Some(inner) = &mut self.2 {
+            let inner = Arc::make_mut(inner);
+            inner
+                .first
+                .spans
+                .splice(..0, margin.first.spans.iter().cloned());
+            inner
+                .rest
+                .spans
+                .splice(..0, margin.rest.spans.iter().cloned());
+        } else {
+            self.2 = Some(margin);
+        }
+        self
+    }
+
+    fn block_width(&self, width: usize) -> usize {
+        self.2
+            .as_ref()
+            .map_or(width, |prefix| prefix.body_width(width))
+    }
+
+    pub(super) fn is_speaker(&self) -> bool {
+        matches!(self.0, Kind::Speaker(_))
+    }
+
     /// A notice the transcript never gets: gone with a tidy, or a rebuild.
     pub fn aside(line: impl Into<Line<'static>>) -> Self {
         Self::new(Kind::Notice {
@@ -420,7 +455,7 @@ impl Row {
             .enumerate()
             .map(|(i, line)| {
                 let mut row = Self::notice(Line::from(paint.span(&paint.theme.muted, line)));
-                row.2 = Some(Box::new(if i == 0 {
+                row.2 = Some(Arc::new(if i == 0 {
                     prefix.clone()
                 } else {
                     render::Prefix::hanging(prefix.rest.clone())
@@ -481,7 +516,7 @@ impl Row {
                     render::Coded::Code => Self::new(Kind::CodeLine(r.line)),
                     render::Coded::Text => Self::new(Kind::Answer(r.line, r.units)),
                 };
-                row.2 = prefix.map(Box::new);
+                row.2 = prefix.map(Arc::new);
                 row
             })
         };
@@ -813,7 +848,7 @@ impl Row {
     pub fn badged(&self, paint: &Paint, width: usize) -> bool {
         match &self.0 {
             Kind::Code(_) => true,
-            Kind::Block(b) => b.badged(paint, width),
+            Kind::Block(b) => b.badged(paint, self.block_width(width)),
             _ => false,
         }
     }
@@ -837,7 +872,7 @@ impl Row {
             &tool::label(name, summary),
             false,
         )));
-        row.2 = Some(Box::new(render::Prefix::hanging(border)));
+        row.2 = Some(Arc::new(render::Prefix::hanging(border)));
         row
     }
 
@@ -849,7 +884,7 @@ impl Row {
             paint.span(&paint.theme.code, format!(" {name}")),
         ]);
         let mut row = Self::new(Kind::AttachedSkills { line, last: id });
-        row.2 = Some(Box::new(render::Prefix::hanging(border)));
+        row.2 = Some(Arc::new(render::Prefix::hanging(border)));
         row
     }
 
@@ -926,6 +961,7 @@ impl Row {
     fn full_len(&self) -> usize {
         match &self.0 {
             Kind::Answer(..)
+            | Kind::Speaker(_)
             | Kind::CodeLine(_)
             | Kind::Code(_)
             | Kind::Block(_)
@@ -1064,13 +1100,13 @@ impl Row {
     ) -> (Line<'static>, Option<Line<'static>>) {
         let (line, border) = match &self.0 {
             Kind::Said { border, body, .. } => (body.clone(), Some(border.clone())),
-            Kind::Answer(text, _) => (text.clone(), None),
+            Kind::Answer(text, _) | Kind::Speaker(text) => (text.clone(), None),
             Kind::Banner(banner) => (banner.line(i, paint, width), None),
             Kind::Lines(lines) => lines[i].clone(),
             Kind::AttachedSkills { line, .. } => (line.clone(), None),
             Kind::CodeLine(line) => (line.clone(), Some(Line::from(CODE_INDENT))),
             Kind::Code(c) => (c.line(paint), None),
-            Kind::Block(b) => (b.line(paint, width), None),
+            Kind::Block(b) => (b.line(paint, self.block_width(width)), None),
             Kind::Notice { text, times, .. } if *times == 1 => (text.clone(), None),
             Kind::Notice { text, times, .. } => {
                 // The count wears the muted style whatever the line it trails,
@@ -1145,7 +1181,7 @@ impl Row {
             Kind::Answer(_, units) => units.clone(),
             Kind::Relayed(r) => r.units(i),
             Kind::Steps(g) => g.units(i, paint),
-            Kind::Block(b) => b.units(paint, width),
+            Kind::Block(b) => b.units(paint, self.block_width(width)),
             _ => Vec::new(),
         }
     }
@@ -1155,16 +1191,16 @@ impl Row {
         paint: &Paint,
         width: usize,
         col: usize,
-    ) -> Option<(usize, std::sync::Arc<str>, crate::unit::Units)> {
+    ) -> Option<(usize, Arc<str>, crate::unit::Units)> {
         match &self.0 {
-            Kind::Block(block) => block.cell(paint, width, col),
+            Kind::Block(block) => block.cell(paint, self.block_width(width), col),
             _ => None,
         }
     }
 
     pub(super) fn cell_ranges(&self, paint: &Paint, width: usize, id: usize) -> crate::unit::Units {
         match &self.0 {
-            Kind::Block(block) => block.cell_ranges(paint, width, id),
+            Kind::Block(block) => block.cell_ranges(paint, self.block_width(width), id),
             _ => Vec::new(),
         }
     }

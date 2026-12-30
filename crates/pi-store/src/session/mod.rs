@@ -798,6 +798,12 @@ mod tests {
         let store = super::Store::new(tmp.path().join("s"));
         let ws = std::path::Path::new("/w");
         let session = Session::default();
+        let save_solo = || {
+            store
+                .save(ws, header("member", "m", None, 1), &session)
+                .unwrap()
+        };
+        save_solo();
         let at = store
             .save_with_team(
                 ws,
@@ -813,6 +819,9 @@ mod tests {
             store.choices(ws).is_empty(),
             "a teammate is not a resume choice"
         );
+        save_solo();
+        assert_eq!(Store::read(&at).unwrap().team, None);
+        assert_eq!(store.choices(ws)[0].id, "member");
     }
 
     // The workspace's directory goes with the last session in it that was

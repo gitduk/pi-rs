@@ -264,22 +264,13 @@ impl Ui {
         }
     }
 
-    // Every row muted, with `picked` highlighted once moved onto.
+    // The selection highlight takes precedence over a role's colour.
     pub(super) fn menu_table(
         &self,
         menu: &[MenuEntry],
         picked: Option<usize>,
         width: usize,
     ) -> Table<'static> {
-        let shown: Vec<String> = menu
-            .iter()
-            .map(|c| pi_store::text::screen_line(c.show()))
-            .collect();
-        let head = shown
-            .iter()
-            .map(|name| Line::raw(name).width())
-            .max()
-            .unwrap_or(0);
         let muted = self.rat_style(&self.paint.theme.muted);
         let chosen = self.rat_style(&self.paint.theme.menu.selected);
         let query = self.search_query().map(|(query, _)| query);
@@ -290,38 +281,45 @@ impl Ui {
             Constraint::Fill(1),
         ])
         .areas(Rect::new(0, 0, width as u16, 1));
-        let search = query.is_some()
-            && menu
-                .iter()
-                .all(|entry| matches!(entry, MenuEntry::Hit { .. }));
-        let rows = menu.iter().enumerate().map(|(at, entry)| {
+        let with_help = menu.iter().any(|entry| !entry.help().is_empty());
+        let mut head = 0;
+        let mut rows = Vec::with_capacity(menu.len());
+        for (at, entry) in menu.iter().enumerate() {
+            let name = pi_store::text::screen_line(entry.show());
+            if with_help {
+                head = head.max(Line::raw(&name).width());
+            }
             if let (MenuEntry::Hit { show, k }, Some(query)) = (entry, query) {
                 let text = found_text(show, *k, query, body.width as usize);
                 let line = super::search::marked(Line::raw(text), query, None, look, look);
-                return Row::new([Cell::from(line)]).style(muted);
+                rows.push(Row::new([Cell::from(line)]).style(muted));
+                continue;
             }
-            let name = Cell::from(shown[at].clone()).style(if Some(at) == picked {
-                chosen
+            let name = if Some(at) == picked {
+                Cell::from(name).style(chosen)
+            } else if matches!(entry, MenuEntry::Mention { .. }) && self.paint.color {
+                Cell::from(self.paint.role_span(&self.paint.theme.emphasis, name))
             } else {
-                muted
-            });
+                Cell::from(name).style(muted)
+            };
             let help = Cell::from(pi_store::text::screen_line(entry.help())).style(muted);
-            Row::new([name, help])
-        });
-        let widths = if search || menu.iter().all(|entry| entry.help().is_empty()) {
-            vec![Constraint::Fill(1)]
+            rows.push(Row::new([name, help]));
+        }
+        let table = if with_help {
+            Table::new(
+                rows,
+                [
+                    Constraint::Length(head.min(u16::MAX as usize) as u16),
+                    Constraint::Fill(1),
+                ],
+            )
         } else {
-            vec![
-                Constraint::Length(head.min(u16::MAX as usize) as u16),
-                Constraint::Fill(1),
-            ]
+            Table::new(rows, [Constraint::Fill(1)])
         };
-        Table::new(rows, widths)
-            .column_spacing(2)
-            .highlight_symbol(Line::styled(
-                marker,
-                self.rat_style(&self.paint.theme.prompt.color),
-            ))
+        table.column_spacing(2).highlight_symbol(Line::styled(
+            marker,
+            self.rat_style(&self.paint.theme.prompt.color),
+        ))
     }
 
     pub(super) fn step_menu(&mut self, action: Action) {

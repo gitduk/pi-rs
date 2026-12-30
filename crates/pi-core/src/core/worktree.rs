@@ -269,6 +269,18 @@ fn normalize_path(path: &Path) -> PathBuf {
     out
 }
 
+/// The branch currently named by the checkout's `HEAD`, or `None` outside a
+/// git repository or on a detached `HEAD`.
+pub fn read_head(root: &Path) -> Option<String> {
+    let gitdir = git_dir(root)?;
+    let head = std::fs::read_to_string(gitdir.join("HEAD")).ok()?;
+    Some(
+        head.strip_prefix("ref: refs/heads/")?
+            .trim_end()
+            .to_string(),
+    )
+}
+
 /// The main checkout of the repository holding `dir`, or `dir` outside one.
 /// Read off `.git` rather than asked of git: it runs on every resolve.
 pub fn main_root(dir: &Path) -> PathBuf {

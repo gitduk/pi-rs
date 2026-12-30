@@ -635,10 +635,7 @@ impl Tui {
         let mut stale_branches = false;
         let mut newly_asking: Vec<String> = Vec::new();
         let mut active_roles = Vec::new();
-        let team_primary = self
-            .core
-            .team_active()
-            .then(|| self.core.default_recipient());
+        let team_active = self.core.team_active();
         let mut team_cost = 0.0f64;
         let mut team_count = 0usize;
         let entries: Vec<(Mark, String)> = self
@@ -650,9 +647,8 @@ impl Tui {
                 let token = session.token();
                 let sid = session.id();
                 let role = session.role();
-                let member =
-                    (team_primary.is_some() || role.is_some()) && self.core.team.contains(sid);
-                if team_primary.is_some_and(|primary| at == primary || member) {
+                let member = self.core.team.contains(sid);
+                if team_active && member {
                     team_cost += session.spent().cost;
                     team_count += 1;
                 }
@@ -717,7 +713,7 @@ impl Tui {
                     cached.clone()
                 } else {
                     stale_branches = true;
-                    let branch = statusline::read_head(root);
+                    let branch = pi_core::core::worktree::read_head(root);
                     self.ui
                         .branch_seen
                         .insert(root.to_path_buf(), (now, branch.clone()));
@@ -1042,7 +1038,7 @@ impl Tui {
 
     // A different pi installed: become it once nothing on screen is half
     // done. Asked every pass; `restart` says when not yet.
-    fn restart_into_update(&self) -> Option<Ended> {
+    fn restart_into_update(&mut self) -> Option<Ended> {
         let version = core::update::newer()?;
         let settled = self.ui.read.is_none()
             && self.ui.editor.is_empty()
@@ -1053,7 +1049,13 @@ impl Tui {
         if !settled {
             return None;
         }
-        let restart = self.core.restart()?;
+        let restart = match self.core.restart() {
+            Ok(restart) => restart?,
+            Err(why) => {
+                self.ui.flash(why);
+                return None;
+            }
+        };
         tracing::info!(target: "pi::update", version = %version, "restarting into it");
         Some(Ended::Restart(restart))
     }
@@ -1411,7 +1413,7 @@ impl Tui {
             let session = &self.core.sessions[at];
             let owner = match session.role() {
                 Some(role) => format!("@{role}"),
-                None if multi => "pi".to_string(),
+                None if multi => session_name(session),
                 None => String::new(),
             };
             for q in executions.questions_for(session.root(), session.ctx().session()) {

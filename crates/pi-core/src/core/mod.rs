@@ -349,14 +349,14 @@ impl Core {
     /// What to start the installed pi with, or `None` while it would lose
     /// something: it takes up every session's transcript, in order, and nothing
     /// else this one holds.
-    pub fn restart(&self) -> Option<Restart> {
-        crate::core::update::launcher()?;
-        if self
-            .sessions
-            .iter()
-            .any(|session| session.is_running() || session.unsaved().is_some())
+    pub fn restart(&mut self) -> Result<Option<Restart>, String> {
+        if update::launcher().is_none()
+            || self
+                .sessions
+                .iter()
+                .any(|session| session.is_running() || session.unsaved().is_some())
         {
-            return None;
+            return Ok(None);
         }
         if let Some(executions) = &self.executions
             && self
@@ -364,7 +364,25 @@ impl Core {
                 .iter()
                 .any(|session| executions.busy(session.root()))
         {
-            return None;
+            return Ok(None);
+        }
+        self.restart_plan().map(Some)
+    }
+
+    fn restart_plan(&mut self) -> Result<Restart, String> {
+        let mut flags = self.pinned.args();
+        if !self.team.members().is_empty() && !self.team_store.read_only() {
+            // Every open team member (including an empty `@pi`) must be filed
+            // before restart so its ID survives and matches the saved roster.
+            for at in 0..self.sessions.len() {
+                let session = &self.sessions[at];
+                if self.team.contains(session.id())
+                    && !self.store.filed(session.root(), session.id())
+                {
+                    self.save_session(at).map_err(|e| not_saved(&e))?;
+                }
+            }
+            flags.push("--restore-team".into());
         }
         let sessions: Vec<_> = (self.sessions.iter())
             .map(|session| {
@@ -375,19 +393,15 @@ impl Core {
                 )
             })
             .collect();
-        let mut flags = self.pinned.args();
-        if !self.team.members().is_empty() && !self.team_store.read_only() {
-            flags.push("--restore-team".into());
-        }
         // The chat in front is where the person was typing, not what they come
         // back to: the team belongs to the repository, so the first session is
         // the one the next pi opens on.
         if sessions[0].1.is_none()
-            && let Some(role) = self.sessions.all()[0].role()
+            && let Some(role) = self.sessions.all()[0].preset_role()
         {
             flags.push(format!("--role={role}"));
         }
-        Some(Restart { sessions, flags })
+        Ok(Restart { sessions, flags })
     }
 
     /// Leave each saved session's executions beside its transcript, for the pi that
@@ -670,14 +684,17 @@ impl Core {
         let caller = self.session().token();
         let mut results = Vec::with_capacity(names.len());
         for (i, raw) in names.iter().enumerate() {
-            let outcome = parse_worktree_target(raw)
-                .and_then(|(name, set_role)| self.open_worktree_session(&origin, name, set_role));
+            let outcome = parse_worktree_target(raw).and_then(|(name, set_role)| {
+                if set_role {
+                    self.default_initiator(Some(caller), name)?;
+                }
+                self.open_worktree_session(&origin, name, set_role)
+            });
             match outcome {
                 Ok(mut res) => {
                     any_opened |= res.opened;
                     let saved = if raw.starts_with('@') {
-                        match self.join_member_from(self.sessions.front(), self.position_of(caller))
-                        {
+                        match self.join_member_from(self.sessions.front(), Some(caller)) {
                             Ok(saved) => saved,
                             Err(why) => return step_with_swap(any_opened, why),
                         }
@@ -757,6 +774,16 @@ impl Core {
         }
     }
 
+    pub(super) fn grant_default_role_at(&mut self, at: usize, role: String) {
+        let id = self.sessions[at].id().to_string();
+        self.sessions
+            .at_mut(at)
+            .set_role_with_source(Some(role.clone()), true);
+        if let Some(services) = &self.services {
+            services.set_role(&id, Some(&role));
+        }
+    }
+
     // The role rides with the session it was given to: `/role` refiles this
     // one and the next resume reads it back off the file.
     /// Dress the session in front as its role's preset: the brief is resolved
@@ -779,10 +806,10 @@ impl Core {
         let Some(resolve) = session.resolved().subagent_models.as_ref() else {
             return Vec::new();
         };
-        let Some(role) = session.role() else {
+        let Some(role) = session.preset_role() else {
             return Vec::new();
         };
-        let Some(preset) = session.resolved().agents.iter().find(|a| a.name == role) else {
+        let Some(preset) = session.resolved().role_preset(&role) else {
             return Vec::new();
         };
         if preset.models.is_empty() {
@@ -804,45 +831,38 @@ impl Core {
         // `/role @name` completes agent presets, so the mention mark rides along.
         let role = role.strip_prefix('@').unwrap_or(&role).trim();
         let role = (!role.is_empty()).then(|| role.to_string());
-        let id = self.session().id().to_string();
-        let had = self.session().role();
+        Step::Notice(self.change_role(role).map(notice).unwrap_or_else(|why| why))
+    }
+
+    fn change_role(&mut self, role: Option<String>) -> Result<Vec<String>, String> {
         if let Some(name) = &role {
-            if let Err(why) = self.ensure_team() {
-                return Step::Notice(why);
+            self.ensure_team()?;
+            if self.local_role(name, Some(self.session().id())).is_some() {
+                return Err(format!("another session already plays @{name}"));
             }
-            if self.local_role(name, Some(&id)).is_some() {
-                return Step::Notice(format!("another session already plays @{name}"));
-            }
-            if let Err(why) = self.check_team_role(self.sessions.front(), name) {
-                return Step::Notice(why);
-            }
+            self.check_team_role(self.sessions.front(), name)?;
         } else {
             self.load_team_for_member();
-            if let Err(why) = self.team_store.ensure_writable() {
-                return Step::Notice(why);
-            }
+            self.team_store.ensure_writable()?;
         }
+        // Loading the roster may have assigned the session its default name.
+        let id = self.session().id().to_owned();
         let mut said = vec![match &role {
             Some(role) => format!("{id} is now “{role}”"),
             None => format!("{id} plays no role again"),
         }];
-        if role == had {
-            if let Err(why) = self.join_member(self.sessions.front()) {
-                return Step::Notice(why);
-            }
-            return Step::Notice(notice(said));
+        if role == self.session().role() && !self.session().is_default_role() {
+            self.join_member(self.sessions.front())?;
+            return Ok(said);
         }
         if !self.session().queue().is_empty() {
-            return Step::Notice("wait for pending inputs before changing role".into());
+            return Err("wait for pending inputs before changing role".into());
         }
         let note = match &role {
             Some(name) => format!("This session's id is {id} and its team role is now @{name}."),
             None => format!("This session's team role was cleared (session {id})."),
         };
-        if let Err(why) = self.save_role_change(role.clone(), &note) {
-            return Step::Notice(why);
-        }
-        said.extend(self.apply_role());
+        self.save_role_change(role.clone(), &note)?;
         if let Some(role) = role {
             let member = team::TeamMember::of(self.session(), role);
             self.publish_member(member);
@@ -850,7 +870,9 @@ impl Core {
             self.sync_service_teammates();
             self.team_event(team::Event::Leave(id));
         }
-        Step::Notice(notice(said))
+        said.extend(self.rebuilt(None)?);
+        said.extend(self.apply_role_model());
+        Ok(said)
     }
 }
 
@@ -1719,7 +1741,7 @@ output_per_mtok = 5.0
         preset(
             &root,
             "coder",
-            "---\ndescription: Code author\nworkspace: worktree\n---\nWrite code.\n",
+            "---\ndescription: Code author\nworkspace: worktree\ntier: write\n---\nWrite code.\n",
         );
 
         let transport = std::sync::Arc::new(Recording::default());
@@ -1748,6 +1770,10 @@ output_per_mtok = 5.0
         assert_eq!(plan.local[0].role.as_deref(), Some("coder"));
         assert_eq!(core.sessions.len(), 2);
         let coder_pos = core.position_of(plan.local[0].token).unwrap();
+        assert_eq!(
+            core.sessions[coder_pos].resolved().ceiling,
+            tool::Tier::Write
+        );
         assert_ne!(
             core.sessions[coder_pos].root(),
             root.as_path(),
@@ -1787,13 +1813,17 @@ output_per_mtok = 5.0
             Step::Prompt { .. }
         ));
         assert_eq!(core.session().token(), plan.local[0].token);
-        for line in ["@coder，检查", "@all check"] {
+        for (line, expected) in [("@coder，检查", 1), ("@all check", 2)] {
             let Step::Route(route) = core.dispatch(Intent::Prompt(line.into())) else {
                 panic!("route {line}")
             };
-            assert_eq!(route.local.len(), 1);
-            assert_eq!(route.local[0].token, plan.local[0].token);
+            assert_eq!(route.local.len(), expected, "{line}");
+            if expected == 1 {
+                assert_eq!(route.local[0].token, plan.local[0].token);
+            }
         }
+        assert_eq!(core.sessions[0].role().as_deref(), Some("pi"));
+        assert!(core.sessions[0].is_default_role());
         core.sessions.show(0);
         core.builtin(Builtin::New);
         core.save_team().unwrap();
@@ -2109,7 +2139,12 @@ output_per_mtok = 5.0
         let mut resumed = a_repl(&root, transport.clone(), "model-a");
         resumed.load_team();
         assert!(resumed.team.has_team_activity());
-        assert_eq!(resumed.sessions.len(), 3, "the feed reopens @qa and @coder");
+        assert_eq!(
+            resumed.sessions.len(),
+            4,
+            "the feed reopens @pi, @qa and @coder beside the fresh session"
+        );
+        assert_eq!(resumed.team.members().len(), 3);
         assert_eq!(resumed.team_id(), team_id);
         assert!(
             resumed
@@ -2120,7 +2155,7 @@ output_per_mtok = 5.0
         );
         drop(resumed);
 
-        let mut explicit = a_repl(&root, transport, "model-a");
+        let mut explicit = a_repl(&root, transport.clone(), "model-a");
         explicit.resume(&member_id).expect("resume the teammate");
         assert!(
             !explicit.session().is_team_child(),
@@ -2133,9 +2168,71 @@ output_per_mtok = 5.0
         );
         assert_eq!(
             explicit.sessions.len(),
-            2,
-            "the teammate and the rest of the team reopen"
+            3,
+            "the teammate and the rest of the team (@pi, @coder) reopen"
         );
+        let default_id = explicit
+            .team
+            .members()
+            .iter()
+            .find(|member| member.default_role)
+            .unwrap()
+            .session
+            .clone();
+        drop(explicit);
+
+        // A bare role clear must detach even when loading the roster is what
+        // first assigns the default name to the resumed session.
+        let mut private = a_repl(&root, transport.clone(), "model-a");
+        private.resume(&default_id).unwrap();
+        private.builtin(Builtin::Role(String::new()));
+        assert!(!private.team_active());
+        assert!(!private.team.contains(&default_id));
+        drop(private);
+
+        // An older roster recorded `primary_session.Open` without putting it in
+        // `members`. A strict blank replacement recovers it into `@pi`.
+        let roster_path = store_path_for_test(&root);
+        let raw_roster = serde_json::json!({
+            "id": team_id,
+            "next_seq": 10,
+            "primary_session": {
+                "Open": {
+                    "session": "missing-old-primary",
+                    "workspace": root,
+                }
+            },
+            "members": serde_json::from_slice::<serde_json::Value>(
+                &std::fs::read(&roster_path).unwrap()
+            ).unwrap()["members"].as_array().unwrap()
+                .iter()
+                .filter(|m| m["role"] != "pi")
+                .cloned()
+                .collect::<Vec<_>>(),
+            "seen": {},
+        });
+        std::fs::write(
+            &roster_path,
+            serde_json::to_vec_pretty(&raw_roster).unwrap(),
+        )
+        .unwrap();
+        let mut replacement = a_repl(&root, transport, "model-a");
+        replacement.naming = true;
+        replacement.restore_team(true);
+        assert!(replacement.team_active());
+        let primary = replacement.session().id().to_owned();
+        assert_eq!(replacement.session().role().as_deref(), Some("pi"));
+        let saved_json = std::fs::read_to_string(&roster_path).unwrap();
+        assert!(!saved_json.contains("primary_session"), "{saved_json}");
+        replacement.step_session(true).unwrap();
+        assert!(replacement.team_active());
+        let restart = replacement.restart_plan().unwrap();
+        assert_eq!(restart.sessions[0].1.as_deref(), Some(primary.as_str()));
+        assert!(replacement.store.filed(&root, &primary));
+    }
+
+    fn store_path_for_test(root: &std::path::Path) -> std::path::PathBuf {
+        pi_store::session::Store::new(root.join("state")).team_roster_path(root)
     }
 
     #[test]
@@ -2182,7 +2279,156 @@ You are @{name}.
 
         let mut resumed = a_repl(&root, transport, "model-a");
         resumed.load_team();
-        assert_eq!(resumed.sessions.len(), 2, "only @coder comes back");
+        assert_eq!(resumed.sessions.len(), 3, "@pi and @coder come back");
         assert!(resumed.team.members().iter().all(|m| m.role != "qa"));
+        assert!(resumed.team.members().iter().any(|m| m.role == "pi"));
+    }
+
+    #[test]
+    fn default_pi_enrollment_isolates_preset_supports_rename_close_and_peers() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        // A preset named `pi` must not tighten permissions or change model on auto-enrollment.
+        preset(
+            &root,
+            "pi",
+            "---\nname: pi\ndescription: Restricted pi preset\ntier: read\ntools: [read]\n---\nRestricted.\n",
+        );
+        preset(
+            &root,
+            "researcher",
+            "---\nname: researcher\ndescription: Reads code\ntier: read\ntools: [read, grep]\n---\nResearch.\n",
+        );
+
+        let transport = std::sync::Arc::new(Recording::default());
+        let mut core = a_repl(&root, transport, "model-a");
+        core.naming = true;
+        let _ = core.reload();
+        let init_id = core.session().id().to_owned();
+        assert_eq!(core.session().resolved().ceiling, tool::Tier::Exec);
+
+        let Step::Route(plan) = core.dispatch(Intent::Prompt("@researcher discuss".into())) else {
+            panic!("expected route");
+        };
+        assert_eq!(core.session().id(), init_id);
+        assert_eq!(core.session().role().as_deref(), Some("pi"));
+        assert!(core.session().is_default_role());
+        assert_eq!(core.session().resolved().ceiling, tool::Tier::Exec);
+        assert_eq!(core.team.members().len(), 2);
+        let _ = plan;
+
+        // `/peers` lists `@pi` and `@researcher` with empty branch outside Git.
+        // External pi instances running on the host may append a summary row.
+        let listing = core.peers_listing();
+        assert!(listing.rows.len() >= 2, "{:?}", listing.rows);
+        assert_eq!(listing.rows[0].cells[0], "* @pi");
+        assert_eq!(listing.rows[0].cells[3], "");
+        assert_eq!(listing.rows[1].cells[0], "  @researcher");
+        assert_eq!(listing.rows[1].cells[3], "");
+
+        // `@pi @researcher` and `@all` each deliver 2 copies and publish 1 shared post.
+        let before = core.team.entries().len();
+        let Step::Route(both) = core.dispatch(Intent::Prompt("@pi @researcher sync".into())) else {
+            panic!("expected route");
+        };
+        assert_eq!(both.local.len(), 2);
+        core.deliver_route(
+            &both,
+            both.body.clone().into(),
+            crate::driver::Origin::Typed,
+        )
+        .unwrap();
+        assert_eq!(core.team.entries().len(), before + 1);
+        let _ = core.take_ready_inputs();
+
+        let before = core.team.entries().len();
+        let Step::Route(all) = core.dispatch(Intent::Prompt("@all status".into())) else {
+            panic!("expected route");
+        };
+        assert_eq!(all.local.len(), 2);
+        core.deliver_route(&all, all.body.clone().into(), crate::driver::Origin::Typed)
+            .unwrap();
+        assert_eq!(core.team.entries().len(), before + 1);
+        let _ = core.take_ready_inputs();
+
+        // Renaming `@pi` to `@dev` invalidates `@pi`.
+        core.builtin(Builtin::Role("dev".into()));
+        assert_eq!(core.session().role().as_deref(), Some("dev"));
+        assert!(!core.session().is_default_role());
+        assert!(core.team.members().iter().any(|m| m.role == "dev"));
+        assert!(core.team.members().iter().all(|m| m.role != "pi"));
+        // Closing `@dev` keeps `@researcher` active without electing a replacement.
+        core.close_session().expect("close @dev");
+        assert_eq!(core.team.members().len(), 1);
+        assert_eq!(core.team.members()[0].role, "researcher");
+        assert!(core.team.members().iter().all(|m| m.role != "dev"));
+        assert!(
+            core.store
+                .choices(&root)
+                .iter()
+                .any(|row| row.id == init_id)
+        );
+    }
+
+    #[test]
+    fn legacy_roster_migration_handles_closed_and_conflicts_safely() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let store = pi_store::session::Store::new(root.join("state"));
+        let roster_path = store.team_roster_path(&root);
+        let feed_path = store.team_feed_path(&root);
+        std::fs::create_dir_all(roster_path.parent().unwrap()).unwrap();
+        std::fs::write(&feed_path, b"").unwrap();
+
+        // Closed legacy primary with no members does not enroll anyone.
+        let closed = serde_json::json!({
+            "id": "team-closed",
+            "next_seq": 2,
+            "primary_session": "Closed",
+            "members": [],
+            "seen": {},
+        });
+        std::fs::write(&roster_path, serde_json::to_vec_pretty(&closed).unwrap()).unwrap();
+        let transport = std::sync::Arc::new(Recording::default());
+        let mut core = a_repl(&root, transport.clone(), "model-a");
+        core.load_team();
+        assert!(core.team.members().is_empty());
+        drop(core);
+
+        // Existing `@pi` member conflict stays read-only and preserves `primary_session`.
+        let conflict = serde_json::json!({
+            "id": "team-conflict",
+            "next_seq": 3,
+            "primary_session": { "Open": { "session": "old-p", "workspace": root } },
+            "members": [{ "session": "taken-pi", "role": "pi", "workspace": root }],
+            "seen": {},
+        });
+        let conflict_bytes = serde_json::to_vec_pretty(&conflict).unwrap();
+        std::fs::write(&roster_path, &conflict_bytes).unwrap();
+        let mut core = a_repl(&root, transport.clone(), "model-a");
+        core.load_team();
+        assert!(core.team_store.read_only());
+        assert_eq!(std::fs::read(&roster_path).unwrap(), conflict_bytes);
+        drop(core);
+
+        // Existing preset named `pi` also preserves original roster read-only.
+        preset(
+            &root,
+            "pi",
+            "---\nname: pi\ndescription: Pi preset\n---\nPreset.\n",
+        );
+        let preset_conflict = serde_json::json!({
+            "id": "team-preset-conflict",
+            "next_seq": 3,
+            "primary_session": { "Open": { "session": "old-p", "workspace": root } },
+            "members": [{ "session": "res-1", "role": "researcher", "workspace": root }],
+            "seen": {},
+        });
+        let preset_bytes = serde_json::to_vec_pretty(&preset_conflict).unwrap();
+        std::fs::write(&roster_path, &preset_bytes).unwrap();
+        let mut core = a_repl(&root, transport, "model-a");
+        core.load_team();
+        assert!(core.team_store.read_only());
+        assert_eq!(std::fs::read(&roster_path).unwrap(), preset_bytes);
     }
 }

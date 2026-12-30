@@ -64,19 +64,22 @@ fn format_external_section(heading: String, peers: &[&services::Peer], now: u64)
 fn format_team_section(snapshot: &TeamSnapshot) -> String {
     let mut lines = Vec::new();
     for member in &snapshot.members {
-        let who = match member.role.as_deref() {
-            Some(role) => format!("@{role}"),
-            None => "pi".to_string(),
-        };
+        let who = member
+            .role
+            .as_deref()
+            .map_or_else(|| member.session.clone(), |role| format!("@{role}"));
+        let branch =
+            worktree::read_head(&member.workspace).map_or_else(String::new, |b| format!(" ({b})"));
         let mut tags = vec![member.state];
         if member.is_self {
             tags.push("this session");
         }
         lines.push(format!(
-            "{} ({}) on {} [{}]",
+            "{} ({}) on {}{} [{}]",
             who,
             member.session,
             member.workspace.display(),
+            branch,
             tags.join(", "),
         ));
     }
@@ -238,21 +241,22 @@ impl super::Core {
 
         let mut rows = Vec::new();
         let mut local_ids = HashSet::with_capacity(self.sessions.len());
-        let default = self.default_recipient();
         for (i, session) in self.sessions.iter().enumerate() {
             local_ids.insert(session.id());
             let mark = if i == front { "*" } else { " " };
             let role = session.role();
+            let in_team = self.team.contains(session.id());
             let label = peer_label(mark, role.as_deref(), session.id());
             let state = self.session_state(session);
-            let state = if i != default && !self.team.contains(session.id()) {
+            let state = if !in_team {
                 format!("detached,{state}")
             } else {
                 state.to_owned()
             };
             let known_repo = (i == front).then_some(my_repo.as_path());
             let where_at = location_for(session.root(), known_repo);
-            rows.push(Row::new([label, state, where_at, session.id().to_string()]));
+            let branch = worktree::read_head(session.root()).unwrap_or_default();
+            rows.push(Row::new([label, state, where_at, branch]));
         }
 
         let mut other_workspaces = 0usize;

@@ -389,18 +389,6 @@ fn jobs_summary_of(
     })
 }
 
-// The branch as its git directory names it: a line of `HEAD`. Reading it is a
-// file read where naming it by git was a fork.
-pub(super) fn read_head(root: &std::path::Path) -> Option<String> {
-    let gitdir = pi_core::core::worktree::git_dir(root)?;
-    let head = std::fs::read_to_string(gitdir.join("HEAD")).ok()?;
-    Some(
-        head.strip_prefix("ref: refs/heads/")?
-            .trim_end()
-            .to_string(),
-    )
-}
-
 // Where the checkout stands in git: the branch it is on, then the lines its
 // worktree has changed against `HEAD`.
 pub(super) fn git_of(root: &std::path::Path) -> Option<statusline::Git> {
@@ -417,7 +405,7 @@ pub(super) fn git_of(root: &std::path::Path) -> Option<statusline::Git> {
     };
     // `symbolic-ref` still names the branch where `rev-parse` cannot resolve a
     // `HEAD` with no commit behind it; only a detached head reaches the latter.
-    let branch = read_head(root)
+    let branch = pi_core::core::worktree::read_head(root)
         .or_else(|| git(&["symbolic-ref", "--short", "HEAD"]))
         .or_else(|| git(&["rev-parse", "--abbrev-ref", "HEAD"]))?;
     let diff = git(&["diff", "--numstat", "HEAD"]).unwrap_or_default();

@@ -89,7 +89,7 @@ pub(super) struct Metadata {
     pub parent: Option<String>,
     // The team this session is a teammate of, by the team's own id rather than
     // any session's: the teammate outlives the chat it was started from.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(default)]
     pub team: Option<String>,
     pub touched: u64,
     pub rounds: usize,

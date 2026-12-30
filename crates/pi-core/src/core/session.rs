@@ -99,6 +99,19 @@ struct Checkout {
 // The session, and its newest compaction, as the prompt's files were read.
 pub(super) type ReadAt = (String, Option<EntryId>);
 
+struct Role {
+    name: Option<String>,
+    // Auto-assigned default member names (`@pi`) never bind a preset and are
+    // not written to `Metadata.role` on disk.
+    default: bool,
+}
+
+impl Role {
+    fn preset(&self) -> Option<String> {
+        self.name.as_ref().filter(|_| !self.default).cloned()
+    }
+}
+
 // Everything `/new` and `/resume` replace whole, so nothing of the session
 // being left survives into the next.
 struct SessionState {
@@ -116,7 +129,7 @@ struct SessionState {
     // the title a model wrote from the first thing it was asked.
     title: Arc<Mutex<Option<String>>>,
     // The part this pi plays in a team, kept with the session it was given to.
-    role: Arc<Mutex<Option<String>>>,
+    role: Arc<Mutex<Role>>,
     // Archive index hint. The loaded roster determines membership.
     team: Option<String>,
     // What the run in flight has cost so far, seeded when a run
@@ -221,7 +234,10 @@ impl SessionState {
             id,
             created,
             _claim: claim.map(Arc::new),
-            role: Arc::new(Mutex::new(role)),
+            role: Arc::new(Mutex::new(Role {
+                name: role,
+                default: false,
+            })),
             team: None,
             title: Arc::new(Mutex::new(title)),
             unsaved: Arc::default(),
@@ -248,7 +264,7 @@ pub(crate) struct Save {
     id: String,
     model: String,
     title: Arc<Mutex<Option<String>>>,
-    role: Arc<Mutex<Option<String>>>,
+    role: Arc<Mutex<Role>>,
     team: Option<String>,
     created: u64,
     unsaved: Arc<Mutex<Option<String>>>,
@@ -281,16 +297,16 @@ impl Save {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .clone();
-        let role = self
+        let saved_role = self
             .role
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .clone();
+            .preset();
         let header = session::Header {
             id: &self.id,
             model: &self.model,
             title: title.as_deref(),
-            role: role.as_deref(),
+            role: saved_role.as_deref(),
             created: self.created,
             spent,
         };
@@ -415,7 +431,13 @@ pub(crate) fn arm_with_team(
     if let Some(shelf) = &resolved.shelf {
         subagent = subagent.with_skills(shelf.clone());
     }
-    subagent = subagent.with_agents(resolved.agents.clone());
+    subagent = subagent.with_agents(
+        resolved
+            .local_agents
+            .as_ref()
+            .unwrap_or(&resolved.agents)
+            .clone(),
+    );
     // Changed from here on a fresh `Arc`, since the child holds this one: it
     // runs on the registry it came from, and only the session's copy carries the tool.
     offer_builtin(Arc::make_mut(&mut brief), Arc::new(subagent), &mut said);
@@ -534,6 +556,7 @@ pub fn a_resolved(standing: &str) -> Arc<Resolved> {
         hooks: Default::default(),
         subagent_models: None,
         agents: Vec::new(),
+        local_agents: None,
         role_tools: None,
         models: Arc::new(super::models::Models::new(&Default::default())),
         standing: standing.into(),
@@ -992,15 +1015,45 @@ impl Session {
             .role
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .name
             .clone()
     }
 
+    /// True when the current role is an auto-assigned default member name.
+    pub(super) fn is_default_role(&self) -> bool {
+        self.state
+            .role
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .default
+    }
+
+    /// Explicit role used to resolve agent presets and preset models.
+    pub(super) fn preset_role(&self) -> Option<String> {
+        self.state
+            .role
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .preset()
+    }
+
     pub fn set_role(&mut self, role: Option<String>) {
+        self.set_role_with_source(role, false);
+    }
+
+    pub(super) fn set_role_with_source(&mut self, role: Option<String>, default: bool) {
         *self
             .state
             .role
             .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner) = role;
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Role {
+            name: role,
+            default,
+        };
+    }
+
+    pub(super) fn team_id_opt(&self) -> Option<&str> {
+        self.state.team.as_deref()
     }
 
     /// What a row calls this session: the word the user gave it, else the
@@ -1218,7 +1271,10 @@ impl Core {
     ) -> Result<(), String> {
         let team = role.as_ref().map(|_| self.team_id());
         if let Some(mut written) = Written::of(self.session(), &self.store) {
-            written.save.role = Arc::new(Mutex::new(role.clone()));
+            written.save.role = Arc::new(Mutex::new(Role {
+                name: role.clone(),
+                default: false,
+            }));
             written.save.team = team.clone();
             written.save.unsaved = Arc::default();
             written.session.push_note(note.to_owned());
@@ -1247,10 +1303,6 @@ impl Core {
             self.sessions.at_mut(at).set_team(previous);
             super::not_saved(&e)
         })
-    }
-
-    fn is_active_primary(&self, id: &str) -> bool {
-        !self.team_store.read_only() && self.team.is_primary(id) && !self.team.members().is_empty()
     }
 
     /// The save a turn ends with: the same write, handed to the saver thread.
@@ -1428,7 +1480,7 @@ impl Core {
         claim: session::Claim,
         resolve_role: bool,
     ) -> Result<Vec<String>, String> {
-        let was_role = self.session().role();
+        let was_preset = self.session().preset_role();
         let (id, title, role, created) = (
             stored.id.clone(),
             stored.title.clone(),
@@ -1441,7 +1493,11 @@ impl Core {
         )
         .map_err(|e| refused("resume", e))?;
         let spent = stored.spent;
-        let team = self.team.contains(&id).then(|| self.team_id());
+        let member = self.team.member_for_session(&id).cloned();
+        let (role, default_role, team) = match member {
+            Some(m) => (Some(m.role), m.default_role, Some(self.team_id())),
+            None => (role, false, None),
+        };
         let kept =
             pi_store::statusline::Shown::read(&self.store.session_dir(self.session().root(), &id));
         let mut state = SessionState::new(
@@ -1453,6 +1509,13 @@ impl Core {
             Some(claim),
             kept,
         );
+        if default_role {
+            state
+                .role
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .default = true;
+        }
         state.team = team;
         state.messages = messages;
         // Only detach once the replacement has been fully validated.
@@ -1461,17 +1524,9 @@ impl Core {
             self.save_membership(self.sessions.front(), None)?;
             self.team_event(super::team::Event::Leave(was_id));
         }
-        let was_primary = self.is_active_primary(self.session().id());
         self.becomes(state);
         self.session().checkout.agent.meter.reset(spent);
-        if was_primary {
-            if self.session().role().is_none() {
-                self.team_event(self.primary_event(self.sessions.front()));
-            } else {
-                self.team_event(super::team::Event::ClearPrimary);
-            }
-        }
-        let mut notes = if resolve_role && self.session().role() != was_role {
+        let mut notes = if resolve_role && self.session().preset_role() != was_preset {
             self.apply_role()
         } else {
             Vec::new()
@@ -1574,8 +1629,6 @@ impl Core {
         said.insert(0, format!("now in {}", to.display()));
         if self.team.contains(&id) {
             self.join_member(self.sessions.front())?;
-        } else if self.is_active_primary(&id) {
-            self.team_event(self.primary_event(self.sessions.front()));
         }
         Ok(Step::Moved(crate::input::notice(said)))
     }
@@ -1746,13 +1799,7 @@ impl Core {
         name: &str,
         set_role: bool,
     ) -> Result<WorktreeOpened, String> {
-        let tree = super::worktree::enter(origin, name)
-            .map_err(|e| crate::input::refused("session", e))?;
-        if set_role && tree.main {
-            return Err(format!(
-                "cannot isolate @{name}: {name} names the main checkout"
-            ));
-        }
+        let tree = Self::session_tree(origin, name, set_role)?;
         let ws = tool::Workspace::new(&tree.path).map_err(|e| {
             crate::input::refused("session", anyhow::anyhow!("{}: {e}", tree.path.display()))
         })?;
@@ -1768,7 +1815,11 @@ impl Core {
             Ok(())
         };
         let already_here = ws.root() == self.session().root();
-        let (opened, mut notes) = if already_here {
+        let (opened, mut notes) = if already_here && set_role && self.session().role().is_none() {
+            self.open_session_with_role(ws, self.sessions.front(), Some(name))?;
+            self.fresh_session_with_role(None);
+            (true, Vec::new())
+        } else if already_here {
             check_role(self.session().role().as_deref())?;
             (false, Vec::new())
         } else {
@@ -1817,6 +1868,21 @@ impl Core {
         })
     }
 
+    fn session_tree(
+        origin: &Path,
+        name: &str,
+        set_role: bool,
+    ) -> Result<super::worktree::Tree, String> {
+        let tree = super::worktree::enter(origin, name)
+            .map_err(|e| crate::input::refused("session", e))?;
+        if set_role && tree.main {
+            return Err(format!(
+                "cannot isolate @{name}: {name} names the main checkout"
+            ));
+        }
+        Ok(tree)
+    }
+
     fn assign_worktree_role(
         &mut self,
         tree: &super::worktree::Tree,
@@ -1841,36 +1907,67 @@ impl Core {
         Some(role)
     }
 
-    /// Reuse a local role or open its preset. The caller restores focus.
+    /// Reuse a local role or open its preset against `team_root`. The caller restores focus.
     pub(super) fn open_role_session(
         &mut self,
         role: &str,
+        initiator: Option<u64>,
     ) -> Result<super::team::LocalTarget, String> {
         use super::team::LocalTarget;
-        let caller = self.session().token();
+        self.default_initiator(initiator, role)?;
         if let Some(at) = self.local_role(role, None) {
-            self.join_member_from(at, self.position_of(caller))?;
+            self.join_member_from(at, initiator)?;
             return Ok(LocalTarget::existing(&self.sessions[at]));
         }
         let preset = self
+            .team_agents()
+            .into_iter()
+            .find(|a| a.name == role)
+            .ok_or_else(|| format!("no active session or agent preset named @{role}"))?;
+        // A worktree selects the files for a new role. The current session
+        // and unrelated archives in that directory keep their own histories.
+        let root = if preset.workspace == subagent::WorkspaceMode::Worktree {
+            Self::session_tree(&self.team_root, role, true)?.path
+        } else {
+            self.team_root.clone()
+        };
+        let ws = tool::Workspace::new(&root)
+            .map_err(|e| refused("session", anyhow::anyhow!("{}: {e}", root.display())))?;
+        let caller = self.session().token();
+        let like = self.first_team_member().unwrap_or(self.sessions.front());
+        self.open_session_with_role(ws, like, Some(role))?;
+        let token = self.session().token();
+        let opened = self
             .session()
             .resolved()
             .agents
             .iter()
-            .find(|a| a.name == role)
-            .ok_or_else(|| format!("no active session or agent preset named @{role}"))?;
-
-        if preset.workspace == subagent::WorkspaceMode::Worktree {
-            let origin = self.session().root().to_path_buf();
-            self.open_worktree_session(&origin, role, true)?;
+            .find(|a| a.name == role);
+        let result = if opened != Some(&preset) {
+            Err(format!(
+                "preset @{role} changed while opening the session — reload and try again"
+            ))
         } else {
-            let ws = self.session().workspace().clone();
-            self.open_session_with_role(ws, self.sessions.front(), Some(role))?;
             self.fresh_session_with_role(Some(role.to_string()));
             self.push_role_note(role);
             let _ = self.apply_role_model();
+            self.join_member_from(self.sessions.front(), initiator)
+        };
+        if let Err(mut why) = result {
+            if let Some(at) = self.position_of(caller) {
+                self.sessions.show(at);
+            }
+            // Only the fresh target can be discarded. A reused role returns
+            // above and its original archive must survive a failed join.
+            if let Some(target) = self.take_session(token)
+                && target.queue().is_empty()
+                && self.store.filed(target.root(), target.id())
+                && let Err(e) = self.store.remove(target.root(), target.id())
+            {
+                why.push_str(&format!(" — could not discard unused session: {e:#}"));
+            }
+            return Err(why);
         }
-        self.join_member_from(self.sessions.front(), self.position_of(caller))?;
         Ok(LocalTarget {
             newly_spawned: true,
             ..LocalTarget::existing(self.session())
@@ -1897,15 +1994,10 @@ impl Core {
         self.load_team_for_member();
         let id = self.session().id().to_string();
         let member = self.team.contains(&id) && !self.team_store.read_only();
-        let prev_team = member
-            .then(|| self.session_mut().state.team.take())
-            .flatten();
-        if let Err(why) = self.leave("session") {
-            if let Some(team) = prev_team {
-                self.session_mut().set_team(Some(team));
-                self.sync_service_teammates();
-            }
-            return Err(why);
+        if member {
+            self.save_membership(self.sessions.front(), None)?;
+        } else {
+            self.leave("session")?;
         }
         let closing = self.session().token();
         let front = self.sessions.front();
@@ -1916,15 +2008,8 @@ impl Core {
         };
         self.sessions.show(next);
         self.take_session(closing);
-        let event = if member {
-            Some(super::team::Event::Leave(id))
-        } else if self.is_active_primary(&id) {
-            Some(super::team::Event::ClearPrimary)
-        } else {
-            None
-        };
-        if let Some(event) = event {
-            self.save_team_event(event)?;
+        if member {
+            self.save_team_event(super::team::Event::Leave(id))?;
         }
         Ok(Step::Notice(self.refresh_front()))
     }

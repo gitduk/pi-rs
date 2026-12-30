@@ -12,13 +12,27 @@ Releases before 3.0.0 are recorded in the commit history, not here.
 ### Breaking
 
 - **Team storage switched to split files under `team-<hash>/`.** pi now stores
-  the roster, primary session and read cursors in `roster.json` (with
-  `roster.json.bak`) and the timeline in append-only `feed.jsonl`, locked by
-  `.team.lock`. Previous `team-v2.json` files are left untouched and are not
-  imported.
+  the roster and read cursors in `roster.json` (with `roster.json.bak`) and the
+  timeline in append-only `feed.jsonl`, locked by `.team.lock`. Existing
+  `roster.json` entries with an active `primary_session.Open` migrate into
+  `members` as `@pi` when unambiguous; new writes omit `primary_session`.
+  Previous `team-v2.json` files are left untouched and are not imported.
 
 ### Changed
 
+- An unroled session that starts a team now joins the roster as `@pi`
+  (without applying a preset of the same name), so it can be mentioned,
+  stopped, handed off to, included in `@all`, and reopened through the same
+  member path as every other teammate. Direct `--role` and `/role` joins do
+  not create an extra `@pi`.
+- `/peers` shows `@role`, state, workspace, and Git branch (empty outside Git
+  or on a detached `HEAD`) for local sessions, keeping exact copyable IDs for
+  external instances. Team presets, new default member workspaces, and director
+  config resolve from the repository's main checkout (`team_root`).
+- A thin line runs down the left margin of each team reply, bright beside
+  the speaker and faded along the body. Role colours stay consistent in the
+  feed, live activity, questions and mention suggestions as teammates join or
+  leave.
 - A team member can use `handoff` to give a follow-up to one open teammate
   after a successful turn, even without a director. Independent work can
   start while other members are busy. The director now chooses only between
@@ -42,6 +56,16 @@ Releases before 3.0.0 are recorded in the commit history, not here.
 
 ### Fixed
 
+- Clearing a restored team role keeps subsequent messages private. Session
+  listings follow membership changes, including failed joins, and `/tell pi`
+  can reach a saved teammate before the team is open.
+- Explicit roles keep their preset permissions across resume, startup and
+  worktrees. Summoning a teammate in the current checkout preserves the
+  initiating conversation and refuses conflicting member names.
+- Automatic updates preserve and reopen every open team member (including an
+  empty `@pi`), refusing to restart when a required member save fails.
+  Legacy `primary_session.Open` rosters migrate safely on load and stay
+  read-only with original data intact on role/preset/archive conflicts.
 - Reassigning team work blocks late handoffs from the previous instruction.
   Automatic handoffs respect role permissions. When an automatic turn limit
   is reached, the feed lists each task that still needs an owner.
@@ -52,9 +76,11 @@ Releases before 3.0.0 are recorded in the commit history, not here.
 - Interrupted team resets finish when the next writer opens the team.
   A feed with a missing roster and no reset marker stays on disk and
   reports an error so a new team cannot inherit its messages.
-- Closing the primary team session keeps unrelated chats private. Rewinding
-  one recipient's history leaves other copies of a broadcast intact. Stopping
-  a session can no longer lose track of a queued team message during delivery.
+- Closing any team member (including `@pi`) keeps unrelated chats private
+  and leaves remaining teammates running without electing a replacement.
+  Rewinding one recipient's history leaves other copies of a broadcast intact.
+  Stopping a session can no longer lose track of a queued team message during
+  delivery.
 - Repeating `--role` reopens the existing member. A failed role save keeps
   the previous role and preset. Worktrees reject conflicting role requests.
 - Mentions recognize Chinese and dotted role names. `/session stop` offers

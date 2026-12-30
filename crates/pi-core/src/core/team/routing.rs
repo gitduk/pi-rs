@@ -15,10 +15,17 @@ use agent::session::Prompt;
 use std::sync::Arc;
 
 impl Core {
-    fn enter_team(&mut self) -> Result<(), String> {
+    /// Ensure the repository team is loaded and writable. Returns the caller's
+    /// session token when the team is still empty so a successful spawn can
+    /// enroll the initiating session under the default member name.
+    fn enter_team(&mut self) -> Result<Option<u64>, String> {
+        let initiator = self.session().token();
         self.ensure_team()?;
-        if self.team_active() || self.team.members().is_empty() {
-            return Ok(());
+        if self.team.members().is_empty() {
+            return Ok(Some(initiator));
+        }
+        if self.team_active() {
+            return Ok(None);
         }
         let previous = self.session();
         let token = previous.token();
@@ -28,14 +35,21 @@ impl Core {
             && previous.queue().is_empty()
             && previous.session().is_some_and(|chat| chat.is_empty())
             && !self.store.filed(previous.root(), previous.id());
-        self.select_session(self.default_recipient())?;
+        let Some(target) = self.first_team_member() else {
+            return Ok(None);
+        };
+        self.select_session(target)?;
         if blank {
             self.take_session(token);
         }
-        Ok(())
+        Ok(None)
     }
 
-    fn ensure_role_session(&mut self, role: &str) -> Result<LocalTarget, String> {
+    fn ensure_role_session(
+        &mut self,
+        role: &str,
+        initiator: Option<u64>,
+    ) -> Result<LocalTarget, String> {
         if let Some(member) = self.team.member(role) {
             return self
                 .sessions
@@ -46,11 +60,8 @@ impl Core {
                     format!("@{role} is unavailable — its session could not be opened")
                 });
         }
-        // Resolve presets and worktrees against the default workspace even
-        // while a different member is selected for inspection.
         let was = self.session().token();
-        self.sessions.show(self.default_recipient());
-        let result = self.open_role_session(role);
+        let result = self.open_role_session(role, initiator);
         if let Some(at) = self.position_of(was) {
             self.sessions.show(at);
         }
@@ -60,7 +71,7 @@ impl Core {
     fn known_roles(&self) -> Vec<String> {
         let mut known: Vec<String> = self.sessions.iter().filter_map(|s| s.role()).collect();
         let members = self.team.members().iter().map(|member| &member.role);
-        let presets = &self.sessions[self.default_recipient()].resolved().agents;
+        let presets = self.team_agents();
         for role in members.chain(presets.iter().map(|preset| &preset.name)) {
             if !known.contains(role) {
                 known.push(role.clone());
@@ -124,9 +135,10 @@ impl Core {
     // A bare mention brings a sleeping role into the team; a role already in
     // the team is woken to read the feed since its last turn and carry on.
     fn summon_roles_step(&mut self, roles: &[String], line: &str) -> Step {
-        if let Err(why) = self.enter_team() {
-            return Step::Notice(why);
-        }
+        let initiator = match self.enter_team() {
+            Ok(initiator) => initiator,
+            Err(why) => return Step::Notice(why),
+        };
         let mut started = Vec::new();
         let mut awake = Vec::new();
         for role in roles {
@@ -134,7 +146,7 @@ impl Core {
                 .team
                 .member(role)
                 .map(|member| self.team.has_unread(&member.session));
-            match self.ensure_role_session(role) {
+            match self.ensure_role_session(role, initiator) {
                 Ok(target) if target.newly_spawned => started.push(format!("@{role} is up")),
                 Ok(_) => match unread {
                     Some(true) => awake.push(role.clone()),
@@ -162,16 +174,6 @@ impl Core {
     fn route_step(&mut self, audience: Audience, body: String) -> Step {
         let mut notes = Vec::new();
         let local = match &audience {
-            Audience::Default => {
-                let target = LocalTarget::existing(&self.sessions[self.default_recipient()]);
-                notes.push(
-                    target
-                        .role
-                        .as_ref()
-                        .map_or_else(|| "sent to pi".into(), |role| format!("sent to @{role}")),
-                );
-                vec![target]
-            }
             Audience::All => {
                 let no_members = || {
                     Step::Notice("no teammates are active yet — mention e.g. @coder first".into())
@@ -202,12 +204,13 @@ impl Core {
                 targets
             }
             Audience::Roles(roles) => {
-                if let Err(why) = self.enter_team() {
-                    return Step::Notice(why);
-                }
+                let initiator = match self.enter_team() {
+                    Ok(initiator) => initiator,
+                    Err(why) => return Step::Notice(why),
+                };
                 let mut targets: Vec<LocalTarget> = Vec::with_capacity(roles.len());
                 for role in roles {
-                    let target = match self.ensure_role_session(role) {
+                    let target = match self.ensure_role_session(role, initiator) {
                         Ok(target) => target,
                         Err(why) => return Step::Notice(why),
                     };
@@ -237,17 +240,9 @@ impl Core {
         let text = text.trim_start();
         let audience = if matches!(target, "all" | "@all") {
             Audience::All
-        } else if let Some(session) = self.sessions.iter().find(|s| s.id() == target) {
-            if self.team.contains(target)
-                && let Some(role) = session.role()
-            {
-                Audience::Roles(vec![role])
-            } else if !self.team.members().is_empty()
-                && self
-                    .team_recipient()
-                    .is_some_and(|at| target == self.sessions[at].id())
-            {
-                Audience::Default
+        } else if self.sessions.iter().any(|s| s.id() == target) {
+            if let Some(member) = self.team.member_for_session(target) {
+                Audience::Roles(vec![member.role.clone()])
             } else {
                 return Step::Notice("that session is outside this team".into());
             }
@@ -255,20 +250,17 @@ impl Core {
             // Unlike parsed mentions, an explicit tell target can be an unknown
             // role. Resolve it before claiming the team or opening any sessions.
             let role = target.strip_prefix('@').unwrap_or(target).to_owned();
-            if !self.known_roles().contains(&role) {
+            let known = self.known_roles().contains(&role)
+                || self.team_store.unopened()
+                    && self
+                        .team_store
+                        .saved_roles(&self.team_roster_path())
+                        .contains(&role);
+            if !known {
                 if !target.starts_with('@') {
                     return self.external_tell_step(target, text);
                 }
-                if !self.team_store.unopened()
-                    || !self
-                        .team_store
-                        .saved_roles(&self.team_roster_path())
-                        .contains(&role)
-                {
-                    return Step::Notice(format!(
-                        "no active session or agent preset named @{role}"
-                    ));
-                }
+                return Step::Notice(format!("no active session or agent preset named @{role}"));
             }
             Audience::Roles(vec![role])
         };
@@ -300,34 +292,11 @@ impl Core {
     }
 
     pub(crate) fn team_participant(&self, at: usize) -> bool {
-        let session = &self.sessions[at];
-        !self.team.members().is_empty()
-            && !self.team_store.read_only()
-            && (self.team.contains(session.id())
-                || self.team.is_primary(session.id()) && session.role().is_none())
+        !self.team_store.read_only() && self.team.contains(self.sessions[at].id())
     }
 
     pub fn team_active(&self) -> bool {
         self.team_participant(self.sessions.front())
-    }
-
-    /// Primary session for team configuration and explicit delivery by ID.
-    pub fn default_recipient(&self) -> usize {
-        self.team_recipient().unwrap_or(self.sessions.front())
-    }
-
-    // Closing the primary must never promote a detached conversation.
-    pub(super) fn team_recipient(&self) -> Option<usize> {
-        let mut fallback = None;
-        for (at, s) in self.sessions.iter().enumerate() {
-            if self.team.is_primary(s.id()) && s.role().is_none() {
-                return Some(at);
-            }
-            if fallback.is_none() && self.team.contains(s.id()) {
-                fallback = Some(at);
-            }
-        }
-        fallback
     }
 
     pub fn admit_prompt(
@@ -345,12 +314,13 @@ impl Core {
             let shown = line
                 .unwrap_or_else(|| admitted.prompt().shown_text())
                 .to_owned();
-            let audience = self
+            let role = self
                 .team
                 .member_for_session(self.session().id())
-                .map_or(Audience::Default, |member| {
-                    Audience::Roles(vec![member.role.clone()])
-                });
+                .expect("team_active requires roster membership")
+                .role
+                .clone();
+            let audience = Audience::Roles(vec![role]);
             self.team_event(Event::UserMessage {
                 audience: &audience,
                 body: shown,
@@ -386,15 +356,8 @@ impl Core {
                 .position_of(target.token)
                 .filter(|&i| self.sessions[i].id() == target.session_id)
                 .ok_or("target session changed")?;
-            let current = match plan.audience {
-                Audience::Default => {
-                    !self.team.members().is_empty() && Some(at) == self.team_recipient()
-                }
-                _ => {
-                    self.team.contains(&target.session_id)
-                        && self.sessions[at].role() == target.role
-                }
-            };
+            let current =
+                self.team.contains(&target.session_id) && self.sessions[at].role() == target.role;
             if !current {
                 return Err("team recipient changed before delivery".into());
             }
@@ -407,7 +370,6 @@ impl Core {
         // One recipient can recall a pending line. A broadcast may already
         // be running elsewhere, so no single queue can take it back.
         let recall = match &plan.audience {
-            Audience::Default => Some(plan.body.clone()),
             Audience::Roles(roles) if roles.len() == 1 => {
                 Some(format!("@{} {}", roles[0], plan.body))
             }

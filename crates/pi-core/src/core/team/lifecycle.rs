@@ -1,6 +1,6 @@
 use super::{
-    Event, Primary, Roster, Team, TeamMember, TeamMemberSnapshot, TeamPresetSnapshot, TeamRequest,
-    TeamSnapshot,
+    DEFAULT_ROLE, Event, LegacyOpen, Roster, Team, TeamMember, TeamMemberSnapshot,
+    TeamPresetSnapshot, TeamRequest, TeamSnapshot,
 };
 use crate::core::{Core, session::Session, worktree};
 use std::collections::HashSet;
@@ -35,47 +35,102 @@ impl Core {
         self.team_store.ensure_writable()
     }
 
-    /// Bring back the primary in its own checkout, leaving the caller selected.
-    pub(super) fn reopen_primary(&mut self) -> Result<(), String> {
-        if self.team.members().is_empty() {
-            return Ok(());
-        }
-        let Primary::Open {
+    /// Migrate a legacy `primary_session.Open` entry into `roster.members` with
+    /// the default role, preserving original IDs, workspaces and explicit roles.
+    pub(super) fn migrate_legacy_primary(
+        &mut self,
+        legacy: LegacyOpen,
+        recover_legacy: bool,
+    ) -> Result<(), String> {
+        let LegacyOpen {
             session: id,
             workspace: root,
-        } = self.team.primary()
-        else {
-            return Ok(());
-        };
-        if self.sessions.iter().any(|s| s.id() == id.as_str())
-            || !root.is_dir()
-            || worktree::main_root(root) != self.team_root
-        {
+        } = legacy;
+        if self.team.contains(id.as_str()) {
             return Ok(());
         }
-        // Never relocate an archive on an implicit reopen.
-        let at = self.store.path_of(root, id.as_str());
-        if !at.path.try_exists().map_err(|e| e.to_string())? {
-            return Ok(());
+        if self.team.member(DEFAULT_ROLE).is_some() {
+            return Err(format!(
+                "another member already plays @{DEFAULT_ROLE}; legacy session {} left untouched",
+                id.as_str()
+            ));
+        }
+        if self.team_agents().iter().any(|a| a.name == DEFAULT_ROLE) {
+            return Err(format!(
+                "preset @{DEFAULT_ROLE} already exists; legacy session {} left untouched",
+                id.as_str()
+            ));
+        }
+        if !root.is_dir() || worktree::main_root(&root) != self.team_root {
+            return Err(format!(
+                "legacy session {} workspace {} is missing or outside this repository",
+                id.as_str(),
+                root.display()
+            ));
+        }
+        let team_id = self.team_id();
+        if let Some(at) = self.sessions.iter().position(|s| s.id() == id.as_str()) {
+            let s = &self.sessions[at];
+            if s.root() != root
+                || s.preset_role().is_some()
+                || s.team_id_opt().is_some_and(|t| t != team_id)
+            {
+                return Err(format!(
+                    "open session {} does not match the legacy team record",
+                    id.as_str()
+                ));
+            }
+            return self.enroll_default_member(at);
+        }
+        // Never relocate an archive on an implicit migration.
+        let at_path = self.store.path_of(&root, id.as_str());
+        if !at_path.path.try_exists().map_err(|e| e.to_string())? {
+            // Older restarts gave an unfiled primary a new ID. Only the sole
+            // empty, unassigned session in the original checkout can replace it.
+            let front = self.session();
+            if recover_legacy
+                && front.root() == root
+                && front.role().is_none()
+                && front.title().is_none()
+                && front.team_id_opt().is_none()
+                && !self.team.contains(front.id())
+                && self
+                    .sessions
+                    .iter()
+                    .all(|s| s.id() == front.id() || self.team.contains(s.id()))
+            {
+                return self.enroll_default_member(self.sessions.front());
+            }
+            return Err(format!(
+                "legacy session {} archive is missing at {}",
+                id.as_str(),
+                at_path.path.display()
+            ));
         }
         let claim = self
             .store
-            .claim(root, id.as_str())
+            .claim(&root, id.as_str())
             .map_err(|e| format!("{e:#}"))?;
-        let stored = pi_store::session::Store::read(&at).map_err(|e| format!("{e:#}"))?;
+        let stored = pi_store::session::Store::read(&at_path).map_err(|e| format!("{e:#}"))?;
         if std::path::Path::new(&stored.workspace) != root
             || stored.role.is_some()
-            || stored.team.is_some()
+            || stored.team.as_deref().is_some_and(|t| t != team_id)
         {
-            return Ok(());
+            return Err(format!(
+                "legacy session {} metadata conflicts with migration",
+                id.as_str()
+            ));
         }
-        let was = self.sessions.front();
-        let ws = tool::Workspace::new(root).map_err(|e| e.to_string())?;
-        self.open_session(ws, was)?;
+        let was_token = self.session().token();
+        let like = self.first_team_member().unwrap_or(self.sessions.front());
+        let ws = tool::Workspace::new(&root).map_err(|e| e.to_string())?;
+        self.open_session_with_role(ws, like, None)?;
         let token = self.session().token();
         let model = stored.model.clone();
         if let Err(why) = self.adopt_session_in(stored, claim, false) {
-            self.sessions.show(was);
+            if let Some(pos) = self.sessions.position_of(was_token) {
+                self.sessions.show(pos);
+            }
             self.take_session(token);
             return Err(why);
         }
@@ -83,8 +138,71 @@ impl Core {
             let notes = self.rejoin(&model);
             self.note_resolved(notes);
         }
-        self.sessions.show(was);
+        let opened_at = self.sessions.front();
+        let result = self.enroll_default_member(opened_at);
+        if let Some(pos) = self.sessions.position_of(was_token) {
+            self.sessions.show(pos);
+        }
+        if result.is_err() {
+            self.take_session(token);
+        }
+        result
+    }
+
+    fn enroll_default_member(&mut self, at: usize) -> Result<(), String> {
+        self.check_default_available(at)?;
+        self.save_joins(at, TeamMember::default_of(&self.sessions[at]), None)
+    }
+
+    fn check_default_available(&self, at: usize) -> Result<(), String> {
+        if self
+            .local_role(DEFAULT_ROLE, Some(self.sessions[at].id()))
+            .is_some()
+        {
+            return Err(format!("another session already plays @{DEFAULT_ROLE}"));
+        }
         Ok(())
+    }
+
+    /// Check before opening a target, and again when reusing an existing session.
+    pub(in crate::core) fn default_initiator(
+        &self,
+        token: Option<u64>,
+        role: &str,
+    ) -> Result<Option<usize>, String> {
+        let Some(at) = token.and_then(|token| self.position_of(token)) else {
+            return Ok(None);
+        };
+        let session = &self.sessions[at];
+        if !self.team.members().is_empty()
+            || session.role().is_some()
+            || worktree::main_root(session.root()) != self.team_root
+        {
+            return Ok(None);
+        }
+        if role == DEFAULT_ROLE {
+            return Err(format!(
+                "cannot assign @{DEFAULT_ROLE} to both sessions — assign a role with /role first"
+            ));
+        }
+        self.check_default_available(at)?;
+        Ok(Some(at))
+    }
+
+    pub(super) fn sync_open_team_members(&mut self) {
+        let team_id = self.team_id();
+        for session in self.sessions.all_mut() {
+            if let Some(member) = self.team.member_for_session(session.id()) {
+                session.set_team(Some(team_id.clone()));
+                session.set_role_with_source(Some(member.role.clone()), member.default_role);
+                if let Some(services) = &self.services {
+                    services.set_role(session.id(), Some(&member.role));
+                }
+            } else {
+                session.set_team(None);
+            }
+        }
+        self.sync_service_teammates();
     }
 
     pub(super) fn reopen_team_members(&mut self) {
@@ -93,7 +211,7 @@ impl Core {
             return;
         }
         let was_front = self.sessions.ahead().token();
-        let like = self.default_recipient();
+        let like = self.first_team_member().unwrap_or(self.sessions.front());
         for member in members {
             if self.sessions.iter().any(|s| s.id() == member.session) {
                 continue;
@@ -118,19 +236,18 @@ impl Core {
                     target: "pi::session",
                     session = %member.session,
                     workspace = %member.workspace.display(),
-                    "saved team teammate session could not be reopened"
+                    "saved team member session could not be reopened"
                 );
                 continue;
             };
             let Ok(ws) = tool::Workspace::new(&member.workspace) else {
                 continue;
             };
-            if self
-                .open_session_with_role(ws, like, Some(&member.role))
-                .is_err()
-            {
+            let preset_role = (!member.default_role).then_some(member.role.as_str());
+            if self.open_session_with_role(ws, like, preset_role).is_err() {
                 continue;
             }
+            let saved_model = stored.model.clone();
             if self.adopt_session_in(stored, claim, false).is_err() {
                 let token = self.session().token();
                 if let Some(pos) = self.sessions.position_of(was_front) {
@@ -139,11 +256,15 @@ impl Core {
                 self.take_session(token);
                 continue;
             }
-            let role = Some(member.role);
-            if self.session().role() != role {
-                self.grant_role(role);
+            if member.default_role {
+                self.grant_default_role_at(self.sessions.front(), member.role);
+                if self.pinned.model.is_none() && self.session().model() != saved_model {
+                    let notes = self.rejoin(&saved_model);
+                    self.note_resolved(notes);
+                }
+            } else {
+                let _ = self.apply_role_model();
             }
-            let _ = self.apply_role_model();
         }
         if let Some(pos) = self.sessions.position_of(was_front) {
             self.sessions.show(pos);
@@ -176,7 +297,7 @@ impl Core {
                 limit,
                 reply,
             } => {
-                let page = if self.team.is_participant(&caller_session) {
+                let page = if self.team.contains(&caller_session) {
                     self.team.unread_page(&caller_session, before, limit)
                 } else {
                     None
@@ -194,12 +315,15 @@ impl Core {
         }
     }
 
-    /// The primary conversation and open members in session order.
+    /// Open roster members in session order.
     pub fn team_sessions(&self) -> impl Iterator<Item = &Session> {
-        let primary = self.team_recipient().map(|at| self.sessions[at].id());
+        self.sessions.iter().filter(|s| self.team.contains(s.id()))
+    }
+
+    pub(in crate::core) fn first_team_member(&self) -> Option<usize> {
         self.sessions
             .iter()
-            .filter(move |s| Some(s.id()) == primary || self.team.contains(s.id()))
+            .position(|s| self.team.contains(s.id()))
     }
 
     fn team_snapshot(&self, caller_session: &str) -> TeamSnapshot {
@@ -214,14 +338,13 @@ impl Core {
             })
             .collect();
         let open: HashSet<_> = self.sessions.iter().filter_map(Session::role).collect();
-        let presets = self.sessions[self.default_recipient()]
-            .resolved()
-            .agents
-            .iter()
+        let presets = self
+            .team_agents()
+            .into_iter()
             .filter(|a| !open.contains(&a.name))
             .map(|a| TeamPresetSnapshot {
-                name: a.name.clone(),
-                description: a.description.clone(),
+                name: a.name,
+                description: a.description,
             })
             .collect();
         TeamSnapshot {
@@ -262,26 +385,23 @@ impl Core {
             return Err(format!("another member already plays @{role}"));
         }
         let root = self.sessions[at].root();
-        let primary = self.sessions[self.default_recipient()].root();
-        if worktree::main_root(root) != self.team_root
-            || (primary != root && worktree::main_root(primary) != self.team_root)
-        {
+        if worktree::main_root(root) != self.team_root {
             return Err("cannot join a team from another repository".into());
         }
         Ok(())
     }
 
-    /// Join explicitly. Return whether this already saved the session.
+    /// Join explicitly without enrolling a separate initiator session.
     pub(in crate::core) fn join_member(&mut self, at: usize) -> Result<bool, String> {
         self.join_member_from(at, None)
     }
 
-    /// Join explicitly, preserving `primary_hint` as the team primary when
-    /// the team is still fresh and the caller opened a role session.
+    /// Join explicitly, enrolling `initiator_hint` under the default member name
+    /// when this action starts a new team from an unroled session.
     pub(in crate::core) fn join_member_from(
         &mut self,
         at: usize,
-        primary_hint: Option<usize>,
+        initiator_hint: Option<u64>,
     ) -> Result<bool, String> {
         self.team_store.ensure_writable()?;
         let session = &self.sessions[at];
@@ -289,44 +409,69 @@ impl Core {
             return Ok(false);
         };
         self.check_team_role(at, &role)?;
-        let member = TeamMember::of(session, role);
+        let member = TeamMember::of(session, role.clone());
         if self.team.members().contains(&member) && session.is_team_child() {
             return Ok(false);
         }
-        self.save_membership(at, Some(self.team_id()))?;
-        self.publish_member_from(member, primary_hint);
+        let initiator = self.default_initiator(initiator_hint, &role)?;
+        self.save_joins(at, member, initiator)?;
         Ok(true)
     }
 
-    pub(in crate::core) fn primary_event(&self, at: usize) -> Event<'static> {
-        Event::SetPrimary {
-            session: self.sessions[at].messages().session(),
-            workspace: self.sessions[at].root().to_owned(),
+    /// File both sessions before publishing either new address. The automatic
+    /// name lives only in the roster, so it can wait for the write to succeed.
+    fn save_joins(
+        &mut self,
+        at: usize,
+        member: TeamMember,
+        initiator: Option<usize>,
+    ) -> Result<(), String> {
+        let team_id = self.team_id();
+        let mut previous = Vec::new();
+        let default = initiator.or(member.default_role.then_some(at));
+        let result = (|| {
+            for index in std::iter::once(at).chain(initiator) {
+                let old = self.sessions[index].team_id_opt().map(str::to_owned);
+                self.save_membership(index, Some(team_id.clone()))?;
+                previous.push((index, old));
+            }
+            let mut members = Vec::with_capacity(2);
+            if let Some(index) = initiator {
+                members.push(TeamMember::default_of(&self.sessions[index]));
+            }
+            members.push(member);
+            self.save_team_joins(members)
+        })();
+        if let Err(mut why) = result {
+            for (index, team) in previous {
+                self.sessions.at_mut(index).set_team(team);
+                if let Err(e) = self.save_session(index) {
+                    why.push_str(&format!(
+                        " — rollback failed: {}",
+                        crate::core::not_saved(&e)
+                    ));
+                }
+            }
+            return Err(why);
         }
+        if let Some(index) = default {
+            self.grant_default_role_at(index, DEFAULT_ROLE.to_owned());
+        }
+        self.sync_service_teammates();
+        Ok(())
     }
 
     pub(in crate::core) fn publish_member(&mut self, member: TeamMember) {
-        self.publish_member_from(member, None);
-    }
-
-    fn publish_member_from(&mut self, member: TeamMember, primary_hint: Option<usize>) {
         self.sync_service_teammates();
-        let mut effects = Vec::new();
-        if self.team.is_primary_unset() {
-            let at = primary_hint.unwrap_or_else(|| self.default_recipient());
-            if self.sessions[at].role().is_none() {
-                effects = self.team.apply(self.primary_event(at));
-            }
-        }
-        effects.extend(self.team.apply(Event::Join(member)));
-        self.execute_team_effects(effects);
+        self.team_event(Event::Join(member));
     }
 
     pub fn join_initial_role(&mut self) -> Result<(), String> {
+        let requested = self.session().role();
         self.ensure_team()?;
         let initial = self.session();
-        if let Some(role) = initial.role()
-            && let Some(member) = self.team.member(&role)
+        if let Some(role) = requested.as_deref()
+            && let Some(member) = self.team.member(role)
             && member.session != initial.id()
             && !self.store.filed(initial.root(), initial.id())
             && let Some(at) = self.sessions.iter().position(|s| s.id() == member.session)
@@ -334,23 +479,25 @@ impl Core {
             let token = initial.token();
             self.sessions.show(at);
             self.take_session(token);
+        }
+        if requested.is_some() && self.session().preset_role() != requested {
+            let notes = self.change_role(requested)?;
+            self.note_resolved(notes);
             return Ok(());
         }
         self.join_member(self.sessions.front()).map(|_| ())
     }
 
     /// Whether the saved roster puts `session` in the repository team, as a
-    /// member or as its primary (which is not itself in the roster).
+    /// member or as an unmigrated legacy `primary_session.Open`.
     pub(in crate::core) fn saved_session_in_team(&self, session: &Session) -> bool {
-        let Ok(Some(roster)) = Roster::load(&self.team_roster_path()) else {
+        let Ok(Some((roster, legacy))) = Roster::load(&self.team_roster_path()) else {
             return false;
         };
         roster.contains(session.id())
-            || matches!(
-                roster.primary(),
-                Primary::Open { session: primary, workspace }
-                    if primary.as_str() == session.id() && workspace.as_path() == session.root()
-            )
+            || legacy.is_some_and(|old| {
+                old.session.as_str() == session.id() && old.workspace.as_path() == session.root()
+            })
     }
 
     pub(in crate::core) fn clear_team(&mut self) -> Result<String, String> {
@@ -374,7 +521,15 @@ impl Core {
         }
         for at in 0..self.sessions.len() {
             if self.sessions[at].is_team_child() {
-                self.sessions.at_mut(at).set_team(None);
+                let id = self.sessions[at].id().to_owned();
+                let session = self.sessions.at_mut(at);
+                session.set_team(None);
+                if session.is_default_role() {
+                    session.set_role(None);
+                    if let Some(services) = &self.services {
+                        services.set_role(&id, None);
+                    }
+                }
                 if let Err(e) = self.save_session(at) {
                     notes.push(crate::core::not_saved(&e));
                 }
