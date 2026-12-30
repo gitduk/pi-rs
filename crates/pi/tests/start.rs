@@ -337,7 +337,14 @@ fn a_large_reply_stores_only_final_messages() {
         "{types:?}\n{text}"
     );
     assert_eq!(text.matches("greeting-input-marker").count(), 1);
-    assert_eq!(text.matches("greeting-reply-marker").count(), 1);
+    // A title the model wrote from this reply may carry its marker in a meta
+    // record when it lands in time; only the turn's own records are judged.
+    let replies: usize = records
+        .iter()
+        .filter(|record| record["type"] != "meta")
+        .map(|record| record.to_string().matches("greeting-reply-marker").count())
+        .sum();
+    assert_eq!(replies, 1);
     assert_eq!(records[2]["status"], "done");
     let saved = Store::read(&path).unwrap();
     assert_eq!(saved.session.entries().len(), 2);
