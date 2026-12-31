@@ -10,6 +10,7 @@ mod execute;
 mod firefly;
 mod frame;
 mod keys;
+mod layout;
 pub(crate) mod statusline;
 pub use keys::WORDS;
 mod menu;

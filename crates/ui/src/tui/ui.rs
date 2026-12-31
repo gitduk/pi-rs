@@ -9,8 +9,9 @@ use ratatui::text::Span;
 
 use super::browse::Read;
 use super::editor::Editor;
+use super::layout::Regions;
 use super::menu::{List, Lists};
-use super::mouse::{Regions, Target};
+use super::mouse::Target;
 use super::row::Row;
 use super::screen::Screen;
 use super::view::View;
@@ -154,9 +155,8 @@ pub(super) struct Ui {
     pub(super) drawn_width: usize,
     // What the mouse has selected, drawn reversed until the next press.
     pub(super) selection: Option<super::select::Selection>,
-    // The last press: where, when, how many in a row there, and whether the
-    // pointer has moved since — a drag rather than a click.
-    pub(super) press: Option<Press>,
+    // Active press state and multi-click timing.
+    pub(super) gesture: super::mouse::Gesture,
     // Where the frame's regions landed last. The click handler reads them
     // back: a screen row only means something inside a named region.
     pub(super) regions: Regions,
@@ -261,6 +261,8 @@ impl Ui {
     // view, and the state that was that session's. A search found its hits
     // there, and gives the line back first.
     pub(super) fn leave_session(&mut self, view: &mut View) {
+        self.gesture.cancel();
+        self.selection = None;
         self.leave_background();
         self.search_close(view);
         view.draft = self.editor.take_composing();
@@ -359,7 +361,7 @@ impl Ui {
             drawn: Vec::new(),
             drawn_width: 0,
             selection: None,
-            press: None,
+            gesture: super::mouse::Gesture::default(),
             live_tools_shown: false,
             show_thinking: false,
             persist_thinking: false,
@@ -474,17 +476,6 @@ impl Ui {
         self.set_vim(&core.config().vim);
         self.refresh_model_page(core, view);
     }
-}
-
-/// A left press in the transcript, kept to tell a click from a drag and a
-/// double click from two singles.
-pub(super) struct Press {
-    pub(super) at: super::select::Point,
-    pub(super) when: Instant,
-    pub(super) count: u8,
-    pub(super) moved: bool,
-    // The execution a click on its row opens: no double click there, only this.
-    pub(super) execution: Option<u64>,
 }
 
 // A command opened under its row, and what it has to show there.

@@ -17,6 +17,22 @@ Releases before 3.0.0 are recorded in the commit history, not here.
   `:line:column` suffix names, with hover underlining the target. Links in a
   teammate's reply resolve against that member's workspace, and `file://` URIs
   are accepted.
+- Collapsed groups of tool calls and reasoning now show up to three rows
+  by default. Individual steps can still expand in place to seven rows when
+  space allows.
+
+### Fixed
+
+- Right-clicking a path in `label:src/main.rs`, `label：src/main.rs` or
+  `参见（src/main.rs）` opens just the file. Line and column suffixes still work.
+- Clicking a grouped tool call opens the full text on a separate page when
+  an argument or output line is too wide to fit.
+- If a tool group scrolls between mouse press and release, the click no
+  longer opens a different step.
+- In search and reading views, you can start a text selection by dragging
+  from the jobs indicator.
+- Redrawing collapsed tool calls reuses syntax highlighting for unchanged
+  headings, reducing work on each refresh.
 
 ## 3.3.2 - 2026-12-30
 

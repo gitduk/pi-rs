@@ -5,9 +5,7 @@ use super::menu::MenuEntry;
 use super::ui::LastPress;
 use super::view::{Doing, View};
 use super::{Asked, Deed, Ui};
-use crossterm::event::{
-    Event as TermEvent, KeyCode, KeyEvent, KeyEventKind, KeyModifiers, MouseEventKind,
-};
+use crossterm::event::{Event as TermEvent, KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 use pi_core::core::session::Session;
 use pi_core::input::Builtin;
 use pi_core::input::{self, Intent};
@@ -100,22 +98,14 @@ impl Ui {
                 }
                 return Asked::Own(Deed::Nothing);
             }
-            TermEvent::Mouse(mouse) => {
-                if matches!(mouse.kind, MouseEventKind::Down(_))
-                    && !self.jobs_at(mouse.column, mouse.row)
-                {
-                    if self.command_row_at(mouse.row).is_some() {
-                        self.background_focus = None;
-                    } else {
-                        self.leave_background();
-                    }
-                }
-                return self.mouse(session, view, mouse);
-            }
+            TermEvent::Mouse(mouse) => return self.handle_mouse(session, view, mouse),
             // The terminal reports the window losing or regaining the person's
             // attention; nothing here reads a key, so it changes no view.
             TermEvent::FocusGained | TermEvent::FocusLost => {
                 self.focused = matches!(event, TermEvent::FocusGained);
+                if !self.focused {
+                    self.gesture.cancel();
+                }
                 tracing::info!(target: "pi::focus", focused = self.focused, "terminal focus");
                 return Asked::Own(Deed::Nothing);
             }
@@ -577,74 +567,6 @@ impl Ui {
                 last.typed = true;
             }
         }
-    }
-
-    // The wheel turns a group's window under the pointer while it can move,
-    // and otherwise scrolls what is shown.
-    fn mouse(
-        &mut self,
-        session: &Session,
-        view: &mut View,
-        mouse: crossterm::event::MouseEvent,
-    ) -> Asked {
-        match mouse.kind {
-            MouseEventKind::ScrollUp | MouseEventKind::ScrollDown => {
-                let up = matches!(mouse.kind, MouseEventKind::ScrollUp);
-                self.selection = None;
-                if self.session_strip_at(mouse.column, mouse.row) {
-                    return Asked::Own(Deed::StepSession(!up));
-                }
-                if !self.wheel_window(view, mouse.column, mouse.row, up) {
-                    self.scroll_view(view, up, 1);
-                }
-            }
-            MouseEventKind::Moved => self.on_mouse_move(view, mouse.column, mouse.row),
-            MouseEventKind::Drag(crossterm::event::MouseButton::Left) => {
-                self.on_mouse_move(view, mouse.column, mouse.row);
-                self.on_drag(mouse.column, mouse.row);
-            }
-            MouseEventKind::Down(crossterm::event::MouseButton::Left) => {
-                if let Some(deed) = self.left_click(mouse.column, mouse.row) {
-                    self.press = None;
-                    self.selection = None;
-                    return Asked::Own(deed);
-                }
-                self.on_press(view, mouse.column, mouse.row);
-            }
-            MouseEventKind::Down(crossterm::event::MouseButton::Right) => {
-                if let Some(matched) = self.open_hit_at(view, mouse.column, mouse.row) {
-                    self.press = None;
-                    self.selection = None;
-                    match matched.deed(session.root()) {
-                        Ok(deed) => return Asked::Own(deed),
-                        Err(why) => self.flash(why),
-                    }
-                }
-            }
-            MouseEventKind::Up(crossterm::event::MouseButton::Left) => {
-                if let Some(id) = self.on_release(view, mouse.column, mouse.row) {
-                    return Asked::Own(Deed::ToggleCommand(id));
-                }
-            }
-            _ => {}
-        }
-        Asked::Own(Deed::Nothing)
-    }
-
-    fn left_click(&mut self, col: u16, row: u16) -> Option<Deed> {
-        if self.flash_at(col, row) != Some(true) {
-            if let Some(at) = self.session_at(col, row) {
-                return Some(Deed::SelectSession(at));
-            }
-            if !self.reading() && self.jobs_at(col, row) {
-                self.toggle_jobs();
-                return Some(Deed::Nothing);
-            }
-            if let Some(at) = self.team_live_at(col, row) {
-                return Some(Deed::SelectSession(at));
-            }
-        }
-        self.page_command_at(col, row).map(Deed::ReadCommand)
     }
 
     // Up from the bottom of recall takes back the typed lines still queued,

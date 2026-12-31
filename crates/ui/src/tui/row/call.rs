@@ -50,8 +50,8 @@ impl Glimpse {
     }
 
     // The body rows the row draws under its line, in order.
-    fn rows(&self) -> impl Iterator<Item = usize> + '_ {
-        self.lead.then_some(0).into_iter().chain(self.block.clone())
+    fn rows(self) -> impl Iterator<Item = usize> {
+        self.lead.then_some(0).into_iter().chain(self.block)
     }
 }
 
@@ -65,9 +65,10 @@ pub struct Call {
     text: String,
     // Every row it holds, in the order the page reads them.
     body: Vec<Part>,
-    // What a row shows of them. What a command printed is the page's, and so
-    // is the rest of its argument.
-    glimpse: Glimpse,
+    // Compact inline preview used for file-change calls so large diffs don't
+    // flood the transcript unasked; `None` for other calls, which show their
+    // whole body inline.
+    glimpse: Option<Glimpse>,
     // Where the call ran, when not the workspace root.
     cwd: Option<String>,
     // The file it works on, when it names one: what a right click opens.
@@ -161,7 +162,7 @@ impl Call {
         // command is that line, and what it carries below is not.
         let first = argument.lines().next().unwrap_or_default().trim();
         let head_reads = !first.is_empty() && !head.is_empty() && head.contains(first);
-        let argument: Vec<_> = argument.lines().skip(usize::from(head_reads)).collect();
+        let argument = argument.lines().skip(usize::from(head_reads));
         // What the tool sketched is what a screen shows; the result is the
         // fallback for a tool that sketched nothing. A command that changed
         // files says three things — what it ran, what it printed, what it
@@ -173,42 +174,40 @@ impl Call {
             .into_iter()
             .flat_map(|out| pi_core::core::tools::shown(name, out))
             .collect();
-        let mut body = Vec::new();
-        body.extend(
-            argument
-                .iter()
-                .map(|line| Part::Argument((*line).to_owned())),
-        );
-        let output_at = block(&mut body, &output, Part::Output, |_| false);
+        let mut body: Vec<_> = argument
+            .map(|line| Part::Argument(line.to_owned()))
+            .collect();
+        let lead = !head_reads && !body.is_empty();
+        block(&mut body, &output, Part::Output, |_| false);
         // A command that changed several files parts them: a blank row before
         // each file's head, so the rows under a name stay its own.
-        let change_at = block(&mut body, &change, Part::Change, |line| {
+        let mut change_at = block(&mut body, &change, Part::Change, |line| {
             matches!(tool::row::kind(line), tool::row::Kind::File { .. })
         });
-        let result_at = block(&mut body, &result, Part::Result, |_| false);
-        // The row keeps what the call found — a change before what it printed —
-        // and the argument's leading line, unless the call's line reads it.
-        let lead = !head_reads && !argument.is_empty();
-        let mut shown = [&change_at, &result_at, &output_at]
-            .into_iter()
-            .find(|at| !at.is_empty())
-            .cloned()
-            .unwrap_or_default();
-        if !lead && matches!(body.get(shown.start), Some(Part::Gap)) {
-            shown.start += 1;
-        }
+        block(&mut body, &result, Part::Result, |_| false);
+        // Only file-change calls keep a compact glimpse: the change block and
+        // the argument's leading line when the call's line doesn't read it.
+        let glimpse = (!change_at.is_empty()).then(|| {
+            if !lead && matches!(body.get(change_at.start), Some(Part::Gap)) {
+                change_at.start += 1;
+            }
+            Glimpse {
+                lead,
+                block: change_at,
+            }
+        });
         Self {
             outcome,
             name: name.to_string(),
             text: tool::label(name, head),
             body,
-            glimpse: Glimpse { lead, block: shown },
             cwd: None,
             file: None,
             took: None,
             // A change is what a call shows unasked; anything else waits for
             // a click, or for the group it folds into to open with it.
-            open: !change_at.is_empty(),
+            open: glimpse.is_some(),
+            glimpse,
             painted: RefCell::new(None),
         }
     }
@@ -299,7 +298,7 @@ impl Call {
     /// Whether what it holds is a change to files rather than output: the
     /// rows a tool drew, which want a line of their own.
     pub fn changed(&self) -> bool {
-        self.body.iter().any(|part| matches!(part, Part::Change(_)))
+        self.glimpse.is_some()
     }
 
     /// Whether it stands open.
@@ -339,18 +338,23 @@ impl Call {
         1 + body + usize::from(left > 0)
     }
 
+    fn preview(&self) -> Glimpse {
+        self.glimpse.clone().unwrap_or(Glimpse {
+            lead: false,
+            block: 0..self.body.len(),
+        })
+    }
+
     /// How much of the body fits under the line, and how much is left: the
-    /// count row takes its row from what the line leaves, so a glimpse that
+    /// count row takes its row from what the line leaves, so a preview that
     /// fills the place leaves it none and gives up a row to it. A place that
-    /// bounds nothing (`usize::MAX`) has team for both.
+    /// bounds nothing (`usize::MAX`) has room for both.
     fn shown(&self, rows: usize) -> (usize, usize) {
-        // What a row leaves out of its view is the page's as much as what it
-        // has no team for: the count says how many rows it holds unseen.
         let team = rows.saturating_sub(1);
         if team == 0 {
             return (0, 0);
         }
-        let drawn = self.glimpse.len();
+        let drawn = self.preview().len();
         let short = drawn < self.body.len() || drawn > team;
         let body = drawn.min(team.saturating_sub(usize::from(short)));
         (body, self.body.len().saturating_sub(body))
@@ -375,6 +379,19 @@ impl Call {
     /// width shows.
     pub fn cut(&self, width: usize) -> bool {
         text::width(&self.text) > text_team(width, &self.tail())
+    }
+
+    // Grouped calls have one screen row per body line. Check only when
+    // deciding whether to open a call that already fits by row count.
+    pub(super) fn body_cut(&self, width: usize) -> bool {
+        let available = width.saturating_sub(text::width(STEP_INDENT));
+        self.body.iter().any(|part| match part {
+            Part::Argument(line) | Part::Output(line) | Part::Result(line) => {
+                text::width(line) > available
+            }
+            // File changes always have their own row outside the group.
+            Part::Gap | Part::Change(_) => false,
+        })
     }
 
     /// The call's line: its mark, its name and what it was made with.
@@ -424,9 +441,7 @@ impl Call {
                 &mut had.lines
             }
             slot => {
-                let lines = (0..self.height_in(rows))
-                    .map(|j| self.lay(j, rows, hover == Some(j), paint, width))
-                    .collect();
+                let lines = self.lay(rows, hover, paint, width);
                 &mut slot
                     .insert(Painted {
                         width,
@@ -441,29 +456,26 @@ impl Call {
         lines.get(j).cloned().unwrap_or_default()
     }
 
-    // One row of the layout, by index: the count of what the place holds.
+    // Lay out the visible rows once, in the order the cache serves them.
     fn lay(
         &self,
-        j: usize,
         rows: usize,
-        hovered: bool,
+        hover: Option<usize>,
         paint: &Paint,
         width: usize,
-    ) -> (Line<'static>, Option<Line<'static>>) {
-        if j == 0 {
-            return self.head(hovered, paint, width);
-        }
-        let border = Line::from(STEP_INDENT);
-        let team = render::result_team(width);
+    ) -> Vec<(Line<'static>, Option<Line<'static>>)> {
         let (body, left) = self.shown(rows);
-        let line = match self.glimpse.rows().nth(j - 1).filter(|_| j <= body) {
-            None if left > 0 && j == 1 + body => {
-                Line::from(paint.action_hint(hovered, format!("{left} more")))
-            }
-            None => Line::default(),
-            Some(at) => self.part(at, paint, team),
-        };
-        (line, Some(border))
+        let mut lines = Vec::with_capacity(1 + body + usize::from(left > 0));
+        lines.push(self.head(hover == Some(0), paint, width));
+        let team = render::result_team(width);
+        for at in self.preview().rows().take(body) {
+            lines.push((self.part(at, paint, team), Some(Line::from(STEP_INDENT))));
+        }
+        if left > 0 {
+            let hint = paint.action_hint(hover == Some(lines.len()), format!("{left} more"));
+            lines.push((Line::from(hint), Some(Line::from(STEP_INDENT))));
+        }
+        lines
     }
 
     /// One row of what the call holds, in the voice its kind asks for.

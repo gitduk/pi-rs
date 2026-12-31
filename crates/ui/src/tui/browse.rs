@@ -9,7 +9,7 @@ use ratatui::layout::{Constraint, Layout, Rect};
 use ratatui::text::Line;
 
 use super::Ui;
-use super::mouse::Regions;
+use super::layout::Regions;
 use super::view::{Scroll, View};
 use pi_core::core::Core;
 use pi_store::keys::Mode;
@@ -173,6 +173,7 @@ impl Ui {
     fn relayout(&mut self, source: Source, view: &mut View) {
         let lines = super::slash::lines(source.listing(), self.screen.width(), &self.paint);
         self.search_close(view);
+        self.gesture.cancel();
         self.selection = None;
         if let Some(read) = &mut self.read {
             read.page = lines.into_iter().map(PageLine::from).collect();
@@ -210,8 +211,8 @@ impl Ui {
 
     // The code block a click on line `n` of the page copies, when it is
     // that block's badge.
-    pub(super) fn page_copies(&self, n: usize) -> Option<String> {
-        self.page()?.get(n)?.copies.clone()
+    pub(super) fn page_copies(&self, n: usize) -> Option<&str> {
+        self.page()?.get(n)?.copies.as_deref()
     }
 
     /// Shows a command's answer, replacing any page up. An empty answer
@@ -244,6 +245,7 @@ impl Ui {
             None => None,
         };
         // A search goes with what it was searching.
+        self.gesture.cancel();
         self.search = None;
         self.read = Some(Read {
             page,
@@ -262,6 +264,7 @@ impl Ui {
         let Some(read) = self.read.take() else {
             return false;
         };
+        self.gesture.cancel();
         self.search = None;
         if let Some(mode) = read.back {
             self.set_mode(mode);

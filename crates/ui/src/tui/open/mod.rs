@@ -43,10 +43,7 @@ pub(super) fn resolve_link(raw: &str, root: Option<&Path>) -> Option<Target> {
     if let Some((scheme, rest)) = raw.split_once(':')
         && is_scheme(scheme)
     {
-        if scheme.eq_ignore_ascii_case("http")
-            || scheme.eq_ignore_ascii_case("https")
-            || scheme.eq_ignore_ascii_case("mailto")
-        {
+        if is_url_scheme(scheme) {
             return Some(Target::Url(raw.to_string()));
         }
         if scheme.eq_ignore_ascii_case("file") {
@@ -84,6 +81,12 @@ pub(super) fn resolve_link(raw: &str, root: Option<&Path>) -> Option<Target> {
         path: resolved,
         loc,
     }))
+}
+
+fn is_url_scheme(scheme: &str) -> bool {
+    scheme.eq_ignore_ascii_case("http")
+        || scheme.eq_ignore_ascii_case("https")
+        || scheme.eq_ignore_ascii_case("mailto")
 }
 
 fn is_scheme(s: &str) -> bool {

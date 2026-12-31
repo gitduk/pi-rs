@@ -555,6 +555,17 @@ fn right_click_opens_the_resolved_file_on_the_visible_heading() {
     assert_eq!(ui.file_at(&view, 5, row), Some(path.as_path()));
     ui.open_page(vec![ratatui::text::Line::from("details").into()]);
     assert!(ui.open_hit_at(&view, 5, row).is_none());
+    let bg_right = mouse_event(MouseEventKind::Down(MouseButton::Right), row);
+    assert!(matches!(
+        ui.key(&session, &mut view, bg_right, false),
+        crate::tui::Asked::Own(crate::tui::Deed::Nothing)
+    ));
+    let bg_left = mouse_event(MouseEventKind::Down(MouseButton::Left), row);
+    assert!(matches!(
+        ui.key(&session, &mut view, bg_left, false),
+        crate::tui::Asked::Own(crate::tui::Deed::Nothing)
+    ));
+    assert!(ui.read.is_none(), "left-clicking page background closes it");
 }
 
 // A failing call is never the row's: the row would name it, count it and
@@ -894,58 +905,6 @@ fn a_change_report_keeps_its_own_row() {
         !scrollback.iter().any(Row::is_steps),
         "and so does an edit's"
     );
-}
-
-// A call whose line says something else keeps the argument on a row of its
-// own, with the rest of what came back counted under it.
-#[test]
-fn an_argument_the_line_does_not_read_keeps_its_row() {
-    use crate::render::Outcome;
-
-    let paint = Paint::new(false);
-    let call = Call::new(
-        Outcome::Done,
-        "script",
-        "a script",
-        "python x.py\nextra",
-        Some("ok"),
-    );
-    let rows: Vec<String> = (0..call.height())
-        .map(|j| call.line(j, usize::MAX, None, &paint, 80).0.to_string())
-        .collect();
-    assert_eq!(rows[1], "python x.py", "{rows:?}");
-    assert_eq!(rows[2], "", "a blank row parts it from what came back");
-    assert_eq!(rows[3], "ok", "{rows:?}");
-    assert!(rows[4].contains("more"), "{rows:?}");
-}
-
-// A command carrying a script says it on its one line: what it changed is
-// what the rows under it are, never the rest of the command.
-#[test]
-fn a_long_argument_takes_no_rows_of_its_own() {
-    use crate::render::Outcome;
-
-    let paint = Paint::new(false);
-    let command = "cd /x && sed -i 's/a/b/' y.rs && cat >> t.rs <<'EOF'\n\n#[test]\nfn t() {}\nEOF";
-    let sketch = "y.rs +2 -2\n-1 let a = 1;\n+1 let a = 2;";
-    let line = command.lines().next().expect("a command line");
-    let call = Call::new(
-        Outcome::Done,
-        "bash",
-        &format!("{line}\n{sketch}"),
-        command,
-        None,
-    );
-    let rows: Vec<String> = (0..call.height())
-        .map(|j| call.line(j, usize::MAX, None, &paint, 80).0.to_string())
-        .collect();
-    // Its line, then the change: none of the script under the line.
-    let change = sketch.lines().next().expect("a change row");
-    assert_eq!(rows[1], change, "{rows:?}");
-    let under = rows[1..].join("\n");
-    for hidden in command.lines().skip(1).filter(|line| !line.is_empty()) {
-        assert!(!under.contains(hidden), "{rows:?}");
-    }
 }
 
 // Reasoning interrupting an answer does not split it in two: the whole

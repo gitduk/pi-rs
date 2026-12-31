@@ -10,8 +10,9 @@ use ratatui::widgets::{Block, Borders, TableState};
 use super::Ui;
 use super::browse::{PageInput, PageLayout};
 use super::call::{self, drawn, pending_line};
+use super::layout::{Heights, Regions};
 use super::menu::MenuEntry;
-use super::mouse::{Pane, Regions, Target, row_in};
+use super::mouse::{Hit, Target};
 use super::row::{Row, count};
 use super::screen::{self, Rows};
 use super::scrollback::{Piece, ScrollbackRows, body};
@@ -77,11 +78,11 @@ impl Ui {
             (std::mem::take(&mut self.team_live), None)
         };
 
-        let hovered_command = self.pointer.and_then(|(_, row)| {
-            self.command_at(row)
-                .map(|id| call::CommandRow::BackgroundCommand { id, back: false })
-                .or(self.earlier_at(row).map(call::CommandRow::Earlier))
-        });
+        let prev_hit = self.pointer_hit();
+        let hovered_command = match prev_hit {
+            Hit::Command { action, .. } => action,
+            _ => None,
+        };
         let open = self.background_open.as_ref();
         let (mut executions, mut command_rows) = if self.jobs_open {
             // Lines past the terminal's height are cut later: don't build them.
@@ -137,23 +138,15 @@ impl Ui {
         };
         let area = self.screen.area();
         // Only the normal frame determines the transcript's viewport.
-        let panes = [
-            Pane::Editor(input.len()),
-            Pane::Statusline {
-                place: Place::Bottom,
-                rows: self.layout.rows(Place::Bottom),
-            },
-            Pane::Panel {
-                asked: asked.len(),
-                menu: menu.len(),
-            },
-            Pane::Statusline {
-                place: Place::Top,
-                rows: self.layout.rows(Place::Top),
-            },
-            Pane::Executions(executions.len()),
-        ];
-        let transcript = Regions::layout(area, &panes);
+        let heights = Heights {
+            editor: input.len(),
+            statusline: self.layout.rows(Place::Bottom),
+            statusline_top: self.layout.rows(Place::Top),
+            executions: executions.len(),
+            asked: asked.len(),
+            menu: menu.len(),
+        };
+        let transcript = Regions::layout(area, &heights);
         let page = paged.then(|| {
             let input = if self.editor.is_empty()
                 && self.images.is_empty()
@@ -168,7 +161,7 @@ impl Ui {
                 transcript,
                 text.iter().map(screen::Piece::height).sum(),
                 input,
-                self.layout.rows(Place::Top) > 0,
+                heights.statusline_top > 0,
             )
         });
         let mut regions = page
@@ -222,8 +215,8 @@ impl Ui {
         let Scroll { by: scroll, top } = *self.window_mut(view);
         // A line a click answers on is lit under the pointer, as a fold's
         // own line is.
-        let lit = self.lit_text();
-        let ruled = self.on_closer();
+        let lit = self.lit_text_for(prev_hit);
+        let ruled = matches!(prev_hit, Hit::PageBackground);
         let bold = lit.filter(|_| self.paint.color);
         let paint = &self.paint;
         let text_stream = text.into_iter().enumerate().map(move |(at, mut line)| {
@@ -378,8 +371,13 @@ impl Ui {
             ),
             None => (rows, executions, over_lines, bar),
         };
-        if let Some((col, row)) = self.pointer
-            && let Some(matched) = self.open_hit_at(view, col, row)
+        self.below = if self.background_focus.is_some() {
+            0
+        } else {
+            below
+        };
+        let pointer_hit = self.pointer_hit();
+        if let Some(matched) = self.open_hit_for(view, pointer_hit)
             && matched.underline()
         {
             let underline =
@@ -392,17 +390,10 @@ impl Ui {
             }
         }
 
-        self.below = if self.background_focus.is_some() {
-            0
-        } else {
-            below
-        };
         // Scrolled up, the blank row over the status line says how much is
         // below rather than staying blank.
         let gap = (self.below > 0).then(|| {
-            let shine = self
-                .pointer
-                .is_some_and(|(_, row)| row_in(regions.gap, row).is_some());
+            let shine = matches!(pointer_hit, Hit::Jump);
             let more = format!("{below} more below");
             Line::from(self.paint.action_hint(shine, more)).centered()
         });
@@ -446,8 +437,10 @@ impl Ui {
         // painting, or the highlight lands on the row it has left.
         let over = self
             .pointer
-            .and_then(|(col, row)| self.hovered_row(view, col, row));
-        if over != self.hovered_scrollback || self.lit_text() != lit || self.on_closer() != ruled {
+            .and_then(|(col, row)| self.hovered_row_for(view, (col, row).into(), pointer_hit));
+        let next_lit = self.lit_text_for(pointer_hit);
+        let next_ruled = matches!(pointer_hit, Hit::PageBackground);
+        if over != self.hovered_scrollback || next_lit != lit || next_ruled != ruled {
             self.hovered_scrollback = over;
             self.redraw = true;
             return;
@@ -894,20 +887,12 @@ impl Ui {
         Some((line, col))
     }
 
-    // The line of the page's text under the pointer, by the targets the
-    // last frame drew, when a click there does something.
-    fn lit_text(&self) -> Option<usize> {
-        let (_, row) = self.pointer?;
-        let Some(Target::Text(n)) = self.target_at(row) else {
+    // The line of the page's text under `hit`, when a click there copies code.
+    fn lit_text_for(&self, hit: Hit) -> Option<usize> {
+        let Hit::PageText { line: n, .. } = hit else {
             return None;
         };
         self.page_copies(n).map(|_| n)
-    }
-
-    // Whether the pointer is where a click closes the page.
-    fn on_closer(&self) -> bool {
-        self.pointer
-            .is_some_and(|(_, row)| self.closes_page_at(row))
     }
 
     // The page's own lines, without what a click on one copies.

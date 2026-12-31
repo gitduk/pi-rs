@@ -11,8 +11,9 @@ use ratatui::style::{Modifier, Style};
 use ratatui::text::Line;
 
 use super::Ui;
+use super::layout::Regions;
 use super::menu::MenuEntry;
-use super::mouse::{Regions, Target};
+use super::mouse::Target;
 use super::screen;
 use super::select;
 use super::view::View;

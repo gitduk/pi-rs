@@ -8,10 +8,9 @@ pub const PROMPT_BAR: &str = "";
 
 /// The bar as every line that wears one writes it: the glyph and the column
 /// of air after it — written once, so the input line and the lines it lands
-/// as put their first character in the same place. Empty icons and the command
-/// prefix add no space.
+/// as put their first character in the same place. Empty icons add no space.
 pub fn bar(icon: &str) -> String {
-    if icon.is_empty() || icon == BANG_SIGIL || icon == BESIDE_SIGIL {
+    if icon.is_empty() {
         icon.to_string()
     } else {
         format!("{icon} ")

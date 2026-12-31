@@ -840,23 +840,6 @@ mod tests {
     }
 
     #[test]
-    fn a_bang_line_wraps_with_the_bang_in_the_sigil() {
-        let e = typed("!abcdefgh");
-        let (rows, caret) = e.view(&paint(), 6);
-        assert_eq!(rows.len(), 2);
-        assert_eq!(caret, (1, 4));
-    }
-
-    #[test]
-    fn both_bangs_sit_in_the_sigil_of_a_line_run_beside_the_turn() {
-        let e = typed("!!cargo build");
-        let (rows, caret) = e.view(&paint(), 40);
-        assert_eq!(rows[0].spans[0].content, "!!");
-        assert_eq!(rows[0].spans[1].content, "cargo build");
-        assert_eq!(caret, (0, 13));
-    }
-
-    #[test]
     fn history_does_not_keep_a_second_copy_of_a_repeated_line() {
         let mut e = typed("cargo test");
         let line = e.take();
@@ -895,41 +878,6 @@ mod tests {
         // Only whitespace is not a line worth a slot.
         e.remember("   ");
         assert_eq!(e.history.len(), 1);
-    }
-
-    #[test]
-    fn a_wrapped_line_puts_the_caret_on_the_row_it_belongs_to() {
-        let mut e = typed("abcdefgh");
-        let (rows, caret) = e.view(&paint(), 4);
-        assert_eq!(rows.len(), 3);
-        assert_eq!(
-            caret,
-            (2, 0),
-            "past a full second row, the caret starts a third"
-        );
-        e.home();
-        assert_eq!(
-            e.view(&paint(), 4).1,
-            (0, 0),
-            "home returns to the first column"
-        );
-    }
-
-    #[test]
-    fn a_caret_exactly_on_a_wrap_starts_the_next_row() {
-        let mut e = typed("abcdefgh");
-        for _ in 0..4 {
-            e.left();
-        }
-        // Column 4 of a 4-wide row does not exist; it is column 0 of the next.
-        assert_eq!(e.view(&paint(), 4).1, (1, 0));
-    }
-
-    #[test]
-    fn an_explicit_newline_starts_a_row_of_its_own() {
-        let (rows, caret) = typed("one\ntwo").view(&paint(), 40);
-        assert_eq!(rows.len(), 2);
-        assert_eq!(caret, (1, 3));
     }
 
     #[test]

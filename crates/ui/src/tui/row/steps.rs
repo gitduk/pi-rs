@@ -508,11 +508,10 @@ impl Step {
         (self.opened_len() > 1 && !self.fits(rows)) || self.cut(width)
     }
 
-    // Whether its line says less than it holds: more of it than the width
-    // shows.
+    // A short call can still have an argument or output wider than the window.
     fn cut(&self, width: usize) -> bool {
         match self {
-            Step::Tool(call) => call.cut(width),
+            Step::Tool(call) => call.cut(width) || call.body_cut(width),
             Step::Thinking { .. } => self.head(0).cut(width),
         }
     }
@@ -661,11 +660,15 @@ struct Window {
     top: usize,
     follow: bool,
     rows: usize,
+    expand: usize,
 }
 
 // The rows a group's window takes: fixed, so a run's working reads the same
 // whatever the terminal's height. The bar, when one is drawn, sits under it.
-const WINDOW_ROWS: usize = 7;
+const WINDOW_ROWS: usize = 3;
+// The rows a single step may occupy when opened in place before a click reads
+// it on a page instead.
+const EXPAND_ROWS: usize = 7;
 
 impl Default for Window {
     // Before a frame has said: no ceiling, so a row asked to draw itself
@@ -675,6 +678,7 @@ impl Default for Window {
             top: 0,
             follow: true,
             rows: usize::MAX,
+            expand: usize::MAX,
         }
     }
 }
@@ -760,7 +764,7 @@ impl Group {
     /// folded while none of them shows open, however they came to be closed.
     #[cfg(test)]
     pub(super) fn folded(&self) -> bool {
-        let rows = self.height();
+        let rows = self.expand_height();
         !self
             .steps
             .iter()
@@ -784,10 +788,8 @@ impl Group {
 
     // Start over at the newest line, keeping the height the frame allowed.
     fn follow_newest(&mut self) {
-        self.window = Window {
-            rows: self.window.rows,
-            ..Window::default()
-        };
+        self.window.top = 0;
+        self.window.follow = true;
     }
 
     // Show every line, or the frame's slice of them again. The bar stays as
@@ -800,13 +802,16 @@ impl Group {
     // The height the frame allows the group; true when it moved. The bar's
     // row comes off it, and a step too tall for what is left closes.
     pub(super) fn fit(&mut self, rows: usize) -> bool {
-        let rows = WINDOW_ROWS.min(rows.saturating_sub(1).max(1));
-        let moved = self.window.rows != rows;
+        let available = rows.saturating_sub(1).max(1);
+        let rows = WINDOW_ROWS.min(available);
+        let expand = EXPAND_ROWS.min(available);
+        let moved = self.window.rows != rows || self.window.expand != expand;
         self.window.rows = rows;
+        self.window.expand = expand;
         if moved {
-            let rows = self.height();
+            let expand = self.expand_height();
             for step in &mut self.steps {
-                if !step.fits(rows) {
+                if !step.fits(expand) {
                     step.set_open(false);
                 }
             }
@@ -820,7 +825,7 @@ impl Group {
 
     // The step content line `i` falls in, head or not.
     fn page_step(&self, i: usize) -> Option<&Step> {
-        walk(&self.steps, self.height(), self.show_thinking, i)
+        walk(&self.steps, self.expand_height(), self.show_thinking, i)
             .ok()
             .and_then(|(k, _)| self.steps.get(k))
     }
@@ -842,7 +847,7 @@ impl Group {
         if step.pages_row(j) {
             return Some(step_page(step, paint));
         }
-        if j != 0 || step.shows_open(self.height(), self.show_thinking) {
+        if j != 0 || step.shows_open(self.expand_height(), self.show_thinking) {
             return None;
         }
         if !step.opens_on_a_page(self.page_rows(screen), width) {
@@ -855,7 +860,7 @@ impl Group {
     fn step_at(&self, i: usize) -> Option<usize> {
         step_index(
             &self.steps,
-            self.height(),
+            self.expand_height(),
             self.show_thinking,
             self.framed().at(i)?,
         )
@@ -867,7 +872,7 @@ impl Group {
         match unit_at(
             &self.steps,
             &self.pending,
-            self.height(),
+            self.expand_height(),
             self.show_thinking,
             at,
         )? {
@@ -878,48 +883,53 @@ impl Group {
     }
 
     // The step window row `i` falls in, and how far into its lines it lies.
-    fn row_at(&self, i: usize) -> Option<(usize, usize)> {
+    pub(super) fn row_at(&self, i: usize) -> Option<(usize, usize)> {
         walk(
             &self.steps,
-            self.height(),
+            self.expand_height(),
             self.show_thinking,
             self.framed().at(i)?,
         )
         .ok()
     }
 
-    // The rows the window may show: opened whole, every line; otherwise what
-    // the frame gave, and always one.
-    fn height(&self) -> usize {
+    // The step limit when the group is folded back into its window.
+    fn window_limit(&self) -> usize {
+        self.window.expand.max(self.grown)
+    }
+
+    // The rows a single step may occupy when opened in place.
+    fn expand_height(&self) -> usize {
         match self.whole {
             true => usize::MAX,
-            // Grown to hold what the reader opened, and no lower than the
-            // slice the frame gave.
-            false => self.window.rows.max(1).max(self.grown),
+            false => self.window_limit(),
         }
     }
 
     // The rows a step may take before a click reads it on a page instead:
-    // its window's, or half the screen when the group has no window.
+    // its expansion ceiling, or half the screen when the group has no window.
     fn page_rows(&self, screen: usize) -> usize {
         match self.whole {
             true => (screen / 2).max(1),
-            false => self.height(),
+            false => self.window_limit(),
         }
     }
 
-    // The lines every visible step and call takes, one each unless a step opens
-    // small enough to sit whole in a window `rows` high.
-    fn content_len_in(&self, rows: usize) -> usize {
-        self.steps
-            .iter()
-            .map(|step| step.len_in(rows, self.show_thinking))
-            .sum::<usize>()
-            + self.pending.len()
+    // Measure the content and the window in one pass. A closed step takes
+    // at most one row, so only opened steps can raise the window height.
+    fn content_size(&self, limit: usize) -> (usize, usize) {
+        let mut total = self.pending.len();
+        let mut height = self.window.rows.max(self.grown);
+        for step in &self.steps {
+            let len = step.len_in(limit, self.show_thinking);
+            total += len;
+            height = height.max(len);
+        }
+        (total, height)
     }
 
     fn content_len(&self) -> usize {
-        self.content_len_in(self.height())
+        self.content_size(self.expand_height()).0
     }
 
     // What the reader opened is closed again: a group grown to hold it keeps
@@ -927,18 +937,16 @@ impl Group {
     // the frame's slice, its bar the way back to the rest. Growing a windowed
     // group here took its bar away with nothing left to say it held lines.
     fn settle(&mut self) {
-        let rows = self.window.rows.max(1);
-        let total = self.content_len_in(rows.max(self.grown));
-        self.grown = match self.grown {
-            0 => 0,
-            _ if total > rows => total,
-            _ => 0,
-        };
+        if self.whole || self.grown == 0 {
+            return;
+        }
+        let total = self.content_len();
+        self.grown = if total > self.window.rows { total } else { 0 };
     }
 
     // Scroll so step `k` and everything it opens read whole.
     fn reveal(&mut self, k: usize) {
-        let rows = self.height();
+        let rows = self.expand_height();
         self.window.top = self.steps[..k]
             .iter()
             .map(|s| s.len_in(rows, self.show_thinking))
@@ -948,10 +956,8 @@ impl Group {
 
     // What the window shows this frame.
     fn framed(&self) -> Framed {
-        let total = self.content_len();
-        let rows = self.height();
-        // The bar is the row under the window, not one of its rows.
-        let body = total.min(rows);
+        let (total, height) = self.content_size(self.expand_height());
+        let body = if self.whole { total } else { total.min(height) };
         let past = total - body;
         let top = match self.window.follow {
             true => past,
@@ -1035,10 +1041,12 @@ impl Group {
     }
 
     // The row under the steps: where the window sits (N more at the bottom,
-    // N-M when scrolled up), and what the group holds.
+    // N-M when scrolled up, N less when opened whole), and what the group holds.
     fn bar_line(&self, framed: &Framed, paint: &Paint) -> Line<'static> {
-        let lead = if framed.past == 0 {
-            None
+        let lead = if self.whole {
+            let (_, height) = self.content_size(self.window_limit());
+            let fold = framed.body.saturating_sub(height);
+            (fold > 0).then(|| format!("{} {fold} less", icons::ELLIPSIS))
         } else if framed.top >= framed.past {
             Some(format!("{} {} more", icons::ELLIPSIS, framed.past))
         } else {
@@ -1059,7 +1067,7 @@ impl Group {
                 spans.push(paint.span(&paint.theme.muted, format!("{}{tally}", icons::PART_SEP)));
             }
         } else if !tally.is_empty() {
-            spans.push(paint.span(&paint.theme.muted, format!("· {tally}")));
+            spans.push(paint.span(&paint.theme.muted, tally));
         }
         Line::from(spans)
     }
@@ -1092,16 +1100,16 @@ impl Group {
     }
 
     // What in window row `i` reads as one, as the line `line` gives holds it.
-    pub(super) fn units(&self, i: usize, paint: &Paint) -> crate::unit::Units {
+    pub(super) fn units(&self, i: usize, paint: &Paint, width: usize) -> crate::unit::Units {
         self.framed()
             .at(i)
-            .map_or_else(Vec::new, |at| self.drawn(i, at, paint, usize::MAX).0.units)
+            .map_or_else(Vec::new, |at| self.drawn(i, at, paint, width).0.units)
     }
 
-    pub(super) fn links(&self, i: usize, paint: &Paint) -> crate::unit::Links {
+    pub(super) fn links(&self, i: usize, paint: &Paint, width: usize) -> crate::unit::Links {
         self.framed()
             .at(i)
-            .map_or_else(Vec::new, |at| self.drawn(i, at, paint, usize::MAX).0.links)
+            .map_or_else(Vec::new, |at| self.drawn(i, at, paint, width).0.links)
     }
 
     pub(super) fn continuation(
@@ -1123,14 +1131,15 @@ impl Group {
         paint: &Paint,
         width: usize,
     ) -> (PageLine, Option<Line<'static>>, Wrap) {
-        let rows = self.height();
+        let rows = self.expand_height();
         let tick = self.spinner;
         let hovered = self.hovered == Some(i);
         let (line, border) = match unit_at(&self.steps, &self.pending, rows, self.show_thinking, at)
         {
-            // A call draws its own line, open or closed, and the rows under it.
             Some((Unit::Step(Step::Tool(call)), j)) => {
-                call.line(j, usize::MAX, hovered.then_some(j), paint, width)
+                // Cache the heading even when the body is folded away.
+                let budget = if call.open() { usize::MAX } else { 1 };
+                call.line(j, budget, hovered.then_some(j), paint, width)
             }
             Some((Unit::Step(s), j)) if s.shows_open(rows, self.show_thinking) => {
                 let (page, border) = s.drawn(j, hovered, tick, paint, width);
@@ -1198,7 +1207,7 @@ impl Group {
         if matches!(reshape, Reshape::None)
             && let Some((k, settled)) = partial_step
         {
-            let rows = self.height();
+            let rows = self.expand_height();
             if self.steps[k].shows_open(rows, self.show_thinking) {
                 let offset: usize = self.steps[..k]
                     .iter()
@@ -1329,11 +1338,10 @@ impl Fold for Group {
         // A group that fit its window holds no line back for what the reader
         // opens: the window grows to hold it, the bar's row included. A group
         // already past its window keeps the slice it had, and the bar says so.
-        let window = self.window.rows.max(1);
-        let whole = self.grown > 0 || self.content_len_in(window) <= window;
+        let grow = !self.whole && (self.grown > 0 || self.content_len() <= self.window.rows);
         self.steps[k].flip();
-        if whole {
-            self.grown = self.content_len_in(window.max(self.grown));
+        if grow {
+            self.grown = self.content_len();
         }
         self.reveal(k);
         true
@@ -1612,16 +1620,17 @@ mod tests {
             row.toggle_at(4, &paint, 80, usize::MAX),
             "the call past it still answers"
         );
-        // Its own line, one row of what came back, and the count over the
-        // rest of what it was made with.
+        // Its own line, then the full argument and output with no `more`.
         let lines = shown(&row, 80);
         let head = lines
             .iter()
             .position(|line| line.contains("cat <<EOF"))
             .expect("the call's own line");
-        assert_eq!(lines[head + 1].trim(), "hi", "what came back");
-        assert!(lines[head + 2].contains("more"), "{lines:?}");
-        assert_eq!(row.len(), head + 3, "nothing past the count");
+        assert_eq!(lines[head + 1].trim(), "hi", "{lines:?}");
+        assert_eq!(lines[head + 2].trim(), "EOF", "{lines:?}");
+        assert_eq!(lines[head + 3].trim(), "", "{lines:?}");
+        assert_eq!(lines[head + 4].trim(), "hi", "{lines:?}");
+        assert_eq!(row.len(), head + 5, "nothing past the call body");
         assert_eq!(
             row.click_line(head + 1, 80),
             None,

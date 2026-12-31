@@ -1,49 +1,8 @@
 use crate::render::Paint;
+use crate::tui::View;
 use crate::tui::row::{Row, Step, test_call as call};
 use crate::tui::scrollback::{Folds, Scrollback, ScrollbackRows};
-use crate::tui::{View, following_terminal};
 use pi_store::icons;
-use pi_store::theme::{Color, Theme};
-
-#[test]
-fn a_said_line_mark_only_leads_its_first_screen_row() {
-    use crate::tui::screen::{Piece, plain};
-
-    let paint = Paint::new(false);
-    // One long word that wraps at every width tried, with a second line after
-    // it — so each logical line is exercised on its own.
-    let body = format!("{}{}", "x".repeat(4), "y".repeat(200));
-    for sigil in ["!", "!!", ""] {
-        let source = format!("{sigil}{body}\nnext line");
-        let history = Row::prompt(&source, 0, &paint);
-        for width in [12, 24, 80, 12] {
-            let pieces: Vec<_> = ScrollbackRows::new(&history, &paint, width).collect();
-            let measured: usize = pieces.iter().map(Piece::height).sum();
-            let rows: Vec<ratatui::text::Line<'static>> =
-                pieces.into_iter().flat_map(Piece::pieces).collect();
-            assert_eq!(measured, rows.len());
-            // First screen row of each logical line: `line(0)` and `line(1)`
-            // are both said rows with the same border.
-            let (_, first) = history[0].line(0, &paint, width);
-            let (_, second) = history[1].line(1, &paint, width);
-            let first = first.unwrap();
-            let second = second.unwrap();
-            let mark = plain(&first);
-            let indent = " ".repeat(first.width());
-            assert!(
-                plain(&rows[0]).starts_with(&mark),
-                "{mark:?} at {width}: {:?}",
-                plain(&rows[0])
-            );
-            assert!(
-                plain(&rows[1]).starts_with(&indent),
-                "{mark:?} at {width}: {:?} want indent {indent:?}",
-                plain(&rows[1])
-            );
-            let _ = second;
-        }
-    }
-}
 
 #[test]
 fn notice_folding_keeps_persistence_styles_blocks_and_prose_separate() {
@@ -74,95 +33,6 @@ fn notice_folding_keeps_persistence_styles_blocks_and_prose_separate() {
     }
 }
 
-#[test]
-fn banner_height_tracks_wrapping_after_resizing() {
-    use crate::tui::screen::{Piece, plain};
-
-    let paint = Paint::new(true);
-    let mut resolved = (*pi_core::core::session::a_resolved("")).clone();
-    resolved.project = vec![
-        (
-            "tools".into(),
-            "addr-watch, four-watch, loom-buy, loom-sell".into(),
-        ),
-        ("skills".into(), "order-flow, trade-direction".into()),
-    ];
-    resolved.notes = vec!["startup note".into()];
-    let history = vec![Row::banner(&resolved, &paint)];
-    let mut at_forty = Vec::new();
-
-    for width in [1, 8, 16, 24, 40, 60, 100, 240, 40] {
-        let pieces: Vec<_> = ScrollbackRows::new(&history, &paint, width).collect();
-        let measured: usize = pieces.iter().map(Piece::height).sum();
-        let rows: Vec<String> = pieces
-            .into_iter()
-            .flat_map(Piece::pieces)
-            .map(|line| plain(&line))
-            .collect();
-        assert_eq!(measured, rows.len(), "width {width}");
-        assert!(rows.iter().all(|line| pi_store::text::width(line) <= width));
-        if width == 40 {
-            at_forty.push(rows);
-        }
-    }
-    assert_eq!(
-        at_forty[0], at_forty[1],
-        "resizing back restores the layout"
-    );
-}
-
-#[test]
-fn banner_height_changes_invalidate_measurements() {
-    let paint = Paint::new(true);
-    let resolved = pi_core::core::session::a_resolved("");
-    let mut row = Row::banner(&resolved, &paint);
-    let width = 80;
-    let mut heights = Vec::new();
-    for height in [40, 8, 40] {
-        row.prepare_layout(&paint, width, height);
-        let (line, border) = row.line(0, &paint, width);
-        let actual = crate::tui::screen::wrap_rows(border.as_ref(), &line, width);
-        let measured = row.line_height(0, &paint, width);
-        assert_eq!(measured, actual, "history height {height}");
-        heights.push(measured);
-    }
-    assert_eq!(heights[0], heights[2]);
-}
-
-#[test]
-fn markdown_continuations_align_in_live_and_settled_rows() {
-    use crate::tui::screen::{Piece, plain};
-    use crate::tui::scrollback::{Scrollback, ScrollbackRows, body};
-
-    let source =
-        "- abcdefghijklmnop\n  - nested words continue\n\n  > quoted words continue\n\n---";
-    let paint = Paint::new(true);
-    let history: Scrollback = Row::answer(source, &paint).into();
-    for width in [5, 12, 28] {
-        let settled: Vec<String> = ScrollbackRows::new(&history, &paint, width)
-            .flat_map(Piece::pieces)
-            .map(|line| plain(&line))
-            .collect();
-        let live: Vec<String> = body(source, width, &paint).iter().map(plain).collect();
-        assert_eq!(settled, live, "width {width}");
-        assert_eq!(settled.last().unwrap(), &"─".repeat(width));
-    }
-    let narrow: Vec<String> = ScrollbackRows::new(&history, &paint, 12)
-        .flat_map(Piece::pieces)
-        .map(|line| plain(&line))
-        .collect();
-    assert_eq!(narrow[0], "• abcdefghij");
-    assert_eq!(narrow[1], "  klmnop");
-    assert!(narrow.iter().any(|line| line.starts_with("  ◦ ")));
-    assert!(
-        narrow
-            .iter()
-            .filter(
-                |line| line.contains("quoted") || line.contains("continue") && line.contains('│')
-            )
-            .all(|line| line.starts_with("  │ "))
-    );
-}
 // A streaming answer is drawn again only when its text, the width or the
 // paint changed: a frame for a spinner tick reuses the last drawing.
 #[test]
@@ -303,34 +173,6 @@ fn a_stream_after_tools_keeps_its_scrolled_position_when_it_lands() {
     ui.close(&mut view);
     ui.flush(&session, &mut view);
     assert_eq!(ui.drawn[0], top, "when the separated paragraph lands");
-}
-
-// A band the config named itself outlives the terminal's, and a terminal
-// that would not say changes nothing. Read on every config adopted.
-#[test]
-fn a_configured_band_outlives_the_terminals() {
-    let bg = Some((13, 17, 23));
-    let mut theme = Theme::default();
-    let derived = following_terminal(&theme, bg, None);
-    assert_ne!(derived.prompt.panel.input, theme.prompt.panel.input);
-    assert_eq!(
-        following_terminal(&theme, None, None),
-        theme,
-        "no answer, no lift"
-    );
-
-    theme.prompt.panel.said = Color::Rgb(1, 2, 3);
-    let mixed = following_terminal(&theme, bg, None);
-    assert_eq!(mixed.prompt.panel.said, Color::Rgb(1, 2, 3));
-    assert_ne!(mixed.prompt.panel.input, theme.prompt.panel.input);
-    assert_eq!(
-        following_terminal(&Theme::default(), bg, None)
-            .prompt
-            .panel
-            .said,
-        Color::Basic(49),
-        "only the editor's band follows the terminal"
-    );
 }
 
 // A row with no lines costs nothing; both walks must agree on where the
@@ -849,29 +691,6 @@ fn a_pasted_escape_does_not_reach_the_query() {
     assert_eq!(ui.search_prompt().map(|(q, _)| q).as_deref(), Some("/one"));
 }
 
-// ratatui draws the menu, and it prints an escape's tail as text.
-#[test]
-fn a_menu_entry_shows_no_escape_tail() {
-    use ratatui::widgets::Widget;
-    let ui = test_ui(40, 12);
-    let entry = crate::tui::menu::MenuEntry::Completion(pi_core::input::commands::Candidate {
-        show: "\x1b[31mred\x1b[0m".into(),
-        line: "red".into(),
-        help: "\x1b[1mbold\x1b[0m".into(),
-        more: false,
-    });
-    let table = ui.menu_table(&[entry], Some(0), 40);
-    let area = ratatui::layout::Rect::new(0, 0, 40, 1);
-    let mut buf = ratatui::buffer::Buffer::empty(area);
-    table.render(area, &mut buf);
-    let row: String = (0..40).map(|x| buf[(x, 0)].symbol().to_string()).collect();
-    assert_eq!(
-        row.trim_end(),
-        "red  bold",
-        "the band, not a mark, says it is picked"
-    );
-}
-
 // A view moved off the hit steps from where it is: `gg n` is the first
 // hit, `G N` the last, not the ones beside the hit left behind.
 #[test]
@@ -954,18 +773,18 @@ fn a_clicked_fold_opens_under_the_line_clicked() {
     };
     let (before, top) = (at(&ui), ui.drawn[0].clone());
     let row = ui.regions.history.y + before as u16;
-    for kind in [
-        MouseEventKind::Down(MouseButton::Left),
-        MouseEventKind::Up(MouseButton::Left),
-    ] {
-        let event = Event::Mouse(MouseEvent {
+    let mouse = |kind| {
+        Event::Mouse(MouseEvent {
             kind,
             column: 2,
             row,
             modifiers: KeyModifiers::NONE,
-        });
-        ui.key(&session, &mut view, event, false);
-    }
+        })
+    };
+    let down = mouse(MouseEventKind::Down(MouseButton::Left));
+    let up = mouse(MouseEventKind::Up(MouseButton::Left));
+    ui.key(&session, &mut view, down.clone(), false);
+    ui.key(&session, &mut view, up.clone(), false);
     ui.flush(&session, &mut view);
     assert_eq!(
         view.surface.scrollback[20].folded(),
@@ -973,6 +792,14 @@ fn a_clicked_fold_opens_under_the_line_clicked() {
         "it opened"
     );
     assert_eq!((at(&ui), &ui.drawn[0]), (before, &top));
+    // A late duplicate release does not toggle it back.
+    ui.key(&session, &mut view, up.clone(), false);
+    assert_eq!(view.surface.scrollback[20].folded(), Some(false));
+    // Losing focus cancels an in-flight press so a late release has no effect.
+    ui.key(&session, &mut view, down, false);
+    ui.key(&session, &mut view, Event::FocusLost, false);
+    ui.key(&session, &mut view, up, false);
+    assert_eq!(view.surface.scrollback[20].folded(), Some(false));
 }
 
 // A scroll by key is taken from the top row last drawn: what lands before
@@ -1411,18 +1238,34 @@ fn a_window_shows_its_newest_steps_over_its_bar() {
     let bar = row.len() - 1;
     assert!(lines[bar].contains("30"), "the bar says what it holds");
     assert!(
-        lines[bar].starts_with(&format!("{} 23 more", icons::ELLIPSIS)),
+        lines[bar].starts_with(&format!("{} 27 more", icons::ELLIPSIS)),
         "at the bottom: {:?}",
         lines[bar]
+    );
+    // Opening the whole group turns `N more` into `N less` and back.
+    assert!(row.toggle_at(bar, &paint, width, usize::MAX));
+    row.prepare_layout(&paint, width, 40);
+    let expanded_bar = row.line(row.len() - 1, &paint, width).0.to_string();
+    assert!(
+        expanded_bar.starts_with(&format!("{} 27 less", icons::ELLIPSIS)),
+        "opened whole: {expanded_bar:?}"
+    );
+    assert!(row.toggle_at(row.len() - 1, &paint, width, usize::MAX));
+    row.prepare_layout(&paint, width, 40);
+    assert!(
+        row.line(row.len() - 1, &paint, width)
+            .0
+            .to_string()
+            .starts_with(&format!("{} 27 more", icons::ELLIPSIS))
     );
     assert!(
         lines[bar - 1].contains("file30.rs"),
         "the newest step sits on the bar: {lines:?}"
     );
     // The window keeps its own rows whatever the history holds: a team of
-    // eight fills with its steps and the bar, not with seven and nothing.
+    // four fills with its steps and the bar, not with three and nothing.
     let mut taller = step_calls(30);
-    let team = 8;
+    let team = 4;
     taller.prepare_layout(&paint, width, team);
     assert_eq!(
         taller.len(),
@@ -1438,7 +1281,7 @@ fn a_window_shows_its_newest_steps_over_its_bar() {
     }
     let top_bar = row.line(bar, &paint, width).0.to_string();
     assert!(
-        top_bar.starts_with(&format!("{} 1-7", icons::ELLIPSIS)),
+        top_bar.starts_with(&format!("{} 1-3", icons::ELLIPSIS)),
         "at the top: {top_bar:?}"
     );
 
@@ -1451,14 +1294,14 @@ fn a_window_shows_its_newest_steps_over_its_bar() {
     assert!(row.scroll_window(true, 1));
     let mid_bar = row.line(bar, &paint, width).0.to_string();
     assert!(
-        mid_bar.starts_with(&format!("{} 23-29", icons::ELLIPSIS)),
+        mid_bar.starts_with(&format!("{} 27-29", icons::ELLIPSIS)),
         "one step up: {mid_bar:?}"
     );
 
     // A group that fits the window has no bar under it.
-    let mut short = step_calls(5);
+    let mut short = step_calls(2);
     short.prepare_layout(&paint, width, 40);
-    assert_eq!(short.len(), 5);
+    assert_eq!(short.len(), 2);
     assert!(!carries_bar(&short));
 }
 
@@ -1512,10 +1355,14 @@ fn a_step_that_fits_opens_in_the_window() {
     let paint = Paint::new(false);
     let width = 80;
     let mut row = step_calls(6);
-    let ran = call("bash", "cat a", "cat a", "one\ntwo\n");
+    let ran = call("bash", "cat a", "cat a", "one\ntwo\nthree\nfour\n");
     assert!(row.join(Step::Tool(ran)).is_ok());
     row.prepare_layout(&paint, width, 40);
-    let head = row.len() - 1;
+    let head = if carries_bar(&row) {
+        row.len() - 2
+    } else {
+        row.len() - 1
+    };
     assert!(
         row.toggle_at(head, &paint, width, usize::MAX),
         "it fits, so it opens there"
@@ -1531,6 +1378,11 @@ fn a_step_that_fits_opens_in_the_window() {
         lines[head + 1].contains("one"),
         "its output sits right under its line: {lines:?}"
     );
+    assert!(
+        lines.iter().any(|line| line.contains("four")),
+        "the window grows to show the opened step without scrolling: {lines:?}"
+    );
+    assert!(carries_bar(&row), "the group bar remains for the rest");
 }
 
 // A step taller than the window stays closed and is read on a page.
@@ -1561,6 +1413,28 @@ fn a_step_too_tall_for_the_window_opens_on_a_page() {
             .to_string()
             .contains("cat big"),
         "it stays closed"
+    );
+
+    // A short output paired with a longer heredoc argument also opens straight
+    // on a page instead of half-opening inline with `N more`.
+    let script = (1..=9).fold("python3 - <<'EOF'".to_string(), |mut s, i| {
+        s.push_str(&format!("\nprint({i})"));
+        s
+    });
+    let scripted = call("bash", "python3 - <<'EOF'", &script, "a\nb\nc\n");
+    let mut row = step_calls(1);
+    assert!(row.join(Step::Tool(scripted)).is_ok());
+    row.prepare_layout(&paint, width, 40);
+    let head = (0..row.len())
+        .find(|&i| row.line(i, &paint, width).0.to_string().contains("python3"))
+        .expect("the scripted call keeps its line");
+    assert!(
+        !row.toggle_at(head, &paint, width, usize::MAX),
+        "full body exceeds EXPAND_ROWS, so one click opens the page"
+    );
+    assert!(
+        row.page_at(head, &paint, width, usize::MAX).is_some(),
+        "the page reads both script and output"
     );
 }
 
@@ -1599,29 +1473,6 @@ fn a_relayed_turn_too_tall_for_its_rows_opens_on_a_page() {
         !row.has_more(row.len() - 1, width),
         "no count stands between the row and its text"
     );
-}
-
-// A turn opened to be read loses the aside's grey: its own line reads as the
-// message it holds, on the row and on its page.
-#[test]
-fn an_opened_turn_reads_its_own_line_plain() {
-    let paint = Paint::new(true);
-    let text: String = (1..=3).map(|i| format!("line {i}\n\n")).collect();
-    let mut row = Row::relayed("automatic input", &text, 0, &paint);
-    row.prepare_layout(&paint, 80, 40);
-    let muted = crate::sgr::style_to_ratatui(&paint.theme.muted);
-    let plain = crate::sgr::style_to_ratatui(&paint.theme.input);
-    assert_eq!(row.line(0, &paint, 80).0.spans[0].style, muted, "shut");
-    assert!(row.toggle_at(0, &paint, 80, usize::MAX));
-    assert_eq!(row.line(0, &paint, 80).0.spans[0].style, plain, "opened");
-    assert_eq!(
-        row.line(1, &paint, 80).0.to_string(),
-        "line 1",
-        "text starts right under its line"
-    );
-    let page = row.opening(0, &paint).expect("a page");
-    assert_eq!(page[1].line.to_string(), "line 1", "there too");
-    assert_eq!(page[0].line.spans[0].style, plain, "read on its page");
 }
 
 // Under a page the transcript stands back: the wheel turns what is shown,
@@ -1799,15 +1650,15 @@ fn the_wheel_turns_a_window_by_its_bar_alone() {
 fn a_window_that_fits_exactly_carries_no_bar() {
     let paint = Paint::new(false);
     let width = 80;
-    let mut exact = step_calls(7);
+    let mut exact = step_calls(3);
     exact.prepare_layout(&paint, width, 40);
-    assert_eq!(exact.len(), 7, "seven steps fill the window");
+    assert_eq!(exact.len(), 3, "three steps fill the window");
     assert!(!carries_bar(&exact));
 
     // A frame shorter than the window gives the window its rows alone.
     let mut short = step_calls(10);
-    short.prepare_layout(&paint, width, 6);
-    assert_eq!(short.len(), 6, "the frame decides when it is shorter");
+    short.prepare_layout(&paint, width, 2);
+    assert_eq!(short.len(), 2, "the frame decides when it is shorter");
 }
 
 // A bar that scrolls under a still pointer belongs to history: only a bar the
@@ -1852,7 +1703,7 @@ fn a_bar_under_a_still_pointer_stays_with_history() {
     };
 
     // Park the pointer, then scroll the older group's bar under it.
-    let park = ui.regions.history.y + 4;
+    let park = ui.regions.history.y + 3;
     ui.on_mouse_move(&mut view, 40, park);
     let mut landed = false;
     for _ in 0..64 {

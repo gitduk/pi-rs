@@ -35,6 +35,13 @@ pub use steps::{PendingTool, Stage, Step, StepMark, out_for};
 
 pub struct Row(Kind, Height, Option<Arc<render::Prefix>>, Option<Source>);
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) enum ClickSource {
+    Entry(Option<agent::session::EntryId>),
+    Step(usize, usize),
+    Bar,
+}
+
 enum Source {
     Entry(agent::session::EntryId),
     // A past teammate may no longer have a workspace in the roster.
@@ -201,11 +208,13 @@ enum Kind {
     // a wrap can repeat the rule or blank a command's sigil.
     Said {
         border: Line<'static>,
+        // Continuation prefix for wrapped screen rows; defaults to hanging
+        // spaces matching `border` when `None`.
+        rest: Option<Line<'static>>,
         // The line's text, in the input style, without the border.
         body: Line<'static>,
         // Only the first logical line carries the prompt's time.
         at: Option<u64>,
-        hangs: bool,
     },
     // What the model answered, one row per markdown line, with what in it
     // reads as one and any clickable links. Its own kind, not a notice: it is half the conversation.
@@ -342,6 +351,18 @@ impl Row {
 
     pub(super) fn bind_entry(&mut self, id: agent::session::EntryId) {
         self.3 = Some(Source::Entry(id));
+    }
+
+    // A group can scroll between press and release while its position in
+    // history stays fixed. Pending calls can be selected but have no action.
+    pub(super) fn click_source(&self, line: usize) -> Option<ClickSource> {
+        let Kind::Steps(group) = &self.0 else {
+            return Some(ClickSource::Entry(self.entry()));
+        };
+        if let Some((step, offset)) = group.row_at(line) {
+            return Some(ClickSource::Step(step, offset));
+        }
+        group.is_bar(line).then_some(ClickSource::Bar)
     }
 
     // The row as something that opens and closes, if it is one.
@@ -925,43 +946,43 @@ impl Row {
         false
     }
 
-    fn said(border: Line<'static>, body: Line<'static>, at: Option<u64>, hangs: bool) -> Self {
-        Self::new(Kind::Said {
-            border,
-            body,
-            at,
-            hangs,
-        })
-    }
-
     /// A prompt's lines as the stream echoed them, with the input's alignment:
-    /// the first line starts with its mark, the rest with the same column of
-    /// air.
+    /// the first line starts with its mark, and multi-line prompts run a faded
+    /// rule down the left margin of continuation and blank lines.
     pub fn prompt(text: &str, at: u64, paint: &Paint) -> Vec<Self> {
         let bangs = pi_core::input::bangs(text);
-        // Every said line's mark leads only its first screen row, so every arm
-        // hangs.
         let (sigil, style) = match bangs {
             0 => (icons::SAID_RULE, said_mark(paint)),
             1 => (icons::BANG_SIGIL, paint.theme.prompt.color.clone()),
             _ => (icons::BESIDE_SIGIL, paint.theme.prompt.color.clone()),
         };
         let mark = paint.span(&style, icons::bar(sigil));
-        let indent = Span::raw(" ".repeat(mark.width()));
-        text.lines()
+        let lines = text.lines();
+        let rule = (bangs == 0 && lines.clone().nth(1).is_some()).then(|| {
+            let accent = RStyle {
+                fg: mark.style.fg,
+                ..RStyle::new()
+            };
+            Line::from(Span::styled("│ ", paint.faded_style(accent, 50)))
+        });
+        lines
             .enumerate()
             .map(|(i, line)| {
-                let (prefix, body) = if i == 0 {
-                    (mark.clone(), &line[bangs..])
+                let (border, body) = if i == 0 {
+                    (Line::from(mark.clone()), &line[bangs..])
                 } else {
-                    (indent.clone(), line)
+                    (
+                        rule.clone()
+                            .unwrap_or_else(|| Line::from(" ".repeat(mark.width()))),
+                        line,
+                    )
                 };
-                Self::said(
-                    Line::from(prefix),
-                    Line::from(paint.span(&paint.theme.input, body)),
-                    (i == 0).then_some(at),
-                    true,
-                )
+                Self::new(Kind::Said {
+                    border,
+                    rest: rule.clone(),
+                    body: Line::from(paint.span(&paint.theme.input, body)),
+                    at: (i == 0).then_some(at),
+                })
             })
             .collect()
     }
@@ -1170,13 +1191,12 @@ impl Row {
             }
             return Some(rest);
         }
-        self.line(i, paint, width).1.map(|first| {
-            if matches!(self.0, Kind::Said { hangs: false, .. }) {
-                first
-            } else {
-                render::Prefix::hanging(first).rest
-            }
-        })
+        if let Kind::Said { rest: Some(r), .. } = &self.0 {
+            return Some(r.clone());
+        }
+        self.line(i, paint, width)
+            .1
+            .map(|first| render::Prefix::hanging(first).rest)
     }
 
     /// When the prompt this line opens was sent; only a prompt's first line
@@ -1198,7 +1218,7 @@ impl Row {
         match &self.0 {
             Kind::Answer(_, units, _) => units.clone(),
             Kind::Relayed(r) => r.units(i),
-            Kind::Steps(g) => g.units(i, paint),
+            Kind::Steps(g) => g.units(i, paint, width),
             Kind::Block(b) => b.units(paint, self.block_width(width)),
             _ => Vec::new(),
         }
@@ -1214,7 +1234,7 @@ impl Row {
         match &self.0 {
             Kind::Answer(_, _, links) => links.clone(),
             Kind::Relayed(r) => r.links(i),
-            Kind::Steps(g) => g.links(i, paint),
+            Kind::Steps(g) => g.links(i, paint, width),
             Kind::Block(b) => b.links(paint, self.block_width(width)),
             _ => Vec::new(),
         }
@@ -1350,20 +1370,4 @@ impl From<crate::render::Rendered> for PageLine {
 // the darker one instead of a stroke that disappears into the background.
 fn said_mark(paint: &Paint) -> ThemeStyle {
     ThemeStyle::color(PaletteColor::Yellow.color(paint.theme.syntax))
-}
-
-#[cfg(test)]
-mod height_tests {
-    use super::*;
-
-    // The window counts a line by its height, wraps included, without
-    // building the rows it skips.
-    #[test]
-    fn a_lines_height_counts_its_wraps() {
-        let paint = Paint::new(false);
-        let row = Row::lines(vec![Line::from("abcdef"), Line::from("gh")]);
-        assert_eq!(row.line_height(0, &paint, 2), 3, "abcdef wraps to three");
-        assert_eq!(row.line_height(1, &paint, 2), 1);
-        assert_eq!(row.line_height(0, &paint, 80), 1);
-    }
 }

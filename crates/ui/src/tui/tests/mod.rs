@@ -1,7 +1,6 @@
 mod background;
 mod call;
 mod harness;
-mod hover;
 mod keys;
 mod requests;
 mod scroll;

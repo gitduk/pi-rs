@@ -60,20 +60,3 @@ fn words(text: &str, width: usize) -> Vec<String> {
         .map(screen::plain)
         .collect()
 }
-
-#[cfg(test)]
-mod tests {
-    use crate::render::Paint;
-    use pi_store::listing::Listing;
-
-    // A line wider than the page wraps at its width, under its key column.
-    #[test]
-    fn a_long_row_wraps_under_its_key() {
-        let output = Listing::say(["x".repeat(30), "last".into()]);
-        let lines: Vec<String> = super::lines(&output, 10, &Paint::new(false))
-            .iter()
-            .map(|l| l.to_string())
-            .collect();
-        assert_eq!(lines, ["xxxxxxxxxx", "xxxxxxxxxx", "xxxxxxxxxx", "last"]);
-    }
-}

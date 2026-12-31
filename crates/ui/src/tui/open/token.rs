@@ -53,10 +53,41 @@ pub(in crate::tui) fn path_token_span(s: &str, col: usize) -> Option<(String, us
         return None;
     }
     let raw = &s[first..end];
-    let (trimmed, lead_cut) = trim_path_edges(raw);
+    let (mut trimmed, mut lead_cut) = trim_path_edges(raw);
+    if let Some((path, offset)) = labelled_path(trimmed) {
+        lead_cut += offset;
+        trimmed = path;
+    }
     start += pi_store::text::width(&raw[..lead_cut]);
     let end = start + pi_store::text::width(trimmed);
     (start <= col && col < end).then(|| (trimmed.to_string(), start, end))
+}
+
+// Plain text can run a label straight into a path, as in `参见（src/lib.rs）`.
+fn labelled_path(token: &str) -> Option<(&str, usize)> {
+    let (label, rest) = token.split_at(token.find([':', '（', '【'])?);
+    if label.is_empty()
+        || !label
+            .chars()
+            .all(|c| c.is_alphanumeric() || matches!(c, '-' | '_'))
+    {
+        return None;
+    }
+    let Some(path) = rest.strip_prefix(':') else {
+        let (path, cut) = trim_path_edges(rest);
+        return (cut > 0 && looks_like_path(path)).then_some((path, label.len() + cut));
+    };
+    // Only accept `label:dir/file` with a relative directory. Keep supported
+    // URI schemes, host:port pairs and file location suffixes intact.
+    if super::is_url_scheme(label) || label.eq_ignore_ascii_case("file") {
+        return None;
+    }
+    let (base, _) = split_location(path);
+    let (dir, _) = base.split_once('/')?;
+    if dir.is_empty() || dir.bytes().all(|b| b.is_ascii_digit()) || base.contains(':') {
+        return None;
+    }
+    Some((path, label.len() + 1))
 }
 
 // A path inside paired `` `...` ``, `"..."`, `'...'`, or `<...>` may hold spaces.
@@ -218,9 +249,87 @@ fn is_path_delim(g: &str) -> bool {
                     | '，'
                     | '。'
                     | '；'
+                    | '：'
                     | '「'
                     | '」'
                     | '、'
             )
     })
+}
+
+#[test]
+fn open_cases() {
+    use pi_store::text::width;
+    use std::path::Path;
+
+    // Mark each expected path or URL with |...|. No marks means no target.
+    let cases = [
+        // Labels and location suffixes
+        "profile:|src/tools/profile.py|",
+        "profile: |src/tools/profile.py|",
+        "profile：|src/tools/profile.py|",
+        "配置:|src/工具/配置.py:42:3|。",
+        "profile:|src/tools/profile.py:42:3|",
+        "profile:|./src/tools/profile.py#L42|",
+        "profile:`|src/tools/profile.py|`",
+        "|dir/a:b/c.py|",
+        "|main.rs:12:4|",
+        "|src/lib.rs:10-20|",
+        "|src/lib.rs#L10C4|",
+        // Punctuation, quotes and multiple paths
+        "参见（|src/main.rs|），再看【|src/lib.rs|】。",
+        "|src/配置（副本）.py|",
+        "|配置（副本）.py|",
+        "See (|src/main.rs|).",
+        "|src/a.rs|, |src/b.rs|; |src/c.rs|",
+        "read `|src/My File.rs|`",
+        "open \"|docs/a：b notes.md|\"",
+        "|/tmp/My File.txt|",
+        "|../src/main.rs|",
+        "|./scripts/check|",
+        // URLs and local file URIs
+        "|https://example.org:8080/a?q=b#section|",
+        "|https://example.org/a(b)|",
+        "<|http://example.org/a|>",
+        "|mailto:user@example.org|",
+        "|file:///tmp/main.rs:42:3|",
+        // Negative cases
+        "ordinary words",
+        "profile:",
+        "12:34",
+        "localhost:8080/path",
+        "custom://example.org/path",
+        "file://remote/tmp/main.rs",
+        "file:src/main.rs",
+    ];
+
+    let root = Path::new("/workspace");
+    for case in cases {
+        let mut parts = case.split('|');
+        let mut input = parts.next().unwrap().to_owned();
+        let mut targets = Vec::new();
+        while let Some(token) = parts.next() {
+            assert!(!token.is_empty(), "empty target in {case}");
+            let rest = parts
+                .next()
+                .unwrap_or_else(|| panic!("unpaired | in {case}"));
+            let start = width(&input);
+            input.push_str(token);
+            targets.push((token, start, width(&input)));
+            input.push_str(rest);
+        }
+        for col in 0..width(&input) {
+            let expected = targets
+                .iter()
+                .copied()
+                .find(|&(_, start, end)| (start..end).contains(&col));
+            let hit = path_token_span(&input, col).filter(|(raw, _, _)| {
+                looks_like_path(raw) && super::resolve_link(raw, Some(root)).is_some()
+            });
+            let actual = hit
+                .as_ref()
+                .map(|(raw, start, end)| (raw.as_str(), *start, *end));
+            assert_eq!(actual, expected, "column {col} in {case}");
+        }
+    }
 }
