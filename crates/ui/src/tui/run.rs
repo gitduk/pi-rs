@@ -16,14 +16,20 @@ use ::execution::channel::Outcome;
 use pi_core::driver::Origin;
 #[cfg(test)]
 pub(super) use pi_core::execution::Done;
-use pi_core::execution::{self, Output, Request, RunResult};
+use pi_core::execution::{self, Completion, Output, Request, RunResult};
 pub(super) use pi_core::execution::{Fetched, Kind, Started, Told};
+
+pub(super) enum McpEvent {
+    Notice { session: u64, text: String },
+    Done(Completion),
+}
 
 // Where off-loop work reports back: one channel per kind of result.
 pub(super) struct Replies {
     pub fetched: UnboundedSender<Fetched>,
     pub started: UnboundedSender<Started>,
     pub told: UnboundedSender<Told>,
+    pub mcp: UnboundedSender<McpEvent>,
     /// A director's pick, on the way back to the loop that may wake a member.
     pub director: UnboundedSender<pi_core::core::director::Said>,
 }
@@ -33,6 +39,7 @@ pub(super) struct RepliesIn {
     pub fetched: UnboundedReceiver<Fetched>,
     pub started: UnboundedReceiver<Started>,
     pub told: UnboundedReceiver<Told>,
+    pub mcp: UnboundedReceiver<McpEvent>,
     pub director: UnboundedReceiver<pi_core::core::director::Said>,
 }
 
@@ -41,18 +48,21 @@ impl Replies {
         let (fetched, fetched_rx) = tokio::sync::mpsc::unbounded_channel();
         let (started, started_rx) = tokio::sync::mpsc::unbounded_channel();
         let (told, told_rx) = tokio::sync::mpsc::unbounded_channel();
+        let (mcp, mcp_rx) = tokio::sync::mpsc::unbounded_channel();
         let (director, director_rx) = tokio::sync::mpsc::unbounded_channel();
         (
             Self {
                 fetched,
                 started,
                 told,
+                mcp,
                 director,
             },
             RepliesIn {
                 fetched: fetched_rx,
                 started: started_rx,
                 told: told_rx,
+                mcp: mcp_rx,
                 director: director_rx,
             },
         )
@@ -357,6 +367,89 @@ impl Tui {
             Err(why) => (Output::Notice(String::new()), Outcome::Failed(why)),
         };
         self.complete(request, output, outcome);
+    }
+
+    pub(super) fn start_mcp(
+        &mut self,
+        action: pi_core::core::mcp::McpAction,
+        request: Request,
+        tx: &UnboundedSender<McpEvent>,
+    ) {
+        let tx = tx.clone();
+        match action {
+            pi_core::core::mcp::McpAction::ReadResource {
+                servers,
+                server,
+                uri,
+            } => {
+                self.ui.flash(format!("reading {server} {uri}…"));
+                tokio::spawn(async move {
+                    let (output, outcome) = match servers.read_resource(&server, &uri).await {
+                        Ok(contents) => (
+                            Output::Text(mcp::format_resource_contents(&contents)),
+                            Outcome::Done,
+                        ),
+                        Err(why) => (Output::Notice(String::new()), Outcome::Failed(why)),
+                    };
+                    let _ = tx.send(McpEvent::Done(Completion {
+                        request,
+                        output,
+                        outcome,
+                    }));
+                });
+            }
+            pi_core::core::mcp::McpAction::Login {
+                live,
+                server,
+                expected_url,
+                oauth,
+                oauth_dir,
+                challenge,
+            } => {
+                let Some(login_guard) = live.try_begin_login(&server) else {
+                    self.complete(
+                        request,
+                        Output::Notice(String::new()),
+                        Outcome::Failed(format!("OAuth login already in progress for `{server}`")),
+                    );
+                    return;
+                };
+                self.ui.flash(format!("starting OAuth login for {server}…"));
+                let session = request.session;
+                tokio::spawn(async move {
+                    let _login_guard = login_guard;
+                    let url_tx = tx.clone();
+                    let label = server.clone();
+                    let res = mcp::oauth::login(
+                        &oauth_dir,
+                        &server,
+                        &expected_url,
+                        &oauth,
+                        challenge.as_deref(),
+                        move |auth_url| {
+                            let _ = url_tx.send(McpEvent::Notice {
+                                session,
+                                text: format!("open this URL to authorize `{label}`: {auth_url}"),
+                            });
+                        },
+                    )
+                    .await;
+                    let (output, outcome) =
+                        match res.and_then(|()| live.finish_login(&server, &expected_url)) {
+                            Ok(()) => (
+                                Output::Notice(format!("authorized `{server}` — reconnecting")),
+                                Outcome::Done,
+                            ),
+                            Err(why) => (Output::Notice(String::new()), Outcome::Failed(why)),
+                        };
+                    let _ = tx.send(McpEvent::Done(Completion {
+                        request,
+                        output,
+                        outcome,
+                    }));
+                });
+            }
+        }
     }
 
     // Asks an MCP server for a prompt's text off the loop: a slow server

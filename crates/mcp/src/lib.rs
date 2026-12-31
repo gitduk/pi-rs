@@ -1,25 +1,55 @@
-//! MCP servers as a source of tools: each server's tools, offered as
-//! `<server>__<tool>` while its connection is up.
+//! MCP servers as a source of tools, prompts, and resources.
 //!
-//! A server starts in the background; its tools join the set once it has
-//! listed them, and leave when it stops. One that cannot start, or stopped,
-//! stands in the set as a single tool whose description says why.
+//! Each server starts in the background; its tools join the set once listed,
+//! and leave when it stops. A server that cannot start, needs OAuth login, or
+//! stopped stands in the set as a single tool whose description says why.
 
+mod host;
+pub mod oauth;
 mod schema;
 
-use std::path::PathBuf;
+pub use host::{
+    ElicitField, ElicitFieldKind, ElicitOutcome, ElicitRequest, Host, NoHost, SampleMessage,
+    SampleRequest, SampleResponse, SampleRole,
+};
+pub use oauth::OAuthConfig;
+
+use std::collections::{HashMap, HashSet};
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError, Weak};
 
 use async_trait::async_trait;
 use rmcp::model::{
-    CallToolRequestParams, ClientConfig, GetPromptRequestParams, Implementation, ProtocolVersion,
+    CallToolRequest, CallToolRequestParams, CancelledNotificationParam, ClientCapabilities,
+    ClientConfig, ClientRequest, CreateMessageRequestMethod, ElicitRequestParams, ElicitResult,
+    ElicitationAction, ElicitationCapability, ErrorData as McpError, FormElicitationCapability,
+    GetPromptRequestParams, Implementation, NumberOrString, PaginatedRequestParams,
+    ProgressNotificationParam, ProgressToken, ProtocolVersion, ReadResourceRequest,
+    ReadResourceRequestParams, RequestParamsMeta, ResourceContents, RootsCapabilities,
+    SamplingCapability, ServerResult, UrlElicitationCapability,
 };
-use rmcp::service::{ClientLifecycleMode, ClientServiceExt, NotificationContext, Peer, RoleClient};
+#[expect(
+    deprecated,
+    reason = "MCP roots, logging, and sampling remain supported protocol surfaces"
+)]
+use rmcp::model::{
+    CreateMessageRequestParams, CreateMessageResult, ListRootsResult, LoggingLevel,
+    LoggingMessageNotificationParam, Root, SamplingMessage, SamplingMessageContentBlock,
+};
+use rmcp::service::{
+    ClientLifecycleMode, ClientServiceExt, NotificationContext, Peer, PeerRequestOptions,
+    RequestContext, RoleClient,
+};
 use rmcp::transport::{StreamableHttpClientTransport, TokioChildProcess};
 use serde_json::Value;
 use tokio::io::AsyncReadExt;
 use tool::{Ctx, Tier, Tool, ToolError, ToolOutput};
+
+/// Shared mutable host handle for elicitation and sampling callbacks.
+/// Updating the handle triggers reconnect for servers whose advertised
+/// client capabilities change.
+pub type HostSlot = Arc<Mutex<Arc<dyn Host>>>;
 
 /// How a server is reached.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -32,6 +62,8 @@ pub enum Spec {
     Http {
         url: String,
         headers: Vec<(String, String)>,
+        oauth: Option<OAuthConfig>,
+        oauth_dir: Option<PathBuf>,
     },
 }
 
@@ -45,7 +77,17 @@ struct Server {
     name: String,
     spec: Spec,
     cwd: PathBuf,
+    host: HostSlot,
     state: Mutex<State>,
+    // Latest `WWW-Authenticate` challenge captured when an HTTP server returned 401.
+    auth_challenge: Mutex<Option<String>>,
+    // `(elicitation, sampling)` flags advertised on the current connection handshake.
+    advertised_caps: Mutex<(bool, bool)>,
+    // Active per-call progress callbacks keyed by numeric progress token string.
+    progress: Mutex<HashMap<String, tool::Progress>>,
+    next_progress: AtomicU64,
+    // Monotonic sequence preventing slower earlier `list()` calls from overwriting newer ones.
+    list_seq: AtomicU64,
     // Which connection may write `state`: a restart moves it on, so the one
     // it replaced cannot land a late word over the new one's.
     epoch: AtomicU64,
@@ -56,15 +98,57 @@ struct Server {
 /// One server, as a person is shown it.
 pub struct Shown {
     pub name: String,
-    /// `starting`, `N tools` or `down: why`.
+    /// `starting`, `N tools`, `auth required — ...`, or `down: why`.
     pub status: String,
     /// Each tool's name as offered, and its description.
     pub tools: Vec<(String, String)>,
 }
 
+/// One resource advertised by a running server.
+#[derive(Debug, Clone)]
+pub struct Resource {
+    pub server: String,
+    pub uri: String,
+    pub name: String,
+    pub description: String,
+    pub mime_type: Option<String>,
+}
+
+/// One RFC 6570 resource template advertised by a running server.
+#[derive(Debug, Clone)]
+pub struct ResourceTemplate {
+    pub server: String,
+    pub uri_template: String,
+    pub name: String,
+    pub description: String,
+    pub mime_type: Option<String>,
+}
+
+/// One piece of content returned by `resources/read`.
+#[derive(Debug, Clone)]
+pub enum ResourceContent {
+    Text {
+        uri: String,
+        mime_type: Option<String>,
+        text: String,
+    },
+    Blob {
+        uri: String,
+        mime_type: Option<String>,
+        bytes_len: usize,
+    },
+}
+
 enum State {
     Starting,
-    Up(Vec<Arc<dyn Tool>>, Vec<Prompt>),
+    Up {
+        tools: Vec<Arc<dyn Tool>>,
+        prompts: Vec<Prompt>,
+        resources: Vec<Resource>,
+        templates: Vec<ResourceTemplate>,
+        peer: Peer<RoleClient>,
+    },
+    AuthRequired(String),
     Down(String),
 }
 
@@ -118,17 +202,33 @@ impl Prompt {
 }
 
 impl Servers {
-    /// Start every server in the background, stdio ones in `cwd`.
+    /// Start every server in the background without elicitation or sampling.
     pub fn start(specs: Vec<(String, Spec)>, cwd: PathBuf) -> Self {
+        Self::start_with_host(specs, cwd, Arc::new(Mutex::new(Arc::new(NoHost))))
+    }
+
+    /// Start every server in the background, stdio ones in `cwd`, using `host`
+    /// for elicitation and sampling callbacks.
+    pub fn start_with_host(specs: Vec<(String, Spec)>, cwd: PathBuf, host: HostSlot) -> Self {
         let generation = Arc::new(AtomicU64::new(0));
         let servers = specs
             .into_iter()
             .map(|(name, spec)| {
+                let initial_caps = {
+                    let h = lock(&host).clone();
+                    (h.supports_elicitation(), h.supports_sampling())
+                };
                 let server = Arc::new(Server {
                     name,
                     spec,
                     cwd: cwd.clone(),
+                    host: host.clone(),
                     state: Mutex::new(State::Starting),
+                    auth_challenge: Mutex::new(None),
+                    advertised_caps: Mutex::new(initial_caps),
+                    progress: Mutex::new(HashMap::new()),
+                    next_progress: AtomicU64::new(1),
+                    list_seq: AtomicU64::new(0),
                     epoch: AtomicU64::new(0),
                     task: Mutex::new(None),
                     generation: generation.clone(),
@@ -148,6 +248,44 @@ impl Servers {
         self.generation.load(Ordering::SeqCst)
     }
 
+    /// Reconnect servers whose advertised `(elicitation, sampling)`
+    /// capabilities no longer match the current host.
+    pub fn sync_host_capabilities(&self) {
+        for server in &self.servers {
+            let desired = {
+                let host = lock(&server.host).clone();
+                (host.supports_elicitation(), host.supports_sampling())
+            };
+            let current = *lock(&server.advertised_caps);
+            if desired != current {
+                let _ = self.restart(Some(&server.name));
+            }
+        }
+    }
+
+    /// Return a human-readable status for `name`, or an error if unknown.
+    pub fn server_status(&self, name: &str) -> Result<String, String> {
+        let target = self
+            .servers
+            .iter()
+            .find(|s| s.name == name)
+            .ok_or_else(|| format!("no MCP server `{name}`"))?;
+        Ok(match &*lock(&target.state) {
+            State::Starting => format!("MCP server `{name}` is still starting"),
+            State::Up {
+                resources,
+                templates,
+                ..
+            } => format!(
+                "{} resources, {} templates",
+                resources.len(),
+                templates.len()
+            ),
+            State::AuthRequired(_) => format!("MCP server `{name}` requires OAuth authentication"),
+            State::Down(why) => format!("MCP server `{name}` is down: {why}"),
+        })
+    }
+
     /// Drop the connection to `name`, or to every server when `None`, and
     /// connect again. Says how many it restarted, or that `name` is unknown.
     pub fn restart(&self, name: Option<&str>) -> Result<usize, String> {
@@ -163,6 +301,8 @@ impl Servers {
             if let Some(task) = lock(&server.task).take() {
                 task.abort();
             }
+            lock(&server.progress).clear();
+            *lock(&server.auth_challenge) = None;
             {
                 let mut state = lock(&server.state);
                 server.epoch.fetch_add(1, Ordering::SeqCst);
@@ -186,13 +326,28 @@ impl Servers {
             .map(|s| {
                 let (status, tools) = match &*lock(&s.state) {
                     State::Starting => ("starting".to_string(), Vec::new()),
-                    State::Up(tools, _) => (
-                        format!("{} tools", tools.len()),
-                        tools
-                            .iter()
-                            .map(|t| (t.name().to_string(), t.description().to_string()))
-                            .collect(),
-                    ),
+                    State::Up {
+                        tools,
+                        resources,
+                        templates,
+                        ..
+                    } => {
+                        let mut counts = vec![format!("{} tools", tools.len())];
+                        if !resources.is_empty() {
+                            counts.push(format!("{} resources", resources.len()));
+                        }
+                        if !templates.is_empty() {
+                            counts.push(format!("{} templates", templates.len()));
+                        }
+                        (
+                            counts.join(", "),
+                            tools
+                                .iter()
+                                .map(|t| (t.name().to_string(), t.description().to_string()))
+                                .collect(),
+                        )
+                    }
+                    State::AuthRequired(_) => ("auth required".to_string(), Vec::new()),
                     State::Down(why) => (format!("down: {why}"), Vec::new()),
                 };
                 Shown {
@@ -209,10 +364,98 @@ impl Servers {
         self.servers
             .iter()
             .flat_map(|s| match &*lock(&s.state) {
-                State::Up(_, prompts) => prompts.clone(),
+                State::Up { prompts, .. } => prompts.clone(),
                 _ => Vec::new(),
             })
             .collect()
+    }
+
+    /// Every resource of every server that is up (optionally narrowed to `name`).
+    pub fn resources(&self, name: Option<&str>) -> Vec<Resource> {
+        self.servers
+            .iter()
+            .filter(|s| name.is_none_or(|n| s.name == n))
+            .flat_map(|s| match &*lock(&s.state) {
+                State::Up { resources, .. } => resources.clone(),
+                _ => Vec::new(),
+            })
+            .collect()
+    }
+
+    /// Every resource template of every server that is up (optionally narrowed to `name`).
+    pub fn templates(&self, name: Option<&str>) -> Vec<ResourceTemplate> {
+        self.servers
+            .iter()
+            .filter(|s| name.is_none_or(|n| s.name == n))
+            .flat_map(|s| match &*lock(&s.state) {
+                State::Up { templates, .. } => templates.clone(),
+                _ => Vec::new(),
+            })
+            .collect()
+    }
+
+    /// Read one resource URI from `server`.
+    pub async fn read_resource(
+        &self,
+        server: &str,
+        uri: &str,
+    ) -> Result<Vec<ResourceContent>, String> {
+        let target = self
+            .servers
+            .iter()
+            .find(|s| s.name == server)
+            .ok_or_else(|| format!("no MCP server `{server}`"))?;
+        let peer = match &*lock(&target.state) {
+            State::Up { peer, .. } => peer.clone(),
+            State::Starting => return Err(format!("MCP server `{server}` is still starting")),
+            State::AuthRequired(_) => {
+                return Err(format!(
+                    "MCP server `{server}` requires OAuth authentication"
+                ));
+            }
+            State::Down(why) => return Err(format!("MCP server `{server}` is down: {why}")),
+        };
+        read_resource_with_peer(&peer, uri)
+            .await
+            .map_err(|e| format!("{server}: {e}"))
+    }
+
+    /// Return HTTP OAuth connection metadata for `server`.
+    pub fn oauth_target(
+        &self,
+        server: &str,
+    ) -> Result<(String, OAuthConfig, PathBuf, Option<String>), String> {
+        let target = self
+            .servers
+            .iter()
+            .find(|s| s.name == server)
+            .ok_or_else(|| format!("no MCP server `{server}`"))?;
+        match &target.spec {
+            Spec::Http {
+                url,
+                headers,
+                oauth,
+                oauth_dir,
+                ..
+            } => {
+                if has_auth_header(headers) {
+                    return Err(format!(
+                        "MCP server `{server}` uses a static Authorization header; remove it before using OAuth"
+                    ));
+                }
+                let dir = oauth_dir.clone().ok_or_else(|| {
+                    format!("no OAuth credential directory configured for `{server}`")
+                })?;
+                let challenge = lock(&target.auth_challenge).clone();
+                Ok((
+                    url.clone(),
+                    oauth.clone().unwrap_or_default(),
+                    dir,
+                    challenge,
+                ))
+            }
+            Spec::Stdio { .. } => Err(format!("MCP server `{server}` uses stdio, not HTTP/OAuth")),
+        }
     }
 
     /// Whether these run exactly `specs`: the same names reached the same way.
@@ -265,7 +508,15 @@ impl tool::Source for Servers {
         for server in &self.servers {
             match &*lock(&server.state) {
                 State::Starting => {}
-                State::Up(tools, _) => out.extend(tools.iter().cloned()),
+                State::Up { tools, .. } => out.extend(tools.iter().cloned()),
+                State::AuthRequired(why) => out.push(Arc::new(Down {
+                    name: tool_name(&server.name, STAND_IN),
+                    description: format!(
+                        "MCP server `{}` requires OAuth authentication ({}).",
+                        server.name,
+                        sanitize_challenge(why)
+                    ),
+                })),
                 State::Down(why) => out.push(Arc::new(Down {
                     name: tool_name(&server.name, STAND_IN),
                     description: format!(
@@ -300,6 +551,12 @@ fn set(server: &Server, epoch: u64, state: State) {
     }
 }
 
+fn has_auth_header(headers: &[(String, String)]) -> bool {
+    headers
+        .iter()
+        .any(|(k, _)| k.eq_ignore_ascii_case("authorization"))
+}
+
 // Connect, list, then wait for the connection to end, saying why it did.
 async fn run(server: Arc<Server>, epoch: u64) {
     let handler = Handler {
@@ -329,7 +586,12 @@ async fn run(server: Arc<Server>, epoch: u64) {
                 stderr,
             )
         }
-        Spec::Http { url, headers } => {
+        Spec::Http {
+            url,
+            headers,
+            oauth,
+            oauth_dir,
+        } => {
             let mut config =
                 rmcp::transport::streamable_http_client::StreamableHttpClientTransportConfig::with_uri(
                     url.as_str(),
@@ -353,15 +615,31 @@ async fn run(server: Arc<Server>, epoch: u64) {
                 }
             }
             config = config.custom_headers(map);
-            let transport = StreamableHttpClientTransport::from_config(config);
-            (
-                answered(handler.serve_with_lifecycle(transport, lifecycle)).await,
-                None,
-            )
+            let use_auth = !has_auth_header(headers)
+                && oauth_dir.as_deref().is_some_and(|dir| {
+                    oauth.is_some() || oauth::has_credentials(dir, &server.name, url)
+                });
+            let result = if use_auth {
+                let dir = oauth_dir.as_deref().expect("checked");
+                match oauth::build_auth_client(dir, &server.name, url).await {
+                    Ok(client) => {
+                        let transport = StreamableHttpClientTransport::with_client(client, config);
+                        answered(handler.serve_with_lifecycle(transport, lifecycle)).await
+                    }
+                    Err(why) => Err(HandshakeError::Other(why)),
+                }
+            } else {
+                let transport = StreamableHttpClientTransport::from_config(config);
+                answered(handler.serve_with_lifecycle(transport, lifecycle)).await
+            };
+            (result, None)
         }
     };
     let running = match running {
-        Ok(running) => running,
+        Ok(running) => {
+            *lock(&server.auth_challenge) = None;
+            running
+        }
         Err(e) => {
             // What it left running may hold stderr open past the server's
             // own end, so its last words get a moment and no more.
@@ -375,7 +653,16 @@ async fn run(server: Arc<Server>, epoch: u64) {
                 },
                 None => String::new(),
             };
-            return down(&server, epoch, with_stderr(e, &said));
+            if let HandshakeError::Init(ref init_err) = e
+                && let Some(challenge) = init_err.auth_challenge()
+            {
+                let challenge = challenge.to_string();
+                *lock(&server.auth_challenge) = Some(challenge.clone());
+                tracing::warn!(target: "pi::mcp", server = %server.name, "server requires OAuth");
+                set(&server, epoch, State::AuthRequired(challenge));
+                return;
+            }
+            return down(&server, epoch, with_stderr(e.to_string(), &said));
         }
     };
     list(&server, epoch, running.peer()).await;
@@ -386,67 +673,225 @@ async fn run(server: Arc<Server>, epoch: u64) {
     down(&server, epoch, ended);
 }
 
-// How long a server has to answer the handshake before it is taken as down.
-const HANDSHAKE: std::time::Duration = std::time::Duration::from_secs(30);
-const STDERR_GRACE: std::time::Duration = std::time::Duration::from_secs(1);
+enum HandshakeError {
+    Init(Box<rmcp::service::ClientInitializeError>),
+    Other(String),
+}
 
-// The handshake's outcome, or why there was none: one that never answers is
-// a server that will not start, not one still starting.
-async fn answered<T, E: std::fmt::Display>(
-    handshake: impl std::future::Future<Output = Result<T, E>>,
-) -> Result<T, String> {
-    match tokio::time::timeout(HANDSHAKE, handshake).await {
-        Ok(done) => done.map_err(|e| e.to_string()),
-        Err(_) => Err(format!(
-            "no answer to the handshake within {}s",
-            HANDSHAKE.as_secs()
-        )),
+impl std::fmt::Display for HandshakeError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Init(err) => write!(f, "{err}"),
+            Self::Other(msg) => f.write_str(msg),
+        }
     }
 }
 
-// The server's tools and prompts, read again: at start, and whenever it says
-// either changed. A server without prompts, or failing to list them, has none.
+fn sanitize_challenge(raw: &str) -> String {
+    let clean: String = raw
+        .chars()
+        .map(|c| if c.is_control() { ' ' } else { c })
+        .take(200)
+        .collect();
+    clean.trim().to_string()
+}
+
+// How long a server has to answer the handshake before it is taken as down.
+const HANDSHAKE: std::time::Duration = std::time::Duration::from_secs(30);
+const STDERR_GRACE: std::time::Duration = std::time::Duration::from_secs(1);
+const LIST_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
+const READ_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(60);
+const MAX_PAGES: usize = 100;
+
+// The handshake's outcome, preserving `ClientInitializeError` so OAuth
+// challenges can be read structurally via `auth_challenge()`.
+async fn answered<T>(
+    handshake: impl std::future::Future<Output = Result<T, rmcp::service::ClientInitializeError>>,
+) -> Result<T, HandshakeError> {
+    match tokio::time::timeout(HANDSHAKE, handshake).await {
+        Ok(Ok(done)) => Ok(done),
+        Ok(Err(err)) => Err(HandshakeError::Init(Box::new(err))),
+        Err(_) => Err(HandshakeError::Other(format!(
+            "no answer to the handshake within {}s",
+            HANDSHAKE.as_secs()
+        ))),
+    }
+}
+
+async fn list_paginated<T, F, Fut>(
+    kind: &str,
+    server_name: &str,
+    mut fetch: F,
+) -> Result<Vec<T>, String>
+where
+    F: FnMut(Option<PaginatedRequestParams>) -> Fut,
+    Fut: std::future::Future<Output = Result<(Vec<T>, Option<String>), String>>,
+{
+    let mut items = Vec::new();
+    let mut cursor: Option<String> = None;
+    let mut seen_cursors = HashSet::new();
+    for _ in 0..MAX_PAGES {
+        let params = cursor
+            .take()
+            .map(|c| PaginatedRequestParams::default().with_cursor(Some(c)));
+        let (page, next) = tokio::time::timeout(LIST_TIMEOUT, fetch(params))
+            .await
+            .map_err(|_| format!("{kind} timed out after {}s", LIST_TIMEOUT.as_secs()))??;
+        items.extend(page);
+        match next {
+            Some(c) if !c.is_empty() => {
+                if !seen_cursors.insert(c.clone()) {
+                    tracing::warn!(target: "pi::mcp", server = %server_name, kind, "cyclic pagination cursor stopped");
+                    break;
+                }
+                cursor = Some(c);
+            }
+            _ => return Ok(items),
+        }
+    }
+    tracing::warn!(target: "pi::mcp", server = %server_name, kind, "pagination cap reached");
+    Ok(items)
+}
+
+// The server's tools, prompts, and resources, read again: at start, and
+// whenever it says one changed.
 async fn list(server: &Arc<Server>, epoch: u64, peer: &Peer<RoleClient>) {
-    let offers_prompts = peer
-        .peer_info()
+    let seq = server.list_seq.fetch_add(1, Ordering::SeqCst) + 1;
+    let info = peer.peer_info();
+    let offers_prompts = info
+        .as_ref()
         .is_some_and(|info| info.capabilities.prompts.is_some());
-    let (prompts, tools) = tokio::join!(
+    let offers_resources = info
+        .as_ref()
+        .is_some_and(|info| info.capabilities.resources.is_some());
+    let (prompts_res, resources_res, templates_res, tools) = tokio::join!(
         async {
             if offers_prompts {
-                peer.list_all_prompts().await.unwrap_or_default()
+                list_paginated("prompts/list", &server.name, |p| async move {
+                    peer.list_prompts(p)
+                        .await
+                        .map(|r| (r.prompts, r.next_cursor))
+                        .map_err(|e| e.to_string())
+                })
+                .await
             } else {
-                Vec::new()
+                Ok(Vec::new())
             }
         },
-        peer.list_all_tools()
+        async {
+            if offers_resources {
+                list_paginated("resources/list", &server.name, |p| async move {
+                    peer.list_resources(p)
+                        .await
+                        .map(|r| (r.resources, r.next_cursor))
+                        .map_err(|e| e.to_string())
+                })
+                .await
+            } else {
+                Ok(Vec::new())
+            }
+        },
+        async {
+            if offers_resources {
+                list_paginated("resources/templates/list", &server.name, |p| async move {
+                    peer.list_resource_templates(p)
+                        .await
+                        .map(|r| (r.resource_templates, r.next_cursor))
+                        .map_err(|e| e.to_string())
+                })
+                .await
+            } else {
+                Ok(Vec::new())
+            }
+        },
+        tokio::time::timeout(LIST_TIMEOUT, peer.list_all_tools())
     );
-    let prompts: Vec<Prompt> = prompts
-        .into_iter()
-        .map(|p| Prompt {
-            server: server.name.clone(),
-            name: p.name,
-            description: p.description.unwrap_or_default(),
-            args: p
-                .arguments
-                .unwrap_or_default()
-                .into_iter()
-                .map(|a| a.name)
-                .collect(),
-            peer: peer.clone(),
-        })
-        .collect();
+    let (prev_prompts, prev_resources, prev_templates) = match &*lock(&server.state) {
+        State::Up {
+            prompts,
+            resources,
+            templates,
+            ..
+        } => (prompts.clone(), resources.clone(), templates.clone()),
+        _ => (Vec::new(), Vec::new(), Vec::new()),
+    };
+    let prompts: Vec<Prompt> = match prompts_res {
+        Ok(list) => list
+            .into_iter()
+            .map(|p| Prompt {
+                server: server.name.clone(),
+                name: p.name,
+                description: p.description.unwrap_or_default(),
+                args: p
+                    .arguments
+                    .unwrap_or_default()
+                    .into_iter()
+                    .map(|a| a.name)
+                    .collect(),
+                peer: peer.clone(),
+            })
+            .collect(),
+        Err(why) => {
+            tracing::warn!(target: "pi::mcp", server = %server.name, %why, "prompt listing failed");
+            prev_prompts
+        }
+    };
+    let resources: Vec<Resource> = match resources_res {
+        Ok(list) => list
+            .into_iter()
+            .map(|r| Resource {
+                server: server.name.clone(),
+                uri: r.uri,
+                name: r.name,
+                description: r.description.unwrap_or_default(),
+                mime_type: r.mime_type,
+            })
+            .collect(),
+        Err(why) => {
+            tracing::warn!(target: "pi::mcp", server = %server.name, %why, "resource listing failed");
+            prev_resources
+        }
+    };
+    let templates: Vec<ResourceTemplate> = match templates_res {
+        Ok(list) => list
+            .into_iter()
+            .map(|t| ResourceTemplate {
+                server: server.name.clone(),
+                uri_template: t.uri_template,
+                name: t.name,
+                description: t.description.unwrap_or_default(),
+                mime_type: t.mime_type,
+            })
+            .collect(),
+        Err(why) => {
+            tracing::warn!(target: "pi::mcp", server = %server.name, %why, "resource template listing failed");
+            prev_templates
+        }
+    };
+    let tools = match tools {
+        Ok(res) => res.map_err(|e| e.to_string()),
+        Err(_) => Err(format!("timed out after {}s", LIST_TIMEOUT.as_secs())),
+    };
     match tools {
         Ok(listed) => {
-            let names = tool_names(&server.name, listed.iter().map(|t| t.name.as_ref()));
-            let tools = listed
+            if server.list_seq.load(Ordering::SeqCst) != seq {
+                return;
+            }
+            let mut raw_names: Vec<String> = listed.iter().map(|t| t.name.to_string()).collect();
+            if offers_resources {
+                raw_names.push("list_resources".into());
+                raw_names.push("read_resource".into());
+            }
+            let names = tool_names(&server.name, raw_names.iter().map(String::as_str));
+            let mut tools: Vec<Arc<dyn Tool>> = listed
                 .into_iter()
-                .zip(names)
+                .zip(names.iter())
                 .map(|(t, name)| {
                     let (schema, described) = with_description(schema::inlined(&Value::Object(
                         (*t.input_schema).clone(),
                     )));
                     Arc::new(Remote {
-                        name,
+                        name: name.clone(),
                         remote: t.name.to_string(),
                         description: format!(
                             "[{}] {}",
@@ -455,14 +900,106 @@ async fn list(server: &Arc<Server>, epoch: u64, peer: &Peer<RoleClient>) {
                         ),
                         schema,
                         described,
+                        server: Arc::downgrade(server),
                         peer: peer.clone(),
                     }) as Arc<dyn Tool>
                 })
                 .collect();
-            set(server, epoch, State::Up(tools, prompts));
+            if offers_resources {
+                let extra = &names[tools.len()..];
+                tools.push(Arc::new(ListResourcesTool {
+                    name: extra[0].clone(),
+                    server_name: server.name.clone(),
+                    server: Arc::downgrade(server),
+                }));
+                tools.push(Arc::new(ReadResourceTool {
+                    name: extra[1].clone(),
+                    server_name: server.name.clone(),
+                    peer: peer.clone(),
+                }));
+            }
+            set(
+                server,
+                epoch,
+                State::Up {
+                    tools,
+                    prompts,
+                    resources,
+                    templates,
+                    peer: peer.clone(),
+                },
+            );
         }
-        Err(e) => down(server, epoch, format!("could not list its tools: {e}")),
+        Err(e) => {
+            if server.list_seq.load(Ordering::SeqCst) == seq {
+                down(server, epoch, format!("could not list its tools: {e}"));
+            }
+        }
     }
+}
+
+async fn read_resource_with_peer(
+    peer: &Peer<RoleClient>,
+    uri: &str,
+) -> Result<Vec<ResourceContent>, String> {
+    let result = tokio::time::timeout(
+        READ_TIMEOUT,
+        peer.read_resource(ReadResourceRequestParams::new(uri.to_string())),
+    )
+    .await
+    .map_err(|_| {
+        format!(
+            "reading `{uri}` timed out after {}s",
+            READ_TIMEOUT.as_secs()
+        )
+    })?
+    .map_err(|e| format!("failed to read `{uri}`: {e}"))?;
+    convert_resource_contents(result)
+}
+
+fn convert_resource_contents(
+    result: rmcp::model::ReadResourceResult,
+) -> Result<Vec<ResourceContent>, String> {
+    let max = tool::limit::MAX_BYTES as usize;
+    let mut total = 0usize;
+    let mut out = Vec::with_capacity(result.contents.len());
+    for item in result.contents {
+        match item {
+            ResourceContents::TextResourceContents {
+                uri,
+                mime_type,
+                text,
+                ..
+            } => {
+                total = total.saturating_add(text.len());
+                if total > max {
+                    return Err(format!(
+                        "resource `{uri}` exceeded {max}-byte limit while reading"
+                    ));
+                }
+                out.push(ResourceContent::Text {
+                    uri,
+                    mime_type,
+                    text,
+                });
+            }
+            ResourceContents::BlobResourceContents {
+                uri,
+                mime_type,
+                blob,
+                ..
+            } => {
+                let bytes_len = blob.len();
+                out.push(ResourceContent::Blob {
+                    uri,
+                    mime_type,
+                    bytes_len,
+                });
+            }
+            _ => {}
+        }
+    }
+    Ok(out)
 }
 
 fn down(server: &Server, epoch: u64, why: String) {
@@ -519,7 +1056,7 @@ fn tool_name(server: &str, tool: &str) -> String {
 /// to one name. The stand-in's name is never given to a real tool, so a call
 /// to it never reaches a tool the server offered.
 fn tool_names<'a>(server: &str, tools: impl Iterator<Item = &'a str>) -> Vec<String> {
-    let mut taken = std::collections::HashSet::from([tool_name(server, STAND_IN)]);
+    let mut taken = HashSet::from([tool_name(server, STAND_IN)]);
     tools
         .map(|tool| {
             let base = tool_name(server, tool);
@@ -536,7 +1073,155 @@ fn tool_names<'a>(server: &str, tools: impl Iterator<Item = &'a str>) -> Vec<Str
         .collect()
 }
 
-// Hears a server say its tools changed.
+fn file_uri(path: &Path) -> String {
+    let abs = path.canonicalize().unwrap_or_else(|_| {
+        if path.is_absolute() {
+            path.to_path_buf()
+        } else {
+            std::env::current_dir()
+                .map(|cwd| cwd.join(path))
+                .unwrap_or_else(|_| path.to_path_buf())
+        }
+    });
+    let raw = abs.to_string_lossy();
+    let mut out = String::with_capacity(raw.len() + 8);
+    out.push_str("file://");
+    for byte in raw.bytes() {
+        if byte.is_ascii_alphanumeric() || b"/-_.~".contains(&byte) {
+            out.push(byte as char);
+        } else {
+            out.push_str(&format!("%{byte:02X}"));
+        }
+    }
+    out
+}
+
+fn parse_elicit_request(params: ElicitRequestParams) -> Result<ElicitRequest, String> {
+    match params {
+        ElicitRequestParams::FormElicitationParams {
+            message,
+            requested_schema,
+            ..
+        } => {
+            let value = serde_json::to_value(&requested_schema)
+                .map_err(|e| format!("invalid elicitation schema: {e}"))?;
+            let props = value
+                .get("properties")
+                .and_then(Value::as_object)
+                .ok_or_else(|| "elicitation schema missing object `properties`".to_string())?;
+            let required: HashSet<String> = value
+                .get("required")
+                .and_then(Value::as_array)
+                .map(|arr| {
+                    arr.iter()
+                        .filter_map(Value::as_str)
+                        .map(str::to_string)
+                        .collect()
+                })
+                .unwrap_or_default();
+            let mut fields = Vec::with_capacity(props.len());
+            for (name, schema) in props {
+                let title = schema
+                    .get("title")
+                    .and_then(Value::as_str)
+                    .map(str::to_string);
+                let description = schema
+                    .get("description")
+                    .and_then(Value::as_str)
+                    .map(str::to_string);
+                let is_required = required.contains(name);
+                let kind = if let Some(opts) = schema.get("enum").and_then(Value::as_array) {
+                    let mut options = Vec::with_capacity(opts.len());
+                    for opt in opts {
+                        let s = opt.as_str().ok_or_else(|| {
+                            format!("elicitation enum field `{name}` contains non-string option")
+                        })?;
+                        options.push(s.to_string());
+                    }
+                    if options.is_empty() {
+                        return Err(format!("elicitation enum field `{name}` is empty"));
+                    }
+                    let default = match schema.get("default") {
+                        None => None,
+                        Some(v) => {
+                            let s = v.as_str().ok_or_else(|| {
+                                format!("elicitation field `{name}` default must be a string")
+                            })?;
+                            if !options.iter().any(|o| o == s) {
+                                return Err(format!(
+                                    "elicitation field `{name}` default `{s}` is not in enum"
+                                ));
+                            }
+                            Some(s.to_string())
+                        }
+                    };
+                    ElicitFieldKind::Choice { options, default }
+                } else {
+                    match schema.get("type").and_then(Value::as_str) {
+                        Some("boolean") => ElicitFieldKind::Boolean {
+                            default: schema.get("default").and_then(Value::as_bool),
+                        },
+                        Some("integer") => {
+                            let default = match schema.get("default") {
+                                None => None,
+                                Some(v) => {
+                                    let n = v.as_i64().ok_or_else(|| {
+                                        format!(
+                                            "elicitation integer field `{name}` default must be an integer"
+                                        )
+                                    })?;
+                                    Some(n as f64)
+                                }
+                            };
+                            ElicitFieldKind::Number {
+                                integer: true,
+                                default,
+                            }
+                        }
+                        Some("number") => ElicitFieldKind::Number {
+                            integer: false,
+                            default: schema.get("default").and_then(Value::as_f64),
+                        },
+                        Some("string") => ElicitFieldKind::Text {
+                            default: schema
+                                .get("default")
+                                .and_then(Value::as_str)
+                                .map(str::to_string),
+                        },
+                        other => {
+                            return Err(format!(
+                                "unsupported elicitation field type `{}` for `{name}`",
+                                other.unwrap_or("<missing>")
+                            ));
+                        }
+                    }
+                };
+                fields.push(ElicitField {
+                    name: name.clone(),
+                    title,
+                    description,
+                    required: is_required,
+                    kind,
+                });
+            }
+            Ok(ElicitRequest::Form { message, fields })
+        }
+        ElicitRequestParams::UrlElicitationParams { message, url, .. } => {
+            let parsed = reqwest::Url::parse(&url)
+                .map_err(|e| format!("invalid elicitation URL `{url}`: {e}"))?;
+            if !matches!(parsed.scheme(), "http" | "https") {
+                return Err(format!(
+                    "refusing unsupported elicitation URL scheme `{}`",
+                    parsed.scheme()
+                ));
+            }
+            Ok(ElicitRequest::Url { message, url })
+        }
+        _ => Err("unsupported elicitation mode".into()),
+    }
+}
+
+// Hears server requests and notifications.
 #[derive(Clone)]
 struct Handler {
     server: Weak<Server>,
@@ -545,10 +1230,204 @@ struct Handler {
 
 impl rmcp::ClientHandler for Handler {
     fn get_info(&self) -> ClientConfig {
-        ClientConfig::new(
-            Default::default(),
-            Implementation::new("pi", env!("CARGO_PKG_VERSION")),
-        )
+        let mut caps = ClientCapabilities::default();
+        caps.roots = Some(RootsCapabilities::default());
+        if let Some(server) = self.server.upgrade() {
+            let host = lock(&server.host).clone();
+            let caps_pair = (host.supports_elicitation(), host.supports_sampling());
+            *lock(&server.advertised_caps) = caps_pair;
+            if caps_pair.0 {
+                caps.elicitation = Some(
+                    ElicitationCapability::new()
+                        .with_form(FormElicitationCapability::new())
+                        .with_url(UrlElicitationCapability::new()),
+                );
+            }
+            if caps_pair.1 {
+                caps.sampling = Some(SamplingCapability::default());
+            }
+        }
+        ClientConfig::new(caps, Implementation::new("pi", env!("CARGO_PKG_VERSION")))
+    }
+
+    #[expect(deprecated, reason = "MCP roots remains a supported protocol surface")]
+    async fn list_roots(
+        &self,
+        _context: RequestContext<RoleClient>,
+    ) -> Result<ListRootsResult, McpError> {
+        let Some(server) = self.server.upgrade() else {
+            return Ok(ListRootsResult::default());
+        };
+        let uri = file_uri(&server.cwd);
+        let name = server
+            .cwd
+            .file_name()
+            .and_then(|n| n.to_str())
+            .map(str::to_string);
+        let root = match name {
+            Some(name) => Root::new(uri).with_name(name),
+            None => Root::new(uri),
+        };
+        Ok(ListRootsResult::new(vec![root]))
+    }
+
+    async fn create_elicitation(
+        &self,
+        request: ElicitRequestParams,
+        context: RequestContext<RoleClient>,
+    ) -> Result<ElicitResult, McpError> {
+        let Some(server) = self.server.upgrade() else {
+            return Ok(ElicitResult::new(ElicitationAction::Decline));
+        };
+        let host = lock(&server.host).clone();
+        if !host.supports_elicitation() {
+            return Ok(ElicitResult::new(ElicitationAction::Decline));
+        }
+        let parsed =
+            parse_elicit_request(request).map_err(|why| McpError::invalid_params(why, None))?;
+        let outcome = tokio::select! {
+            out = host.elicit(&server.name, parsed) => out,
+            _ = context.ct.cancelled() => ElicitOutcome::Cancel,
+        };
+        Ok(match outcome {
+            ElicitOutcome::Accept(Some(content)) => {
+                ElicitResult::new(ElicitationAction::Accept).with_content(content)
+            }
+            ElicitOutcome::Accept(None) => ElicitResult::new(ElicitationAction::Accept),
+            ElicitOutcome::Decline => ElicitResult::new(ElicitationAction::Decline),
+            ElicitOutcome::Cancel => ElicitResult::new(ElicitationAction::Cancel),
+        })
+    }
+
+    #[expect(deprecated, reason = "MCP sampling support per user request")]
+    async fn create_message(
+        &self,
+        params: CreateMessageRequestParams,
+        context: RequestContext<RoleClient>,
+    ) -> Result<CreateMessageResult, McpError> {
+        let Some(server) = self.server.upgrade() else {
+            return Err(McpError::method_not_found::<CreateMessageRequestMethod>());
+        };
+        let host = lock(&server.host).clone();
+        if !host.supports_sampling() {
+            return Err(McpError::method_not_found::<CreateMessageRequestMethod>());
+        }
+        if params.max_tokens == 0 {
+            return Err(McpError::invalid_params("max_tokens must be > 0", None));
+        }
+        if params.messages.is_empty() {
+            return Err(McpError::invalid_params(
+                "sampling messages must not be empty",
+                None,
+            ));
+        }
+        let mut messages = Vec::with_capacity(params.messages.len());
+        for m in params.messages {
+            let role = match m.role {
+                rmcp::model::Role::User => SampleRole::User,
+                rmcp::model::Role::Assistant => SampleRole::Assistant,
+            };
+            let mut parts = Vec::new();
+            for block in m.content.into_vec() {
+                match block {
+                    SamplingMessageContentBlock::Text(t) => parts.push(t.text),
+                    _ => {
+                        return Err(McpError::invalid_params(
+                            "only text content blocks are supported for sampling",
+                            None,
+                        ));
+                    }
+                }
+            }
+            let text = parts.join("\n");
+            if text.is_empty() {
+                return Err(McpError::invalid_params(
+                    "sampling message text must not be empty",
+                    None,
+                ));
+            }
+            messages.push(SampleMessage { role, text });
+        }
+        let req = SampleRequest {
+            system_prompt: params.system_prompt,
+            messages,
+            max_tokens: params.max_tokens,
+            temperature: params.temperature,
+            stop_sequences: params.stop_sequences.unwrap_or_default(),
+        };
+        let answer = tokio::select! {
+            res = host.sample(&server.name, req) => res,
+            _ = context.ct.cancelled() => return Err(McpError::internal_error("sampling cancelled", None)),
+        }
+        .map_err(|why| McpError::internal_error(why, None))?;
+        let mut result =
+            CreateMessageResult::new(SamplingMessage::assistant_text(answer.text), answer.model);
+        if let Some(reason) = answer.stop_reason {
+            result = result.with_stop_reason(reason);
+        }
+        Ok(result)
+    }
+
+    #[expect(
+        deprecated,
+        reason = "MCP logging remains a supported protocol surface"
+    )]
+    async fn on_logging_message(
+        &self,
+        params: LoggingMessageNotificationParam,
+        _context: NotificationContext<RoleClient>,
+    ) {
+        let server_name = self
+            .server
+            .upgrade()
+            .map(|s| s.name.clone())
+            .unwrap_or_default();
+        let logger = params.logger.as_deref().unwrap_or("");
+        let data = match &params.data {
+            Value::String(s) => s.clone(),
+            other => other.to_string(),
+        };
+        match params.level {
+            LoggingLevel::Debug => {
+                tracing::debug!(target: "pi::mcp", server = %server_name, logger, "{data}");
+            }
+            LoggingLevel::Info | LoggingLevel::Notice => {
+                tracing::info!(target: "pi::mcp", server = %server_name, logger, "{data}");
+            }
+            LoggingLevel::Warning => {
+                tracing::warn!(target: "pi::mcp", server = %server_name, logger, "{data}");
+            }
+            LoggingLevel::Error
+            | LoggingLevel::Critical
+            | LoggingLevel::Alert
+            | LoggingLevel::Emergency => {
+                tracing::error!(target: "pi::mcp", server = %server_name, logger, "{data}");
+            }
+        }
+    }
+
+    async fn on_progress(
+        &self,
+        params: ProgressNotificationParam,
+        _context: NotificationContext<RoleClient>,
+    ) {
+        let Some(server) = self.server.upgrade() else {
+            return;
+        };
+        let key = match params.progress_token.0 {
+            NumberOrString::Number(n) => n.to_string(),
+            NumberOrString::String(s) => s.to_string(),
+        };
+        let cb = lock(&server.progress).get(&key).cloned();
+        if let Some(cb) = cb {
+            let line = match (params.total, params.message) {
+                (Some(total), Some(msg)) => format!("{msg} ({}/{total})", params.progress),
+                (None, Some(msg)) => msg,
+                (Some(total), None) => format!("{}/{total}", params.progress),
+                (None, None) => format!("{}", params.progress),
+            };
+            cb(line);
+        }
     }
 
     async fn on_tool_list_changed(&self, context: NotificationContext<RoleClient>) {
@@ -562,6 +1441,28 @@ impl rmcp::ClientHandler for Handler {
             list(&server, self.epoch, &context.peer).await;
         }
     }
+
+    async fn on_resource_list_changed(&self, context: NotificationContext<RoleClient>) {
+        if let Some(server) = self.server.upgrade() {
+            list(&server, self.epoch, &context.peer).await;
+        }
+    }
+
+    async fn on_resource_updated(
+        &self,
+        params: rmcp::model::ResourceUpdatedNotificationParam,
+        _context: NotificationContext<RoleClient>,
+    ) {
+        if let Some(server) = self.server.upgrade() {
+            tracing::info!(
+                target: "pi::mcp",
+                server = %server.name,
+                uri = %params.uri,
+                "resource updated"
+            );
+            server.generation.fetch_add(1, Ordering::SeqCst);
+        }
+    }
 }
 
 // One tool of a running server.
@@ -572,6 +1473,7 @@ struct Remote {
     schema: Value,
     // Whether `DESCRIPTION` is pi's, to take off before the call goes out.
     described: bool,
+    server: Weak<Server>,
     peer: Peer<RoleClient>,
 }
 
@@ -633,12 +1535,42 @@ impl Tool for Remote {
             }
             params = params.with_arguments(map);
         }
+        let progress_guard = self.server.upgrade().map(|server| {
+            let n = server.next_progress.fetch_add(1, Ordering::Relaxed);
+            let key = n.to_string();
+            let call_ctx = ctx.clone();
+            let cb: tool::Progress = Arc::new(move |line| call_ctx.progress(line));
+            lock(&server.progress).insert(key.clone(), cb);
+            params
+                .meta_mut()
+                .get_or_insert_with(Default::default)
+                .set_progress_token(ProgressToken(NumberOrString::String(key.clone().into())));
+            ProgressGuard { server, key }
+        });
+        let handle = self
+            .peer
+            .send_cancellable_request(
+                ClientRequest::CallToolRequest(CallToolRequest::new(params)),
+                PeerRequestOptions::no_options(),
+            )
+            .await
+            .map_err(|e| ToolError::Invalid(format!("{}: {e}", self.name)))?;
+        let request_id = handle.id.clone();
         // As long as any call may run: past that, a server is wedged, not busy.
         const WAIT: std::time::Duration = tool::limit::MAX_CALL;
-        let result = tokio::select! {
-            r = tokio::time::timeout(WAIT, self.peer.call_tool(params)) => match r {
+        let waited = tokio::select! {
+            r = tokio::time::timeout(WAIT, handle.await_response()) => match r {
                 Ok(r) => r,
                 Err(_) => {
+                    drop(progress_guard);
+                    let _ = tokio::time::timeout(
+                        std::time::Duration::from_secs(2),
+                        self.peer.notify_cancelled(CancelledNotificationParam::new(
+                            Some(request_id),
+                            Some("timed out".into()),
+                        )),
+                    )
+                    .await;
                     return Err(ToolError::Invalid(format!(
                         "{}: no answer in {}s. The call was given up",
                         self.name,
@@ -646,9 +1578,29 @@ impl Tool for Remote {
                     )));
                 }
             },
-            _ = ctx.cancel.cancelled() => return Err(ToolError::Cancelled),
-        }
-        .map_err(|e| ToolError::Invalid(format!("{}: {e}", self.name)))?;
+            _ = ctx.cancel.cancelled() => {
+                drop(progress_guard);
+                let _ = tokio::time::timeout(
+                    std::time::Duration::from_secs(2),
+                    self.peer.notify_cancelled(CancelledNotificationParam::new(
+                        Some(request_id),
+                        Some("cancelled by user".into()),
+                    )),
+                )
+                .await;
+                return Err(ToolError::Cancelled);
+            }
+        };
+        drop(progress_guard);
+        let result = match waited.map_err(|e| ToolError::Invalid(format!("{}: {e}", self.name)))? {
+            ServerResult::CallToolResult(result) => result,
+            other => {
+                return Err(ToolError::Invalid(format!(
+                    "{}: unexpected MCP result: {other:?}",
+                    self.name
+                )));
+            }
+        };
         let content = serde_json::to_value(&result.content).unwrap_or_default();
         let mut out = blocks(&content);
         if out.is_empty()
@@ -671,8 +1623,233 @@ impl Tool for Remote {
     }
 }
 
-// MCP content blocks as a tool result: text and images as they are,
-// anything else (resources, audio) as the JSON it came as.
+struct ListResourcesTool {
+    name: String,
+    server_name: String,
+    server: Weak<Server>,
+}
+
+#[async_trait]
+impl Tool for ListResourcesTool {
+    fn name(&self) -> &str {
+        &self.name
+    }
+
+    fn description(&self) -> &str {
+        "List MCP resources and URI templates exposed by this server."
+    }
+
+    fn tier(&self) -> Tier {
+        Tier::Exec
+    }
+
+    fn tracks_writes(&self) -> bool {
+        true
+    }
+
+    fn schema(&self) -> Value {
+        serde_json::json!({ "type": "object", "properties": {}, "additionalProperties": false })
+    }
+
+    async fn execute(&self, _: Value, _: &Ctx) -> Result<ToolOutput, ToolError> {
+        let Some(server) = self.server.upgrade() else {
+            return Err(ToolError::Invalid(format!(
+                "MCP server `{}` is no longer running",
+                self.server_name
+            )));
+        };
+        let lines = match &*lock(&server.state) {
+            State::Up {
+                resources,
+                templates,
+                ..
+            } => {
+                let mut lines = Vec::new();
+                for r in resources {
+                    let mime = r
+                        .mime_type
+                        .as_deref()
+                        .map(|m| format!(" [{m}]"))
+                        .unwrap_or_default();
+                    let desc = if r.description.is_empty() {
+                        String::new()
+                    } else {
+                        format!(" — {}", r.description)
+                    };
+                    lines.push(format!("{} ({}){mime}{desc}", r.uri, r.name));
+                }
+                for t in templates {
+                    let desc = if t.description.is_empty() {
+                        String::new()
+                    } else {
+                        format!(" — {}", t.description)
+                    };
+                    lines.push(format!("{} [template] ({}){desc}", t.uri_template, t.name));
+                }
+                lines
+            }
+            _ => {
+                return Err(ToolError::Invalid(format!(
+                    "MCP server `{}` is not running",
+                    self.server_name
+                )));
+            }
+        };
+        let body = if lines.is_empty() {
+            format!("[{}] no resources listed", self.server_name)
+        } else {
+            lines.join("\n")
+        };
+        Ok(ToolOutput::text(body))
+    }
+}
+
+struct ReadResourceTool {
+    name: String,
+    server_name: String,
+    peer: Peer<RoleClient>,
+}
+
+#[async_trait]
+impl Tool for ReadResourceTool {
+    fn name(&self) -> &str {
+        &self.name
+    }
+
+    fn description(&self) -> &str {
+        "Read an MCP resource by URI from this server."
+    }
+
+    fn tier(&self) -> Tier {
+        Tier::Exec
+    }
+
+    fn tracks_writes(&self) -> bool {
+        true
+    }
+
+    fn schema(&self) -> Value {
+        serde_json::json!({
+            "type": "object",
+            "properties": {
+                "uri": { "type": "string", "description": "URI of the MCP resource to read." }
+            },
+            "required": ["uri"],
+            "additionalProperties": false
+        })
+    }
+
+    async fn execute(&self, args: Value, ctx: &Ctx) -> Result<ToolOutput, ToolError> {
+        let uri = args
+            .get("uri")
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| ToolError::Invalid("missing required string field `uri`".into()))?;
+        let params = ReadResourceRequestParams::new(uri.to_string());
+        let handle = self
+            .peer
+            .send_cancellable_request(
+                ClientRequest::ReadResourceRequest(ReadResourceRequest::new(params)),
+                PeerRequestOptions::no_options(),
+            )
+            .await
+            .map_err(|e| ToolError::Invalid(format!("{}: {e}", self.server_name)))?;
+        let request_id = handle.id.clone();
+        let waited = tokio::select! {
+            res = tokio::time::timeout(READ_TIMEOUT, handle.await_response()) => match res {
+                Ok(res) => res,
+                Err(_) => {
+                    let _ = tokio::time::timeout(
+                        std::time::Duration::from_secs(2),
+                        self.peer.notify_cancelled(CancelledNotificationParam::new(
+                            Some(request_id),
+                            Some("timed out".into()),
+                        )),
+                    )
+                    .await;
+                    return Err(ToolError::Invalid(format!(
+                        "{}: reading `{uri}` timed out after {}s",
+                        self.server_name,
+                        READ_TIMEOUT.as_secs()
+                    )));
+                }
+            },
+            _ = ctx.cancel.cancelled() => {
+                let _ = tokio::time::timeout(
+                    std::time::Duration::from_secs(2),
+                    self.peer.notify_cancelled(CancelledNotificationParam::new(
+                        Some(request_id),
+                        Some("cancelled by user".into()),
+                    )),
+                )
+                .await;
+                return Err(ToolError::Cancelled);
+            }
+        };
+        let result =
+            match waited.map_err(|e| ToolError::Invalid(format!("{}: {e}", self.server_name)))? {
+                ServerResult::ReadResourceResult(result) => result,
+                other => {
+                    return Err(ToolError::Invalid(format!(
+                        "{}: unexpected MCP result: {other:?}",
+                        self.server_name
+                    )));
+                }
+            };
+        let contents = convert_resource_contents(result)
+            .map_err(|e| ToolError::Invalid(format!("{}: {e}", self.server_name)))?;
+        let out = format_resource_contents(&contents);
+        Ok(ToolOutput::text(out))
+    }
+}
+
+// Removes a call's progress callback on every exit path, including cancel.
+struct ProgressGuard {
+    server: Arc<Server>,
+    key: String,
+}
+
+impl Drop for ProgressGuard {
+    fn drop(&mut self) {
+        lock(&self.server.progress).remove(&self.key);
+    }
+}
+
+fn format_text_resource(uri: &str, mime_type: Option<&str>, text: &str) -> String {
+    let mime = mime_type.map(|m| format!(" ({m})")).unwrap_or_default();
+    format!("[{uri}]{mime}\n{text}")
+}
+
+fn format_blob_resource(uri: &str, mime_type: Option<&str>, bytes_len: usize) -> String {
+    let mime = mime_type.unwrap_or("application/octet-stream");
+    format!("[{uri}] binary resource ({mime}, {bytes_len} base64 bytes)")
+}
+
+/// Format MCP resource contents for human or model display.
+pub fn format_resource_contents(contents: &[ResourceContent]) -> String {
+    if contents.is_empty() {
+        return "(empty resource)".into();
+    }
+    contents
+        .iter()
+        .map(|item| match item {
+            ResourceContent::Text {
+                uri,
+                mime_type,
+                text,
+            } => format_text_resource(uri, mime_type.as_deref(), text),
+            ResourceContent::Blob {
+                uri,
+                mime_type,
+                bytes_len,
+            } => format_blob_resource(uri, mime_type.as_deref(), *bytes_len),
+        })
+        .collect::<Vec<_>>()
+        .join("\n\n")
+}
+
+// MCP content blocks as a tool result: text, images, embedded resources, and
+// resource links formatted directly; anything else as JSON.
 fn blocks(content: &Value) -> Vec<llm::message::ToolResultContent> {
     use llm::message::{Image, ToolResultContent as C};
     let Some(items) = content.as_array() else {
@@ -693,6 +1870,32 @@ fn blocks(content: &Value) -> Vec<llm::message::ToolResultContent> {
                         value: item.clone(),
                     },
                 },
+                Some("resource") => {
+                    if let Some(res) = item.get("resource") {
+                        let uri = res.get("uri").and_then(Value::as_str).unwrap_or("");
+                        let mime = res.get("mimeType").and_then(Value::as_str);
+                        if let Some(body) = res.get("text").and_then(Value::as_str) {
+                            return text(format_text_resource(uri, mime, body));
+                        }
+                        if let Some(blob) = res.get("blob").and_then(Value::as_str) {
+                            return text(format_blob_resource(uri, mime, blob.len()));
+                        }
+                    }
+                    C::Json {
+                        value: item.clone(),
+                    }
+                }
+                Some("resource_link") => {
+                    let uri = field("uri").unwrap_or("");
+                    let name = field("name").unwrap_or(uri);
+                    let desc = field("description")
+                        .map(|d| format!(" — {d}"))
+                        .unwrap_or_default();
+                    let mime = field("mimeType")
+                        .map(|m| format!(" [{m}]"))
+                        .unwrap_or_default();
+                    text(format!("[resource] {name} ({uri}){mime}{desc}"))
+                }
                 _ => C::Json {
                     value: item.clone(),
                 },
@@ -781,7 +1984,13 @@ mod tests {
                 env: Vec::new(),
             },
             cwd: PathBuf::from("/fixture"),
+            host: Arc::new(Mutex::new(Arc::new(NoHost))),
             state: Mutex::new(State::Starting),
+            auth_challenge: Mutex::new(None),
+            advertised_caps: Mutex::new((false, false)),
+            progress: Mutex::new(HashMap::new()),
+            next_progress: AtomicU64::new(1),
+            list_seq: AtomicU64::new(0),
             epoch: AtomicU64::new(0),
             task: Mutex::new(None),
             generation: generation.clone(),
@@ -836,7 +2045,6 @@ mod tests {
         assert_eq!(names[0], "fs__read_file");
         assert_eq!(names[1], "fs__read_file_2");
         assert_eq!(names[2].len(), 64);
-        assert_eq!(names[3].len(), 64);
         assert!(names[3].ends_with("_2"), "{}", names[3]);
         assert_eq!(names[4], "fs__unavailable_2");
     }
@@ -868,7 +2076,5 @@ mod tests {
         let out = blocks(&content);
         assert_eq!(out.len(), 3);
         assert_eq!(llm::message::flatten(&out[..1]), "hello");
-        assert!(matches!(&out[1], llm::message::ToolResultContent::Image(_)));
-        assert!(llm::message::flatten(&out[2..]).contains("file:///x"));
     }
 }

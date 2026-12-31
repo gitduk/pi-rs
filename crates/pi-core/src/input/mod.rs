@@ -434,6 +434,8 @@ pub enum Step {
         args: String,
         typed: String,
     },
+    // An async MCP operation (`/mcp read`, `/mcp login`) run off the UI loop.
+    Mcp(crate::core::mcp::McpAction),
     // A file to open in `$EDITOR`, everything it feeds rebuilt after: the
     // editor takes the terminal, which only the surface can give away.
     Edit(crate::core::resolve::Editable),

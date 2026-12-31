@@ -235,6 +235,31 @@ pub enum HookOn {
     RunFailed,
 }
 
+/// Optional OAuth 2.0 configuration for a remote HTTP MCP server.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct McpOAuth {
+    /// Pre-registered client ID; a leading `$` reads the environment.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub client_id: Option<String>,
+    /// Pre-registered client secret; a leading `$` reads the environment.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub client_secret: Option<String>,
+    /// Optional explicit OAuth scopes.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub scopes: Vec<String>,
+}
+
+impl McpOAuth {
+    /// Resolve `client_id` and `client_secret` (expanding leading `$NAME`).
+    pub fn resolved(&self) -> (Option<String>, Option<String>, Vec<String>) {
+        let mut env = EnvCache::default();
+        let client_id = self.client_id.as_deref().and_then(|v| env.resolve(v));
+        let client_secret = self.client_secret.as_deref().and_then(|v| env.resolve(v));
+        (client_id, client_secret, self.scopes.clone())
+    }
+}
+
 /// One MCP server: a command run over stdio, or a URL spoken to over HTTP.
 #[derive(Debug, Clone, PartialEq, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
@@ -251,6 +276,9 @@ pub struct McpServer {
     /// Sent with every request; a leading `$` reads the environment.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub headers: BTreeMap<String, String>,
+    /// Optional OAuth settings for remote HTTP servers.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub oauth: Option<McpOAuth>,
 }
 
 impl McpServer {
@@ -270,12 +298,33 @@ impl McpServer {
             bail!("mcp.{name}: a server name is a-z, A-Z, 0-9, - and _, up to 32");
         }
         match (&self.command, &self.url) {
-            (Some(_), None) if self.headers.is_empty() => Ok(()),
-            (None, Some(_)) if self.args.is_empty() && self.env.is_empty() => Ok(()),
+            (Some(_), None) if self.headers.is_empty() && self.oauth.is_none() => Ok(()),
+            (None, Some(_)) if self.args.is_empty() && self.env.is_empty() => {
+                if let Some(oauth) = &self.oauth {
+                    if oauth.client_secret.is_some() && oauth.client_id.is_none() {
+                        bail!("mcp.{name}.oauth: `client_secret` requires `client_id`");
+                    }
+                    if let Some(id) = &oauth.client_id
+                        && id.trim().is_empty()
+                    {
+                        bail!("mcp.{name}.oauth: `client_id` must not be empty");
+                    }
+                    for scope in &oauth.scopes {
+                        if scope.is_empty() || scope.chars().any(char::is_whitespace) {
+                            bail!(
+                                "mcp.{name}.oauth: scope `{scope}` must be non-empty without whitespace"
+                            );
+                        }
+                    }
+                }
+                Ok(())
+            }
             (Some(_), Some(_)) | (None, None) => {
                 bail!("mcp.{name}: give one of `command` (stdio) or `url` (HTTP)")
             }
-            (Some(_), None) => bail!("mcp.{name}: `headers` go with `url`, not `command`"),
+            (Some(_), None) => {
+                bail!("mcp.{name}: `headers` and `oauth` go with `url`, not `command`")
+            }
             (None, Some(_)) => bail!("mcp.{name}: `args` and `env` go with `command`, not `url`"),
         }
     }
@@ -948,7 +997,39 @@ fn shown_mcp(server: &toml::Value) -> String {
             parts.push(format!("{key}=[{names}]"));
         }
     }
+    if let Some(oauth) = table.get("oauth").and_then(toml::Value::as_table) {
+        let mut fields = Vec::new();
+        if let Some(id) = oauth.get("client_id") {
+            fields.push(format!("client_id={}", redacted_value(id)));
+        }
+        if oauth.contains_key("client_secret") {
+            fields.push("client_secret=(hidden)".to_string());
+        }
+        if let Some(scopes) = oauth.get("scopes").and_then(toml::Value::as_array)
+            && !scopes.is_empty()
+        {
+            let names: Vec<&str> = scopes.iter().filter_map(toml::Value::as_str).collect();
+            let shown = if names.len() <= 6 {
+                names.join(" ")
+            } else {
+                format!("{} (+{} more)", names[..6].join(" "), names.len() - 6)
+            };
+            fields.push(format!("scopes=[{shown}]"));
+        }
+        parts.push(if fields.is_empty() {
+            "oauth".to_string()
+        } else {
+            format!("oauth=[{}]", fields.join(", "))
+        });
+    }
     parts.join("; ")
+}
+
+fn redacted_value(value: &toml::Value) -> &str {
+    match value.as_str() {
+        Some(s) if s.starts_with('$') => s,
+        _ => "(hidden)",
+    }
 }
 
 fn shown_headers(value: &toml::Value) -> String {
@@ -956,10 +1037,7 @@ fn shown_headers(value: &toml::Value) -> String {
         return value.to_string();
     };
     map.iter()
-        .map(|(k, v)| match v.as_str() {
-            Some(s) if s.starts_with('$') => format!("{k}={s}"),
-            _ => format!("{k}=(hidden)"),
-        })
+        .map(|(k, v)| format!("{k}={}", redacted_value(v)))
         .collect::<Vec<_>>()
         .join(", ")
 }

@@ -73,6 +73,10 @@ pub struct Subcommand {
 pub enum Args {
     None,
     Value(Parameter),
+    Pair {
+        first: Parameter,
+        second: Parameter,
+    },
     Subcommands {
         commands: &'static [Subcommand],
         /// A value accepted without a subcommand, as in a worktree name.
@@ -106,6 +110,7 @@ impl Args {
         match self {
             Self::None => String::new(),
             Self::Value(p) => p.usage(),
+            Self::Pair { first, second } => format!("{} {}", first.usage(), second.usage()),
             Self::Subcommands { commands, fallback } => {
                 let mut choices: Vec<String> = fallback.into_iter().map(Parameter::label).collect();
                 choices.extend(commands.iter().map(|c| {
@@ -123,6 +128,11 @@ impl Args {
         start += rest.len() - rest.trim_start_matches([' ', '\t']).len();
         if cursor < start {
             return None;
+        }
+        if let Self::Pair { second, .. } = self
+            && let Some((_, rest)) = line[start..].split_once(char::is_whitespace)
+        {
+            return Self::Value(second).at(line, line.len() - rest.len(), cursor);
         }
         if let Self::Subcommands { commands, .. } = self
             && let Some((word, rest)) = line[start..].split_once(char::is_whitespace)
@@ -308,7 +318,9 @@ impl<'a> Input<'a> {
                 let (head, typed) = (&self.line[..*start], &self.line[*start..]);
                 match args {
                     Args::None => Vec::new(),
-                    Args::Value(p) => values(p.values, head, typed, sources, self.tools),
+                    Args::Value(p) | Args::Pair { first: p, .. } => {
+                        values(p.values, head, typed, sources, self.tools)
+                    }
                     Args::Subcommands { commands, fallback } => {
                         // Keep ordinary values first to preserve their default rank;
                         // once a subcommand word is typed in full, hide it.
@@ -594,19 +606,33 @@ mod tests {
         };
         let resolve = |line: &str| Input::new(line, line.len(), BUILTIN, None).complete(&sources);
         let rows = resolve("/mcp ");
-        assert_eq!(rows.len(), 1);
-        assert_eq!(rows[0].line, "/mcp restart");
-        assert!(rows[0].more);
+        assert_eq!(
+            rows.iter().map(|r| r.line.as_str()).collect::<Vec<_>>(),
+            vec![
+                "/mcp restart",
+                "/mcp resources",
+                "/mcp read",
+                "/mcp login",
+                "/mcp logout",
+            ]
+        );
+        assert!(rows.iter().all(|r| r.more));
         assert_eq!(calls.get(), 0);
         assert!(resolve("/mcp restart").is_empty());
         assert_eq!(resolve("/mcp restart ")[0].line, "/mcp restart alpha");
         assert_eq!(resolve("/mcp restart a")[0].line, "/mcp restart alpha");
-        assert_eq!(calls.get(), 2);
+        assert_eq!(resolve("/mcp read ")[0].line, "/mcp read alpha");
+        assert_eq!(calls.get(), 3);
         assert!(resolve("/mcp restart alpha extra").is_empty());
-        assert_eq!(calls.get(), 2, "a third word must not query servers");
+        assert_eq!(calls.get(), 3, "a third word must not query servers");
         for (line, hint) in [
-            ("/mcp ", "[restart [name]]"),
+            (
+                "/mcp ",
+                "[restart [name]|resources [name]|read <server> <uri>|login <name>|logout <name>]",
+            ),
             ("/mcp restart ", "[name]"),
+            ("/mcp read ", "<server> <uri>"),
+            ("/mcp read alpha ", "<uri>"),
             ("/session worktree ", "[names]"),
         ] {
             assert_eq!(

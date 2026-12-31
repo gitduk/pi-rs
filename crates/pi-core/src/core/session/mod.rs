@@ -505,8 +505,31 @@ impl Session {
         }
         let agent = Arc::make_mut(&mut self.checkout.agent);
         change(agent);
-        self.checkout.resolved =
-            arm_with_team(agent, resolved, archive, retry, host.executions, host.team);
+        self.checkout.resolved = arm_with_team(
+            agent,
+            resolved,
+            archive,
+            retry,
+            host.executions.clone(),
+            host.team,
+        );
+        if let Some(table) = &host.executions {
+            let host_impl: Arc<dyn mcp::Host> =
+                if tool::Tier::Exec.under(self.checkout.resolved.ceiling) {
+                    let ask: Arc<dyn ::execution::channel::Ask> =
+                        Arc::new(crate::driver::background::Commands::new(table.clone()));
+                    Arc::new(crate::core::mcp::McpHost::new(
+                        ask,
+                        self.root().to_path_buf(),
+                        self.checkout.agent.clone(),
+                        retry.idle,
+                        self.id().to_owned(),
+                    ))
+                } else {
+                    Arc::new(mcp::NoHost)
+                };
+            self.checkout.environment.mcp.set_host(host_impl);
+        }
     }
 
     pub(in crate::core) fn bind_inputs(

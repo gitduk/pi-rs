@@ -1251,6 +1251,17 @@ impl Tui {
                         self.land_told(told);
                         Wake::Nothing
                     }
+                    Some(event) = inb.mcp.recv() => {
+                        match event {
+                            run::McpEvent::Notice { session, text } => {
+                                if let Some(at) = self.core.position_of(session) {
+                                    self.say_notice_of(at, &text);
+                                }
+                            }
+                            run::McpEvent::Done(completion) => self.present(completion),
+                        }
+                        Wake::Nothing
+                    }
                     Some(said) = inb.director.recv() => {
                         self.core.land_director(said);
                         Wake::Nothing

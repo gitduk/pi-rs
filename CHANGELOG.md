@@ -11,6 +11,44 @@ Releases before 3.0.0 are recorded in the commit history, not here.
 
 ### Added
 
+- Completed remaining MCP protocol surfaces:
+  - Resources & URI templates: discovered on connect (with bounded pagination,
+    timeouts, and monotonic list ordering) and refreshed on
+    `resources/list_changed` (preserving prior lists on transient errors),
+    exposed via `<server>__list_resources` / `<server>__read_resource`
+    (size-bounded, timed, and cancellable), `/mcp`, `/mcp resources [name]`
+    (reporting unknown or non-`Up` server status), and `/mcp read <server> <uri>`
+    (with server-name completion and quoted/space-containing URI support);
+    embedded `resource` and `resource_link` tool content blocks now render
+    directly instead of raw JSON.
+  - Roots (`roots/list` reporting the workspace `file://` URI, including
+    absolute fallback on uncanonicalized paths), server log forwarding
+    (`notifications/message` to `tracing` under `pi::mcp`), per-call progress
+    notifications (`ctx.progress`), and best-effort timeout-bounded
+    `notifications/cancelled` when a tool call or resource read is cancelled or
+    times out.
+  - Elicitation (form & `http`/`https` URL modes) routed through the
+    session-owned host question channel with `[mcp:<server>]` attribution,
+    required/optional/default hints, non-colliding skip options, empty-required
+    rejection, and one-shot retry on invalid boolean/number replies;
+    non-interactive and sub-`Exec` hosts do not advertise it, and connected
+    servers reconnect automatically when host capabilities change.
+  - Sampling (`sampling/createMessage`) routed through the session's active
+    model (rebound after `rearm_host` updates the agent) with structured
+    user/assistant roles, `temperature`, mapped `stop_reason`, idle timeouts, a
+    2-call concurrency limit, request validation and cancellation handling, and
+    mandatory per-call approval displaying the target model, message/byte
+    counts, system prompt presence, and a preview.
+  - OAuth 2.0 for remote HTTP MCP servers (optional `[mcp.<name>.oauth]`
+    settings with `$ENV` expansion, validation of empty `client_id`/scope
+    tokens, scope display with redacted `client_secret` in trust review,
+    RFC 9728 metadata binding & HTTPS-or-loopback endpoint checks, structured
+    `WWW-Authenticate` challenge extraction, PKCE / RFC 9207 multi-connection
+    loopback login via `/mcp login <name>` with persistent session-bound URL
+    notices and duplicate-login/URL-change guards, credential removal via
+    `/mcp logout <name>` with surfaced restart errors, and URL-bound `0600`
+    credential files with advisory `.lock` refresh coordination under `0700`
+    `$PI_HOME/mcp-oauth/`).
 - Per-session copy-on-write file checkpoints under `<session>/checkpoints/`
   (keeping `session.jsonl` at format 2), capturing `write` and `edit` changes
   along with Unix modes and created parent directories before each write,

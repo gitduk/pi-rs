@@ -204,14 +204,47 @@ pub(crate) const BUILTIN: &[Command] = &[
     Command::builtin(
         "/mcp",
         Args::Subcommands {
-            commands: &[Subcommand {
-                word: "restart",
-                help: "reconnect one MCP server, or all",
-                args: Args::optional("name", Values::Servers),
-            }],
+            commands: &[
+                Subcommand {
+                    word: "restart",
+                    help: "reconnect one MCP server, or all",
+                    args: Args::optional("name", Values::Servers),
+                },
+                Subcommand {
+                    word: "resources",
+                    help: "list resources and URI templates for one MCP server, or all",
+                    args: Args::optional("name", Values::Servers),
+                },
+                Subcommand {
+                    word: "read",
+                    help: "read one MCP resource URI",
+                    args: Args::Pair {
+                        first: Parameter {
+                            name: "server",
+                            required: true,
+                            values: Values::Servers,
+                        },
+                        second: Parameter {
+                            name: "uri",
+                            required: true,
+                            values: Values::Text,
+                        },
+                    },
+                },
+                Subcommand {
+                    word: "login",
+                    help: "run OAuth login for a remote HTTP MCP server",
+                    args: Args::required("name", Values::Servers),
+                },
+                Subcommand {
+                    word: "logout",
+                    help: "remove saved OAuth credentials for an MCP server",
+                    args: Args::required("name", Values::Servers),
+                },
+            ],
             fallback: None,
         },
-        "the MCP servers and their tools; restart reconnects one, or all",
+        "MCP servers: tools, prompts, resources, read, restart, login, logout",
         |_, rest| Intent::Builtin(Builtin::Mcp(rest)),
     ),
     Command::builtin(

@@ -350,7 +350,8 @@ impl Core {
         if let Some(locks) = self.file_locks_at(&root) {
             ctx = ctx.with_file_locks(locks);
         }
-        mcp.sync_if(&config, &root, allow_mcp);
+        // Build environment with `mcp` before starting servers so `McpHost`
+        // can be attached with the new session's ID before `initialize` runs.
         let environment = crate::core::environment::Environment::new(
             Arc::new(config),
             settings,
@@ -366,6 +367,25 @@ impl Core {
         if let Some(table) = self.executions.clone() {
             let services = self.services.clone();
             self.session_mut().bind_inputs(&table, services.as_ref());
+            if allow_mcp {
+                let ask: Arc<dyn ::execution::channel::Ask> =
+                    Arc::new(crate::driver::background::Commands::new(table));
+                let session = self.session();
+                session.checkout.environment.mcp.set_host(Arc::new(
+                    crate::core::mcp::McpHost::new(
+                        ask,
+                        session.root().to_path_buf(),
+                        session.checkout.agent.clone(),
+                        retry.idle,
+                        session.id().to_owned(),
+                    ),
+                ));
+            }
+        }
+        {
+            let session = self.session();
+            let config = session.environment().config.clone();
+            session.environment().mcp.sync_if(&config, &root, allow_mcp);
         }
         if let Some(notes) = self.refresh_model_config() {
             Arc::make_mut(&mut self.session_mut().checkout.resolved)

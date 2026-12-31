@@ -79,6 +79,7 @@ pub enum Action {
         args: String,
         typed: String,
     },
+    Mcp(crate::core::mcp::McpAction),
     Edit(crate::core::resolve::Editable),
     Surface {
         word: String,
@@ -116,6 +117,7 @@ pub fn dispatch(core: &mut Core, intent: Intent) -> Action {
                 typed,
             };
         }
+        Step::Mcp(action) => return Action::Mcp(action),
         Step::Edit(file) => return Action::Edit(file),
         Step::Surface { word, args } => return Action::Surface { word, args },
         Step::Tell(plan) => return Action::Tell(plan),

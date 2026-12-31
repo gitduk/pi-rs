@@ -121,6 +121,14 @@ impl Tui {
                     self.start_fetch(prompt, args, typed, request, &replies.fetched);
                 }
             }
+            Action::Mcp(action) => {
+                if matches!(origin, Origin::Input(_)) {
+                    let why = "a line from a script may not run MCP actions".to_string();
+                    self.complete(request, Output::Notice(String::new()), Outcome::Failed(why));
+                } else {
+                    self.start_mcp(action, request, &replies.mcp);
+                }
+            }
             Action::Edit(file) => {
                 if matches!(origin, Origin::Input(_)) {
                     let why = "this operation needs the local terminal's editor".to_string();

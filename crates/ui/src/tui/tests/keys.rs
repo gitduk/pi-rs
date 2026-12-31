@@ -605,7 +605,7 @@ fn accepting_a_subcommand_or_tool_key_continues_into_its_arguments() {
     let mut view = View::default();
     let tab = || crate::tui::TermEvent::Key(KeyEvent::new(KeyCode::Tab, KeyModifiers::NONE));
     for (prefix, filled, completed) in [
-        ("/mcp r", "/mcp restart", "/mcp restart "),
+        ("/mcp rest", "/mcp restart", "/mcp restart "),
         ("/session w", "/session worktree", "/session worktree "),
         ("/read p", "/read path=", "/read path="),
     ] {

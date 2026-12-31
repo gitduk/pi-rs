@@ -90,3 +90,8 @@ pub fn spill_root() -> PathBuf {
         .unwrap_or_else(|| std::env::temp_dir().join("pi-spill"))
         .join("spill")
 }
+
+/// Directory storing per-server OAuth credentials for remote HTTP MCP servers.
+pub fn mcp_oauth_dir() -> Option<PathBuf> {
+    dir().map(|d| d.join("mcp-oauth"))
+}
