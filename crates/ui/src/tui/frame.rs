@@ -659,9 +659,9 @@ impl Ui {
         (actions, pages)
     }
 
-    // A prompt's send time and team recipient in its first screen row's free
-    // end (reserved during wrapping), added after `drawn` is read so selection
-    // and search never take it for text.
+    // A prompt's send time in its first screen row's free end (reserved during
+    // wrapping), added after `drawn` is read so selection and search never
+    // take it for text.
     fn sent_stamps(&self, view: &View, region: Rect) -> Vec<(Rect, Line<'static>)> {
         let now = agent::session::now();
         region

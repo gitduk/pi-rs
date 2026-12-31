@@ -161,12 +161,7 @@ fn append_entry(
             rows.push(Row::handoff(from.as_deref(), to, &entry.text, paint));
         }
         (TeamSender::User, _) => {
-            rows.extend(Row::prompt_to(
-                &entry.text,
-                entry.at,
-                entry.target.as_deref(),
-                paint,
-            ));
+            rows.extend(Row::prompt(&entry.text, entry.at, paint));
         }
         (TeamSender::Member { session, .. }, kind) => {
             let workspace = members

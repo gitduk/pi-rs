@@ -213,9 +213,8 @@ enum Kind {
         rest: Option<Line<'static>>,
         // The line's text, in the input style, without the border.
         body: Line<'static>,
-        // Only the first logical line carries the prompt's time and recipient.
+        // Only the first logical line carries the prompt's send time.
         at: Option<u64>,
-        target: Option<String>,
     },
     // What the model answered, one row per markdown line, with what in it
     // reads as one and any clickable links. Its own kind, not a notice: it is half the conversation.
@@ -958,11 +957,6 @@ impl Row {
     /// the first line starts with its mark, and multi-line prompts run a faded
     /// rule down the left margin of continuation and blank lines.
     pub fn prompt(text: &str, at: u64, paint: &Paint) -> Vec<Self> {
-        Self::prompt_to(text, at, None, paint)
-    }
-
-    /// Like `prompt`, attaching an optional team recipient shown beside its time.
-    pub fn prompt_to(text: &str, at: u64, target: Option<&str>, paint: &Paint) -> Vec<Self> {
         let bangs = pi_core::input::bangs(text);
         let (sigil, style) = match bangs {
             0 => (icons::SAID_RULE, said_mark(paint)),
@@ -995,7 +989,6 @@ impl Row {
                     rest: rule.clone(),
                     body: Line::from(paint.span(&paint.theme.input, body)),
                     at: (i == 0).then_some(at),
-                    target: (i == 0).then(|| target.map(str::to_string)).flatten(),
                 })
             })
             .collect()
@@ -1229,32 +1222,13 @@ impl Row {
         }
     }
 
-    /// The rendered right-hand metadata on a prompt's first line: optional
-    /// team recipient followed by its send time.
+    /// The rendered right-hand send time on a prompt's first line.
     pub fn sent_stamp(&self, paint: &Paint, now: u64) -> Option<Line<'static>> {
-        let Kind::Said {
-            at: Some(at),
-            target,
-            ..
-        } = &self.0
-        else {
+        let Kind::Said { at: Some(at), .. } = &self.0 else {
             return None;
         };
         let time = render::clock(*at, now);
-        if time.is_empty() && target.is_none() {
-            return None;
-        }
-        let mut spans = Vec::new();
-        if let Some(target) = target {
-            push_role_list(&mut spans, paint, &paint.theme.emphasis, false, target);
-            if !time.is_empty() {
-                spans.push(paint.span(&paint.theme.muted, icons::PART_SEP));
-            }
-        }
-        if !time.is_empty() {
-            spans.push(paint.span(&paint.theme.muted, time));
-        }
-        Some(Line::from(spans))
+        (!time.is_empty()).then(|| Line::from(paint.span(&paint.theme.muted, time)))
     }
 
     /// Trailing columns reserved on row 0 so `sent_stamp` stays aligned beside
