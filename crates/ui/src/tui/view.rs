@@ -144,6 +144,8 @@ pub(super) struct Work {
     // Character count of the submitted input driving this run, used to cap
     // the input firefly's wander speed.
     pub(super) input_chars: usize,
+    // Tools completed so far during this run.
+    pub(super) tools_ran: usize,
     // Per-run random seed and current segment endpoints for the firefly walk.
     pub(super) seed: u64,
     pub(super) firefly: Cell<Option<super::firefly::FireflySeg>>,
@@ -165,6 +167,7 @@ impl Work {
             stopping: false,
             retry: None,
             input_chars: 0,
+            tools_ran: 0,
             seed,
             firefly: Cell::new(None),
         }

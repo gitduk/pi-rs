@@ -436,7 +436,8 @@ impl Ui {
             }
             _ => return None,
         };
-        let at = self.line_col(row_idx, col_in_row, &line, border.as_ref())?;
+        let reserve = source.map_or(0, |row| row.sent_reserve(&self.paint));
+        let at = self.line_col(row_idx, col_in_row, &line, border.as_ref(), reserve)?;
         if let Some(link) = crate::unit::link_span_at(&links, at.col) {
             return Some(OpenMatch {
                 hit: OpenHit::Link(link.target.clone()),

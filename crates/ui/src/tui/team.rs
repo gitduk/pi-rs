@@ -61,9 +61,14 @@ impl TeamView {
         // Within a generation, the feed only appends and evicts from the front.
         // After trimming, each cached entry matches one entry in the prefix.
         let rows = &mut self.view.surface.scrollback;
-        for entry in &entries[self.entry_rows.len()..] {
+        let start = self.entry_rows.len();
+        for (offset, entry) in entries[start..].iter().enumerate() {
+            let prev = (start + offset)
+                .checked_sub(1)
+                .and_then(|i| entries.get(i))
+                .map(|e| &e.sender);
             let before = rows.len();
-            let has_sep = append_entry(rows, entry, core.team.members(), &ui.paint);
+            let has_sep = append_entry(rows, entry, prev, core.team.members(), &ui.paint);
             self.entry_rows
                 .push_back((entry.seq, has_sep, rows.len() - before));
         }
@@ -131,6 +136,7 @@ impl TeamView {
 fn append_entry(
     rows: &mut Scrollback,
     entry: &TeamEntry,
+    prev_sender: Option<&TeamSender>,
     members: &[TeamMember],
     paint: &Paint,
 ) -> bool {
@@ -149,21 +155,18 @@ fn append_entry(
             let line = paint.span(&paint.theme.muted, format!("· {}", entry.text));
             rows.push(Row::notice(line));
         }
+        (_, TeamKind::Handoff) => {
+            let from = (prev_sender != Some(&entry.sender)).then(|| entry.sender.label());
+            let to = entry.target.as_deref().unwrap_or("a teammate");
+            rows.push(Row::handoff(from.as_deref(), to, &entry.text, paint));
+        }
         (TeamSender::User, _) => {
-            if let Some(target) = &entry.target {
-                let mut header = Line::from(vec![
-                    paint.span(&paint.theme.prompt.color, "You"),
-                    paint.span(&paint.theme.muted, " to "),
-                ]);
-                for (i, label) in target.split(", ").enumerate() {
-                    if i > 0 {
-                        header.push_span(paint.span(&paint.theme.muted, ", "));
-                    }
-                    header.push_span(paint.role_span(&paint.theme.emphasis, label));
-                }
-                rows.push(Row::notice(header));
-            }
-            rows.extend(Row::prompt(&entry.text, entry.at, paint));
+            rows.extend(Row::prompt_to(
+                &entry.text,
+                entry.at,
+                entry.target.as_deref(),
+                paint,
+            ));
         }
         (TeamSender::Member { session, .. }, kind) => {
             let workspace = members
@@ -256,11 +259,17 @@ fn session_live_status(view: Option<&View>, running: bool, queued: usize) -> Str
     if !running {
         return format!("{queued} queued");
     }
-    let mut status = view.map_or_else(|| "starting…".to_string(), session_activity);
-    if let Some(work) = view.and_then(|v| v.state.work.as_ref()) {
-        status.push_str(icons::PART_SEP);
-        status.push_str(&llm::figures::elapsed(work.since.elapsed()));
-    }
+    let activity = view.map_or_else(|| "starting…".to_string(), session_activity);
+    // Keep elapsed time before the changing activity label so the clock never
+    // shifts horizontally as tools run or finish.
+    let mut status = match view.and_then(|v| v.state.work.as_ref()) {
+        Some(work) => format!(
+            "{}{}{activity}",
+            llm::figures::elapsed(work.since.elapsed()),
+            icons::PART_SEP
+        ),
+        None => activity,
+    };
     if queued > 0 {
         use std::fmt::Write;
         let _ = write!(status, "{}{queued} queued", icons::PART_SEP);
@@ -269,59 +278,55 @@ fn session_live_status(view: Option<&View>, running: bool, queued: usize) -> Str
 }
 
 fn session_activity(view: &View) -> String {
-    if view.surface.stream.kind == StreamKind::Reasoning {
-        THINKING.to_string()
-    } else if !view.surface.stream.text().trim().is_empty() {
-        "saying…".to_string()
-    } else if let Some(work) = &view.state.work {
-        if work.stopping {
-            "stopping…".to_string()
-        } else if let Some(retry) = work.waiting_retry() {
-            format!("retry #{}…", retry.attempt)
-        } else if let Some(tool) = view
+    let saying = !view.surface.stream.text().trim().is_empty()
+        && view.surface.stream.kind != StreamKind::Reasoning;
+    let Some(work) = &view.state.work else {
+        return if saying {
+            "saying…".to_string()
+        } else {
+            "idle".to_string()
+        };
+    };
+    if work.stopping {
+        return "stopping…".to_string();
+    }
+    if let Some(retry) = work.waiting_retry() {
+        return format!("retry #{}…", retry.attempt);
+    }
+    let phase = if view.surface.stream.kind == StreamKind::Reasoning {
+        THINKING
+    } else if saying {
+        "saying…"
+    } else if work.tools_ran > 0
+        || view
             .state
             .tools
             .iter()
-            .rev()
-            .find(|t| !matches!(t.run, super::call::Run::Landed(_)))
-        {
-            format!("{}…", tool.name)
-        } else {
-            THINKING.to_string()
-        }
+            .any(|t| !matches!(t.run, super::call::Run::Landed(_)))
+    {
+        "working…"
     } else {
-        "idle".to_string()
+        THINKING
+    };
+    if work.tools_ran > 0 {
+        format!(
+            "{}{}{phase}",
+            llm::figures::count(work.tools_ran, "tool"),
+            icons::PART_SEP
+        )
+    } else {
+        phase.to_string()
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::tui::call::{Run, RunTool};
-    use crate::tui::view::{Doing, Work};
-    use std::time::Instant;
 
     #[test]
-    fn session_live_status_distinguishes_queued_starting_and_active_tool() {
+    fn session_live_status_distinguishes_queued_and_starting() {
         assert_eq!(session_live_status(None, false, 2), "2 queued");
         assert!(session_live_status(None, true, 1).contains("starting…"));
         assert!(session_live_status(None, true, 1).contains("1 queued"));
-
-        let mut view = View::default();
-        view.state.work = Some(Work::new(Doing::Turn { committed: true }));
-        view.state.tools.push(RunTool {
-            id: "t1".into(),
-            name: "bash".into(),
-            summary: String::new(),
-            cwd: None,
-            run: Run::Running {
-                since: Instant::now(),
-                progress: None,
-                file: None,
-            },
-            output: None,
-            open: false,
-        });
-        assert!(session_live_status(Some(&view), true, 0).starts_with("bash…"));
     }
 }

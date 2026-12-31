@@ -346,24 +346,25 @@ impl Core {
 }
 
 impl Core {
+    /// Whether any session, queue, team handoff, runtime task, or background
+    /// execution is still active or unfiled.
+    pub fn has_pending_work(&self) -> bool {
+        self.runtime_busy()
+            || self.team.has_pending_work()
+            || self.sessions.iter().any(|session| {
+                session.is_running() || !session.queue().is_empty() || session.unsaved().is_some()
+            })
+            || self
+                .executions
+                .as_ref()
+                .is_some_and(|ex| self.sessions.iter().any(|s| ex.busy(s.root())))
+    }
+
     /// What to start the installed pi with, or `None` while it would lose
     /// something: it takes up every session's transcript, in order, and nothing
     /// else this one holds.
     pub fn restart(&mut self) -> Result<Option<Restart>, String> {
-        if update::launcher().is_none()
-            || self
-                .sessions
-                .iter()
-                .any(|session| session.is_running() || session.unsaved().is_some())
-        {
-            return Ok(None);
-        }
-        if let Some(executions) = &self.executions
-            && self
-                .sessions
-                .iter()
-                .any(|session| executions.busy(session.root()))
-        {
+        if update::launcher().is_none() || self.has_pending_work() {
             return Ok(None);
         }
         self.restart_plan().map(Some)

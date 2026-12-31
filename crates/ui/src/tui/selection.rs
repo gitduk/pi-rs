@@ -6,13 +6,16 @@ use super::{Ui, View, screen};
 
 impl Ui {
     fn selection_rows(&self, view: &View, spot: Spot, width: usize) -> (usize, Vec<String>) {
-        let (line, border) = match spot {
+        let (line, border, reserve) = match spot {
             Spot::Row(row, line) => match view.surface.scrollback.get(row) {
-                Some(row) => row.line(line, &self.paint, width),
+                Some(row) => {
+                    let (line, border) = row.line(line, &self.paint, width);
+                    (line, border, row.sent_reserve(&self.paint))
+                }
                 None => return (0, Vec::new()),
             },
             Spot::Text(line) => match self.page().and_then(|page| page.get(line)) {
-                Some(line) => (line.line.clone(), None),
+                Some(line) => (line.line.clone(), None, 0),
                 None => return (0, Vec::new()),
             },
             Spot::Live(_) => {
@@ -28,7 +31,7 @@ impl Ui {
             }
         };
         let lead = border.as_ref().map_or(0, |border| border.width());
-        let rows = screen::wrap(border.as_ref(), &line, width)
+        let rows = screen::wrap_reserved(border.as_ref(), &line, width, reserve)
             .iter()
             .map(|line| super::select::cols(&screen::plain(line), lead, usize::MAX))
             .collect();

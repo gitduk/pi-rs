@@ -218,6 +218,10 @@ impl Team {
         !self.roster.members().is_empty() || self.feed.has_activity()
     }
 
+    pub fn has_pending_work(&self) -> bool {
+        self.schedule.has_pending_work()
+    }
+
     pub fn unread_page(
         &self,
         session_id: &str,
@@ -478,7 +482,17 @@ impl Team {
                             );
                         }
                         for job in proposals {
-                            self.push_system(&mut effects, job.announcement());
+                            if !job.candidates.is_empty() {
+                                let target = job.targets();
+                                self.push_entry(
+                                    &mut effects,
+                                    job.from.clone(),
+                                    Some(target),
+                                    TeamKind::Handoff,
+                                    job.task.clone(),
+                                    None,
+                                );
+                            }
                             self.schedule.queue(job);
                         }
                     }

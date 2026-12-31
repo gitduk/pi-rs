@@ -213,8 +213,9 @@ enum Kind {
         rest: Option<Line<'static>>,
         // The line's text, in the input style, without the border.
         body: Line<'static>,
-        // Only the first logical line carries the prompt's time.
+        // Only the first logical line carries the prompt's time and recipient.
         at: Option<u64>,
+        target: Option<String>,
     },
     // What the model answered, one row per markdown line, with what in it
     // reads as one and any clickable links. Its own kind, not a notice: it is half the conversation.
@@ -240,6 +241,7 @@ enum Kind {
         last: agent::session::EntryId,
     },
     Call(Call),
+    Handoff(Relayed),
     Relayed(Relayed),
     Steps(Group),
 }
@@ -370,7 +372,7 @@ impl Row {
         match &self.0 {
             Kind::Steps(g) => Some(g),
             Kind::Call(r) => Some(r),
-            Kind::Relayed(r) => Some(r),
+            Kind::Handoff(r) | Kind::Relayed(r) => Some(r),
             _ => None,
         }
     }
@@ -379,7 +381,7 @@ impl Row {
         match &mut self.0 {
             Kind::Steps(g) => Some(g),
             Kind::Call(r) => Some(r),
-            Kind::Relayed(r) => Some(r),
+            Kind::Handoff(r) | Kind::Relayed(r) => Some(r),
             _ => None,
         }
     }
@@ -474,6 +476,12 @@ impl Row {
     /// at `at` (wall-clock seconds).
     pub fn relayed(label: &str, text: &str, at: u64, paint: &Paint) -> Self {
         Self::new(Kind::Relayed(Relayed::new(label, text, at, paint)))
+    }
+
+    /// A team handoff row, folded to one summary line until clicked.
+    /// `from` is omitted when it follows a turn by the same sender.
+    pub fn handoff(from: Option<&str>, target: &str, task: &str, paint: &Paint) -> Self {
+        Self::new(Kind::Handoff(Relayed::handoff(from, target, task, paint)))
     }
 
     /// Plain text as notice rows, one per line — shared by the live
@@ -856,7 +864,7 @@ impl Row {
                     steps::Reshape::None
                 }
             }
-            Kind::Relayed(r) => {
+            Kind::Handoff(r) | Kind::Relayed(r) => {
                 r.hover(hovered.is_some());
                 steps::Reshape::None
             }
@@ -950,6 +958,11 @@ impl Row {
     /// the first line starts with its mark, and multi-line prompts run a faded
     /// rule down the left margin of continuation and blank lines.
     pub fn prompt(text: &str, at: u64, paint: &Paint) -> Vec<Self> {
+        Self::prompt_to(text, at, None, paint)
+    }
+
+    /// Like `prompt`, attaching an optional team recipient shown beside its time.
+    pub fn prompt_to(text: &str, at: u64, target: Option<&str>, paint: &Paint) -> Vec<Self> {
         let bangs = pi_core::input::bangs(text);
         let (sigil, style) = match bangs {
             0 => (icons::SAID_RULE, said_mark(paint)),
@@ -982,6 +995,7 @@ impl Row {
                     rest: rule.clone(),
                     body: Line::from(paint.span(&paint.theme.input, body)),
                     at: (i == 0).then_some(at),
+                    target: (i == 0).then(|| target.map(str::to_string)).flatten(),
                 })
             })
             .collect()
@@ -1010,7 +1024,7 @@ impl Row {
             Kind::Banner(banner) => banner.len(),
             Kind::Lines(lines) => lines.len(),
             Kind::Call(call) => call.len(self.budget()),
-            Kind::Relayed(r) => r.len(),
+            Kind::Handoff(r) | Kind::Relayed(r) => r.len(),
             Kind::Steps(g) => g.len(),
         }
     }
@@ -1081,12 +1095,19 @@ impl Row {
     /// Screen rows logical line `i` takes at `width`, cached by width — a
     /// line never shown is counted without being wrapped.
     pub fn line_height(&self, i: usize, paint: &Paint, width: usize) -> usize {
-        if let Some(h) = self.1.line(width, i) {
+        let reserve = self.sent_reserve(paint);
+        // Prompt rows carry a wall-clock stamp whose width grows across midnight,
+        // so skip the width-only cache when reserving room for it.
+        if reserve == 0
+            && let Some(h) = self.1.line(width, i)
+        {
             return h;
         }
         let (line, border) = self.line(i, paint, width);
-        let h = super::screen::wrap_rows(border.as_ref(), &line, width);
-        self.1.set(width, i, h);
+        let h = super::screen::wrap_rows_reserved(border.as_ref(), &line, width, reserve);
+        if reserve == 0 {
+            self.1.set(width, i, h);
+        }
         h
     }
 
@@ -1159,7 +1180,7 @@ impl Row {
             }
             // Only the line a click answers lights up: what it opens does not.
             Kind::Call(call) => call.line(i, self.budget(), self.hover(), paint, width),
-            Kind::Relayed(r) => r.line(i, paint, width),
+            Kind::Handoff(r) | Kind::Relayed(r) => r.line(i, paint, width),
             Kind::Steps(g) => g.line(i, paint, width),
         };
         let (line, border) = match &self.2 {
@@ -1208,6 +1229,44 @@ impl Row {
         }
     }
 
+    /// The rendered right-hand metadata on a prompt's first line: optional
+    /// team recipient followed by its send time.
+    pub fn sent_stamp(&self, paint: &Paint, now: u64) -> Option<Line<'static>> {
+        let Kind::Said {
+            at: Some(at),
+            target,
+            ..
+        } = &self.0
+        else {
+            return None;
+        };
+        let time = render::clock(*at, now);
+        if time.is_empty() && target.is_none() {
+            return None;
+        }
+        let mut spans = Vec::new();
+        if let Some(target) = target {
+            push_role_list(&mut spans, paint, &paint.theme.emphasis, false, target);
+            if !time.is_empty() {
+                spans.push(paint.span(&paint.theme.muted, icons::PART_SEP));
+            }
+        }
+        if !time.is_empty() {
+            spans.push(paint.span(&paint.theme.muted, time));
+        }
+        Some(Line::from(spans))
+    }
+
+    /// Trailing columns reserved on row 0 so `sent_stamp` stays aligned beside
+    /// the prompt marker instead of dropping or sliding to a wrapped tail.
+    pub fn sent_reserve(&self, paint: &Paint) -> usize {
+        if self.sent().is_none() {
+            return 0;
+        }
+        self.sent_stamp(paint, agent::session::now())
+            .map_or(0, |line| 1 + line.width())
+    }
+
     /// What in line `i` reads as one — a stretch of code, a link, a table's
     /// cell — as cell ranges of the line `line` gives, its border not counted.
     pub fn units(&self, i: usize, paint: &Paint, width: usize) -> crate::unit::Units {
@@ -1217,7 +1276,7 @@ impl Row {
         let i = self.source_line(i);
         match &self.0 {
             Kind::Answer(_, units, _) => units.clone(),
-            Kind::Relayed(r) => r.units(i),
+            Kind::Handoff(r) | Kind::Relayed(r) => r.units(i),
             Kind::Steps(g) => g.units(i, paint, width),
             Kind::Block(b) => b.units(paint, self.block_width(width)),
             _ => Vec::new(),
@@ -1233,7 +1292,7 @@ impl Row {
         let i = self.source_line(i);
         match &self.0 {
             Kind::Answer(_, _, links) => links.clone(),
-            Kind::Relayed(r) => r.links(i),
+            Kind::Handoff(r) | Kind::Relayed(r) => r.links(i),
             Kind::Steps(g) => g.links(i, paint, width),
             Kind::Block(b) => b.links(paint, self.block_width(width)),
             _ => Vec::new(),
@@ -1344,6 +1403,21 @@ pub(super) use llm::figures::count;
 fn clip_beside(text: &str, lead: usize, tail: &str, width: usize) -> String {
     let team = render::title_team(width, lead, &format!("{tail} "));
     pi_store::text::clip(text, team.max(8))
+}
+
+fn push_role_list(
+    spans: &mut Vec<Span<'static>>,
+    paint: &Paint,
+    base: &ThemeStyle,
+    hovered: bool,
+    target: &str,
+) {
+    for (i, label) in target.split(", ").enumerate() {
+        if i > 0 {
+            spans.push(paint.span_hovered(hovered, &paint.theme.muted, ", "));
+        }
+        spans.push(paint.role_span(base, label));
+    }
 }
 
 // A badge copies its block, as an answer's does; a block's line is

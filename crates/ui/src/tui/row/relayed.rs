@@ -1,18 +1,32 @@
-//! A turn nobody typed, carrying background command results: one line naming it,
-//! its text under the line once opened.
+//! A folded message row whose body opens under its heading (or on a reading
+//! page when taller than the fold budget): either a relayed turn nobody typed
+//! or a team handoff.
 
 use ratatui::text::Line;
 
 use super::steps::STEP_INDENT;
-use super::{CODE_INDENT, Fold, Opening, clip_beside, count, page_of};
+use super::{CODE_INDENT, Fold, Opening, clip_beside, count, page_of, push_role_list};
 use crate::render::{self, Paint};
 use crate::tui::browse::PageLine;
 use pi_store::icons;
 
+const HANDOFF_GAP: &str = "  ";
+
+enum Head {
+    Relayed {
+        label: String,
+        // When it came in, in wall-clock seconds.
+        at: u64,
+    },
+    Handoff {
+        from: Option<String>,
+        target: String,
+        summary: String,
+    },
+}
+
 pub(super) struct Relayed {
-    label: String,
-    // When it came in, in wall-clock seconds.
-    at: u64,
+    head: Head,
     body: Vec<render::Rendered>,
     open: bool,
     hovered: bool,
@@ -23,13 +37,28 @@ impl Relayed {
         // A one-line text the label already says opens onto nothing new.
         let said = !text.trim().contains('\n') && label.contains(text.trim());
         Self {
-            label: label.to_string(),
-            at,
+            head: Head::Relayed {
+                label: label.to_string(),
+                at,
+            },
             body: if said {
                 Vec::new()
             } else {
                 render::render_coded(text, paint)
             },
+            open: false,
+            hovered: false,
+        }
+    }
+
+    pub(super) fn handoff(from: Option<&str>, target: &str, task: &str, paint: &Paint) -> Self {
+        Self {
+            head: Head::Handoff {
+                from: from.map(str::to_string),
+                target: target.to_string(),
+                summary: pi_store::text::collapsed(task).replace('`', ""),
+            },
+            body: render::render_coded(task, paint),
             open: false,
             hovered: false,
         }
@@ -72,7 +101,7 @@ impl Relayed {
     }
 
     // Line `i` opened, whole, as the row draws it and a page reads it: its
-    // own line, a blank, then the text under it.
+    // own line, then the text under it.
     fn opened_line(
         &self,
         i: usize,
@@ -121,8 +150,23 @@ impl Relayed {
         self.hovered = hovered;
     }
 
-    // Its own line: the label, how much opening it shows, when it came in.
-    // Shut, it is the aside it is; opened, it reads as the message it holds.
+    fn head_clickable(&self, width: usize) -> bool {
+        match &self.head {
+            Head::Relayed { .. } => self.expandable(),
+            Head::Handoff {
+                from,
+                target,
+                summary,
+            } => {
+                self.open
+                    || self.body.len() > 1
+                    || (!summary.is_empty()
+                        && pi_store::text::width(summary)
+                            > handoff_summary_room(from.as_deref(), target, "", width))
+            }
+        }
+    }
+
     fn head(
         &self,
         hovered: bool,
@@ -130,31 +174,104 @@ impl Relayed {
         width: usize,
         open: bool,
     ) -> (Line<'static>, Line<'static>) {
-        let lines = match self.body.len() {
-            0 => String::new(),
-            n => format!("{}{}", icons::PART_SEP, count(n, "line")),
-        };
-        let now = agent::session::now();
-        let time = format!("{}{}", icons::PART_SEP, render::clock(self.at, now));
-        let tail = format!("{lines}{time}");
-        let border = Line::from(vec![
-            paint.span_hovered(hovered, &paint.theme.prompt.color, icons::RELAYED_MARK),
-            " ".into(),
-        ]);
-        let text = clip_beside(&self.label, border.width(), &tail, width);
-        let said = match open {
-            true => &paint.theme.input,
-            false => &paint.theme.muted,
-        };
-        (
-            Line::from(vec![
-                paint.span_hovered(hovered, said, text),
-                paint.action_hint(hovered, lines),
-                paint.span_hovered(hovered, &paint.theme.muted, time),
-            ]),
-            border,
-        )
+        match &self.head {
+            Head::Relayed { label, at } => {
+                let lines = match self.body.len() {
+                    0 => String::new(),
+                    n => format!("{}{}", icons::PART_SEP, count(n, "line")),
+                };
+                let now = agent::session::now();
+                let time = format!("{}{}", icons::PART_SEP, render::clock(*at, now));
+                let tail = format!("{lines}{time}");
+                let border = Line::from(vec![
+                    paint.span_hovered(hovered, &paint.theme.prompt.color, icons::RELAYED_MARK),
+                    " ".into(),
+                ]);
+                let text = clip_beside(label, border.width(), &tail, width);
+                let said = match open {
+                    true => &paint.theme.input,
+                    false => &paint.theme.muted,
+                };
+                (
+                    Line::from(vec![
+                        paint.span_hovered(hovered, said, text),
+                        paint.action_hint(hovered, lines),
+                        paint.span_hovered(hovered, &paint.theme.muted, time),
+                    ]),
+                    border,
+                )
+            }
+            Head::Handoff {
+                from,
+                target,
+                summary,
+            } => {
+                let role_base = if hovered && paint.color {
+                    paint.theme.emphasis.lit()
+                } else {
+                    paint.theme.emphasis.clone()
+                };
+                let (border, mut spans) = match from {
+                    None => (
+                        Line::from(paint.span_hovered(
+                            hovered,
+                            &paint.theme.muted,
+                            format!("{} ", icons::HANDOFF_MARK),
+                        )),
+                        Vec::new(),
+                    ),
+                    Some(from) => (
+                        Line::default(),
+                        vec![
+                            paint.role_span(&role_base, from.clone()),
+                            paint.span_hovered(
+                                hovered,
+                                &paint.theme.muted,
+                                format!(" {} ", icons::HANDOFF_MARK),
+                            ),
+                        ],
+                    ),
+                };
+                push_role_list(&mut spans, paint, &role_base, hovered, target);
+                if !open {
+                    let lines = if self.body.len() > 1 {
+                        format!("{}{}", icons::PART_SEP, count(self.body.len(), "line"))
+                    } else {
+                        String::new()
+                    };
+                    if !summary.is_empty() {
+                        let room = handoff_summary_room(from.as_deref(), target, &lines, width);
+                        if room > 0 {
+                            let shown = pi_store::text::clip(summary, room);
+                            spans.push(paint.span_hovered(
+                                hovered,
+                                &paint.theme.muted,
+                                format!("{HANDOFF_GAP}{shown}"),
+                            ));
+                        }
+                    }
+                    if !lines.is_empty() {
+                        spans.push(paint.action_hint(hovered, lines));
+                    }
+                }
+                (Line::from(spans), border)
+            }
+        }
     }
+}
+
+fn handoff_summary_room(from: Option<&str>, target: &str, tail: &str, width: usize) -> usize {
+    let lead = match from {
+        None => pi_store::text::width(icons::HANDOFF_MARK) + 1,
+        Some(from) => {
+            pi_store::text::width(from) + 1 + pi_store::text::width(icons::HANDOFF_MARK) + 1
+        }
+    };
+    let used = lead
+        + pi_store::text::width(target)
+        + pi_store::text::width(HANDOFF_GAP)
+        + pi_store::text::width(tail);
+    width.saturating_sub(used)
 }
 
 impl Fold for Relayed {
@@ -172,8 +289,8 @@ impl Fold for Relayed {
         self.open
     }
 
-    fn click_line(&self, i: usize, _width: usize) -> Option<usize> {
-        (i == 0 && self.expandable()).then_some(0)
+    fn click_line(&self, i: usize, width: usize) -> Option<usize> {
+        (i == 0 && self.head_clickable(width)).then_some(0)
     }
 
     fn expandable(&self) -> bool {
@@ -184,7 +301,7 @@ impl Fold for Relayed {
         self.opened_len()
     }
 
-    // A turn nobody typed reads whole on a page, never cut with a count to
+    // A folded message reads whole on a page, never cut with a count to
     // click through.
     fn opens_on_a_page(&self) -> bool {
         true

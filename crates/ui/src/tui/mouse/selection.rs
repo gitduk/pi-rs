@@ -115,6 +115,7 @@ impl Ui {
         col_in_row: usize,
         line: &Line<'_>,
         border: Option<&Line<'_>>,
+        reserve: usize,
     ) -> Option<LineCol> {
         let width = self.screen.width();
         let lead = border
@@ -124,7 +125,7 @@ impl Ui {
         let body_col = col_in_row.checked_sub(lead)?;
         // Read off the rows as laid, tabs as spaces and escapes gone, so the
         // columns counted and the text taken are the same characters.
-        let drawn: Vec<String> = screen::wrap(border, line, width)
+        let drawn: Vec<String> = screen::wrap_reserved(border, line, width, reserve)
             .iter()
             .map(|r| select::cols(&screen::plain(r), lead, usize::MAX))
             .collect();
@@ -188,7 +189,8 @@ impl Ui {
         if units.is_empty() {
             return None;
         }
-        let line_col = self.line_col(at.row, at.col, &line, border.as_ref())?;
+        let reserve = source.map_or(0, |row| row.sent_reserve(&self.paint));
+        let line_col = self.line_col(at.row, at.col, &line, border.as_ref(), reserve)?;
         let col = line_col.col;
         let unit = crate::unit::at(&units, col)?;
         let cell = source.and_then(|row| row.cell(&self.paint, width, col));

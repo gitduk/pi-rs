@@ -63,6 +63,8 @@ pub enum TeamKind {
     Message,
     /// A member put a question to the person; the text is the question.
     Ask,
+    /// A member handed a task to `target`; the text is the full task.
+    Handoff,
     System,
 }
 

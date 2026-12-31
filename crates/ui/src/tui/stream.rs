@@ -243,6 +243,9 @@ impl Ui {
                     t.run = Run::Landed(call.on_file(file));
                     t.output = None;
                     t.open = false;
+                    if let Some(work) = &mut view.state.work {
+                        work.tools_ran += 1;
+                    }
                 }
             }
             // New entries settle pending live-region lines into scrollback.

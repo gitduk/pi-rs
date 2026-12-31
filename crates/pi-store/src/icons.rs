@@ -30,6 +30,7 @@ pub const THINK_FRAMES: [&str; 12] = ["·", "✢", "*", "✶", "✻", "✽", "�
 pub const THINK_MARK: &str = THINK_FRAMES[5]; // reasoning ended: the frame the turn holds
 pub const DONE_MARK: &str = "✔"; // a tool row that finished well
 pub const RELAYED_MARK: &str = "◆"; // an automatically submitted turn
+pub const HANDOFF_MARK: &str = "↪"; // a task handed to another teammate
 pub const FAIL_MARK: &str = "✘"; // a failure, a denial, a refused edit
 pub const COMPACT_RULE: &str = "───"; // the dashes a compaction banner wears
 const RULE_CELL: &str = "─"; // one cell of a horizontal rule

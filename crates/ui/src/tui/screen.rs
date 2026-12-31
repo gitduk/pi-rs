@@ -19,17 +19,47 @@ use ratatui::style::Style as RStyle;
 use ratatui::text::{Line, Span};
 use ratatui::widgets::Widget;
 
-pub use crate::wrap::{clip_line, cut, fit, fit_bounded, rows};
+#[cfg(test)]
+pub use crate::wrap::rows;
+pub use crate::wrap::{clip_line, cut, fit, fit_bounded, fit_first, rows_first};
+
+const MIN_RESERVED_BODY: usize = 8;
 
 /// How many rows `wrap` makes of `line`, without making them.
 pub fn wrap_rows(border: Option<&Line<'_>>, line: &Line<'_>, width: usize) -> usize {
-    rows(line, body_width(border, width).unwrap_or(width))
+    wrap_rows_reserved(border, line, width, 0)
+}
+
+/// Like [`wrap_rows`], reserving `reserve` trailing columns on row 0 when
+/// enough room remains for readable body text.
+pub fn wrap_rows_reserved(
+    border: Option<&Line<'_>>,
+    line: &Line<'_>,
+    width: usize,
+    reserve: usize,
+) -> usize {
+    let (first, avail) = first_body_width(border, width, reserve).unwrap_or((width, width));
+    rows_first(line, first, avail)
 }
 
 // Columns a bordered line's body gets beside its rule; `None` for a frame
 // too narrow, where the rule is dropped rather than overflow the count.
 fn body_width(border: Option<&Line<'_>>, width: usize) -> Option<usize> {
     border.and_then(|b| width.checked_sub(b.width()).filter(|avail| *avail > 0))
+}
+
+fn first_body_width(
+    border: Option<&Line<'_>>,
+    width: usize,
+    reserve: usize,
+) -> Option<(usize, usize)> {
+    let avail = body_width(border, width)?;
+    let first = if reserve > 0 && avail >= reserve + MIN_RESERVED_BODY {
+        avail - reserve
+    } else {
+        avail
+    };
+    Some((first, avail))
 }
 
 /// One view line: how many screen rows it takes at its sized width,
@@ -200,10 +230,22 @@ pub fn window<'a>(
 /// Breaks a line into one-row pieces; a bordered line repeats its border
 /// on each piece instead of cutting the rule at the first row.
 pub fn wrap(border: Option<&Line<'_>>, line: &Line<'_>, width: usize) -> Vec<Line<'static>> {
-    let (Some(border), Some(avail)) = (border, body_width(border, width)) else {
+    wrap_reserved(border, line, width, 0)
+}
+
+/// Like [`wrap`], reserving `reserve` trailing columns on row 0 when enough
+/// room remains for readable body text.
+pub fn wrap_reserved(
+    border: Option<&Line<'_>>,
+    line: &Line<'_>,
+    width: usize,
+    reserve: usize,
+) -> Vec<Line<'static>> {
+    let (Some(border), Some((first, avail))) = (border, first_body_width(border, width, reserve))
+    else {
         return fit(line, width);
     };
-    fit(line, avail)
+    fit_first(line, first, avail)
         .into_iter()
         .map(|piece| {
             let mut spans = spans_of(border);
@@ -220,7 +262,18 @@ pub fn wrap_continued(
     line: &Line<'_>,
     width: usize,
 ) -> Vec<Line<'static>> {
-    let mut rows = wrap(first, line, width);
+    wrap_continued_reserved(first, rest, line, width, 0)
+}
+
+/// Like [`wrap_continued`], reserving `reserve` trailing columns on row 0.
+pub fn wrap_continued_reserved(
+    first: Option<&Line<'_>>,
+    rest: Option<&Line<'_>>,
+    line: &Line<'_>,
+    width: usize,
+    reserve: usize,
+) -> Vec<Line<'static>> {
+    let mut rows = wrap_reserved(first, line, width, reserve);
     if let (Some(first), Some(rest)) = (first, rest)
         && width > first.width()
     {

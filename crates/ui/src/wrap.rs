@@ -11,17 +11,29 @@ use ratatui::text::{Line, Span};
 /// Nothing is dropped but what a `\r` overwrote: a selection maps columns
 /// back by row widths.
 pub fn fit(line: &Line<'_>, width: usize) -> Vec<Line<'static>> {
+    fit_first(line, width, width)
+}
+
+/// Like [`fit`], but wraps only the first row to `first_width` and the rest
+/// to `width`.
+pub fn fit_first(line: &Line<'_>, first_width: usize, width: usize) -> Vec<Line<'static>> {
     let mut out = Vec::new();
-    lay(line, width, |run, row| {
+    lay_first(line, first_width, width, |run, row| {
         out.push(line_of(&run[row]).style(line.style))
     });
     out
 }
 
 /// How many rows `fit` makes of `line`, without making them.
+#[cfg(test)]
 pub fn rows(line: &Line<'_>, width: usize) -> usize {
+    rows_first(line, width, width)
+}
+
+/// How many rows [`fit_first`] makes of `line`, without making them.
+pub fn rows_first(line: &Line<'_>, first_width: usize, width: usize) -> usize {
     let mut n = 0;
-    lay(line, width, |_, _| n += 1);
+    lay_first(line, first_width, width, |_, _| n += 1);
     n
 }
 
@@ -39,7 +51,7 @@ pub fn fit_bounded(
     let mut ranges = Vec::new();
     let mut start = 0;
     for end in ends.into_iter().chain([run.len()]) {
-        rows_of(&run[start..end], width, &mut |_, row| {
+        rows_of_first(&run[start..end], width, width, &mut |_, row| {
             ranges.push((start + row.start)..(start + row.end));
         });
         start = end;
@@ -157,12 +169,19 @@ fn cells(line: &Line<'_>) -> (Vec<Cell>, Vec<usize>) {
 }
 
 // Hands `row` each row of `line` as a range of the run it is cut from.
-fn lay(line: &Line<'_>, width: usize, mut row: impl FnMut(&[Cell], Range<usize>)) {
+fn lay_first(
+    line: &Line<'_>,
+    first_width: usize,
+    width: usize,
+    mut row: impl FnMut(&[Cell], Range<usize>),
+) {
     let width = width.max(1);
+    let mut first = first_width.max(1);
     let (run, ends) = cells(line);
     let mut start = 0;
     for end in ends.into_iter().chain([run.len()]) {
-        rows_of(&run[start..end], width, &mut row);
+        rows_of_first(&run[start..end], first, width, &mut row);
+        first = width;
         start = end;
     }
 }
@@ -180,18 +199,24 @@ fn breaks_between(a: &Cell, b: &Cell) -> bool {
 
 // The rows of one run with no `\n` in it; at least one, maybe empty. A row
 // ends at the last break that fits, or mid-word when the word alone is wider.
-fn rows_of(run: &[Cell], width: usize, row: &mut impl FnMut(&[Cell], Range<usize>)) {
-    let (mut start, mut used) = (0usize, 0usize);
+fn rows_of_first(
+    run: &[Cell],
+    first_width: usize,
+    width: usize,
+    row: &mut impl FnMut(&[Cell], Range<usize>),
+) {
+    let (mut start, mut used, mut limit) = (0usize, 0usize, first_width.max(1));
     let mut last_break: Option<usize> = None;
     for k in 0..run.len() {
         if k > start && breaks_between(&run[k - 1], &run[k]) {
             last_break = Some(k);
         }
-        while used + run[k].w > width && k > start {
+        while used + run[k].w > limit && k > start {
             let end = last_break.take().unwrap_or(k);
             row(run, start..end);
             used = run[end..k].iter().map(|c| c.w).sum();
             start = end;
+            limit = width.max(1);
         }
         used += run[k].w;
     }

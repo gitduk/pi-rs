@@ -298,8 +298,13 @@ impl screen::Piece for Piece<'_> {
             } => {
                 let continuation = row.continuation(line, paint, width);
                 let (line, border) = row.line(line, paint, width);
-                let pieces =
-                    screen::wrap_continued(border.as_ref(), continuation.as_ref(), &line, width);
+                let pieces = screen::wrap_continued_reserved(
+                    border.as_ref(),
+                    continuation.as_ref(),
+                    &line,
+                    width,
+                    row.sent_reserve(paint),
+                );
                 // After the wrap, so every screen row a said line spans gets
                 // the band whole and the padding never wraps a row of its own.
                 let mut pieces = match row.band(paint) {

@@ -24,16 +24,7 @@ pub(super) struct Handoff {
 }
 
 impl Handoff {
-    pub(super) fn announcement(&self) -> String {
-        format!(
-            "{} requested {} — {}",
-            self.from.label(),
-            self.targets(),
-            collapsed(&self.task)
-        )
-    }
-
-    fn targets(&self) -> String {
+    pub(super) fn targets(&self) -> String {
         if self.candidates.is_empty() {
             return "a teammate".into();
         }
@@ -156,6 +147,10 @@ impl Schedule {
 
     pub(super) fn finish(&mut self, request: u64) -> Option<Turn> {
         self.running.remove(&request)
+    }
+
+    pub(super) fn has_pending_work(&self) -> bool {
+        !self.ready.is_empty() || self.pending.is_some() || !self.running.is_empty()
     }
 
     pub(super) fn queue(&mut self, job: Handoff) {
@@ -346,7 +341,7 @@ impl Core {
             return Some(job.ask(&why));
         }
         self.team.schedule.woke(role);
-        Some(format!("{} handed off to @{role}", job.from.label()))
+        None
     }
 
     // Resolve the saved identity once per dispatch. The slot is only valid

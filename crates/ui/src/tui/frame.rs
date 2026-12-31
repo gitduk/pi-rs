@@ -649,8 +649,9 @@ impl Ui {
         (actions, pages)
     }
 
-    // A prompt's send time in its first screen row's free end, added after
-    // `drawn` is read so selection and search never take it for text.
+    // A prompt's send time and team recipient in its first screen row's free
+    // end (reserved during wrapping), added after `drawn` is read so selection
+    // and search never take it for text.
     fn sent_stamps(&self, view: &View, region: Rect) -> Vec<(Rect, Line<'static>)> {
         let now = agent::session::now();
         region
@@ -665,13 +666,9 @@ impl Ui {
                     return None;
                 }
                 let row = view.surface.scrollback.get(*idx)?;
-                let time = render::clock(row.sent()?, now);
-                if time.is_empty() {
-                    return None;
-                }
+                let line = row.sent_stamp(&self.paint, now)?;
                 let used = Line::raw(self.drawn[at].trim_end()).width() as u16;
-                let span = self.paint.span(&self.paint.theme.muted, time);
-                let wanted = span.width() as u16;
+                let wanted = line.width() as u16;
                 let [body, gap, _, stamp] = Layout::horizontal([
                     Constraint::Length(used),
                     Constraint::Length(1),
@@ -683,7 +680,7 @@ impl Ui {
                     return None;
                 }
                 let band = row.band(&self.paint).unwrap_or_default();
-                Some((stamp, Line::from(span).style(band)))
+                Some((stamp, line.style(band)))
             })
             .collect()
     }

@@ -20,6 +20,19 @@ Releases before 3.0.0 are recorded in the commit history, not here.
 - Collapsed groups of tool calls and reasoning now show up to three rows
   by default. Individual steps can still expand in place to seven rows when
   space allows.
+- Team handoffs are now recorded as structured `Handoff` entries (retaining
+  the full task text in the archive) and rendered as compact, expandable
+  `↪ @target  <summary>` lines that omit the sender when following the same
+  speaker's turn, expand in place or onto a reading page following the shared
+  `Fold` rules, and skip the redundant `handed off to` note on immediate
+  dispatch.
+- Team prompts now show their recipient beside the send time on the first
+  line (`@role · HH:MM`) instead of adding a separate `You to @role` header
+  row, reserving right-hand space during wrapping so long prompts keep the
+  stamp aligned with `❯`.
+- The team live dock now places elapsed time before the status label and
+  shows completed tool counts plus a steady `working…` label instead of
+  rotating through individual tool names.
 
 ### Fixed
 
@@ -33,6 +46,9 @@ Releases before 3.0.0 are recorded in the commit history, not here.
   from the jobs indicator.
 - Redrawing collapsed tool calls reuses syntax highlighting for unchanged
   headings, reducing work on each refresh.
+- Auto-restarting into a newly installed build now waits while the team has
+  queued handoffs, pending director decisions, active team turns, or queued
+  session inputs, instead of shutting down and cancelling pending handoffs.
 
 ## 3.3.2 - 2026-12-30
 

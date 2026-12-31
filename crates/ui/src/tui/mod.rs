@@ -1046,7 +1046,7 @@ impl Tui {
         let settled = self.ui.read.is_none()
             && self.ui.editor.is_empty()
             && self.ui.background_open.is_none()
-            && (self.views.values()).all(|v| v.draft.is_empty() && v.queued.is_empty())
+            && (self.views.values()).all(|v| v.draft.is_empty())
             && !(self.core.sessions.all().iter())
                 .any(|session| self.drivers.holds_for(session.ctx()));
         if !settled {

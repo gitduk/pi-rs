@@ -63,10 +63,12 @@ impl Core {
         }
         if scope != Scope::Reset {
             if stopped.handoffs {
-                effects.extend(
-                    self.team
-                        .apply(Event::System("pending handoffs cancelled".into())),
-                );
+                let note = if scope == Scope::Shutdown {
+                    "pending handoffs cancelled on shutdown"
+                } else {
+                    "pending handoffs cancelled"
+                };
+                effects.extend(self.team.apply(Event::System(note.into())));
             }
             effects.extend(self.team.apply(Event::RemoveWithdrawn));
         }
