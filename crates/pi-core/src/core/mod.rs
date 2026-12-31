@@ -1866,12 +1866,12 @@ output_per_mtok = 5.0
             .clone();
         assert!(core.take_ready_inputs().is_empty());
 
-        // With nothing unread, a bare mention does nothing at all.
+        // With nothing unread, a bare mention reports it without posting or waking.
         let entries = core.team.entries().len();
         let Step::Notice(said) = core.dispatch(Intent::Prompt("@coder".into())) else {
-            panic!("expected nothing to say");
+            panic!("expected a notice");
         };
-        assert!(said.is_empty(), "{said}");
+        assert_eq!(said, "@coder has no unread messages");
         assert_eq!(core.team.entries().len(), entries);
         assert!(core.take_ready_inputs().is_empty());
 

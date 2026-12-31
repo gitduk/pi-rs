@@ -16,7 +16,8 @@ during execution. A team conversation can move within its repository.
   the recipient for one message. Team messages remain shared.
 - Type `@reviewer` to bring a role into the team. Once it is up, type
   `@reviewer` again to wake it to read the team feed when it has unread
-  team messages; with none, nothing happens. Type `@reviewer check the
+  team messages; with none, it stays idle and reports no unread messages.
+  Type `@reviewer check the
   patch` to send work to it, even while viewing its transcript.
   `@coder @reviewer check the patch` sends the same task to both.
 - `@all <message>` reaches the active roles, including one in focus.

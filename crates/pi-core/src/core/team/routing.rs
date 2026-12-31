@@ -150,7 +150,7 @@ impl Core {
                 Ok(target) if target.newly_spawned => started.push(format!("@{role} is up")),
                 Ok(_) => match unread {
                     Some(true) => awake.push(role.clone()),
-                    Some(false) => {}
+                    Some(false) => started.push(format!("@{role} has no unread messages")),
                     None => started.push(format!("@{role} is already up")),
                 },
                 Err(why) => return Step::Notice(why),

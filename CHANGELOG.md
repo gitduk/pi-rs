@@ -33,6 +33,8 @@ Releases before 3.0.0 are recorded in the commit history, not here.
 - The team live dock now places elapsed time before the status label and
   shows completed tool counts plus a steady `working…` label instead of
   rotating through individual tool names.
+- A bare `@role` mention for an active teammate with no unread team messages
+  now flashes `@role has no unread messages` instead of doing nothing.
 
 ### Fixed
 
