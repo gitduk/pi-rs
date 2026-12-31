@@ -1,20 +1,122 @@
 //! Where a mouse event landed, and what that row means: the frame's regions,
 //! and the row under the pointer.
 
+use std::ops::Range;
 use std::path::Path;
 
 use pi_store::statusline::Place as StatuslinePlace;
 use ratatui::layout::{Constraint, Layout, Position, Rect};
 
-use super::Ui;
+use super::open::{self, FileLoc, FileTarget, Missing};
 use super::screen;
 use super::search::Place;
 use super::select::{self, Drawn, Point, Selection};
 use super::ui::Press;
 use super::view::View;
+use super::{Deed, Ui};
 
 // Presses closer than this on one cell count as one double or triple click.
 const MULTI_CLICK: std::time::Duration = std::time::Duration::from_millis(400);
+
+struct LineCol {
+    drawn: Vec<String>,
+    rows: Vec<usize>,
+    lead: usize,
+    wrap: usize,
+    row: usize,
+    last: usize,
+    col: usize,
+}
+
+impl LineCol {
+    // Which wrapped row and column hold a cell of the logical line.
+    fn place(&self, mut col: usize) -> (usize, usize) {
+        let mut row = 0;
+        while row + 1 < self.rows.len() && col >= self.rows[row] {
+            col -= self.rows[row];
+            row += 1;
+        }
+        (row, col + self.lead)
+    }
+
+    fn visible_row(&self, index: usize) -> Option<usize> {
+        (self.row + index)
+            .checked_sub(self.wrap)
+            .filter(|&row| row <= self.last)
+    }
+
+    fn fragments(&self, range: Range<usize>) -> impl Iterator<Item = (usize, Range<usize>)> + '_ {
+        let (first, start) = self.place(range.start);
+        let (last, end) = self.place(range.end.saturating_sub(1));
+        let count = if range.is_empty() { 0 } else { last + 1 };
+        self.rows
+            .iter()
+            .enumerate()
+            .take(count)
+            .skip(first)
+            .filter_map(move |(i, width)| {
+                let row = self.visible_row(i)?;
+                let left = if i == first { start } else { self.lead };
+                let right = if i == last {
+                    end + 1
+                } else {
+                    width + self.lead
+                };
+                Some((row, left..right))
+            })
+    }
+}
+
+enum OpenHit<'a> {
+    File(&'a Path, FileLoc),
+    Link(std::sync::Arc<str>),
+    Token(String),
+}
+
+pub(super) struct OpenMatch<'a> {
+    hit: OpenHit<'a>,
+    source: Option<&'a super::row::Row>,
+    pub(super) fragments: Vec<(usize, Range<usize>)>,
+}
+
+impl OpenMatch<'_> {
+    fn missing(&self) -> Missing {
+        match &self.hit {
+            OpenHit::Token(raw) if !open::looks_like_path(raw) => Missing::Ignore,
+            _ => Missing::Report,
+        }
+    }
+
+    pub(super) fn underline(&self) -> bool {
+        self.missing() == Missing::Report
+    }
+
+    pub(super) fn deed(self, root: &Path) -> Result<Deed, String> {
+        let missing = self.missing();
+        let raw: &str = match &self.hit {
+            OpenHit::File(path, loc) => {
+                return Ok(Deed::Open {
+                    target: open::Target::File(FileTarget {
+                        path: path.to_path_buf(),
+                        loc: *loc,
+                    }),
+                    missing,
+                });
+            }
+            OpenHit::Link(raw) => raw,
+            OpenHit::Token(raw) => raw,
+        };
+        let root = self.source.map_or(Some(root), |row| row.link_root(root));
+        let Some(target) = open::resolve_link(raw, root) else {
+            return if missing == Missing::Report {
+                Err(format!("could not open link: {raw}"))
+            } else {
+                Ok(Deed::Nothing)
+            };
+        };
+        Ok(Deed::Open { target, missing })
+    }
+}
 
 impl Ui {
     // By rows from the top row the last frame drew, so what lands before the
@@ -132,7 +234,7 @@ impl Ui {
         &self,
         place: StatuslinePlace,
         at: usize,
-        cols: &std::ops::Range<usize>,
+        cols: &Range<usize>,
         col: u16,
         row: u16,
     ) -> Option<(Rect, usize)> {
@@ -215,26 +317,27 @@ impl Ui {
         self.tool_rows.get(row)?.as_deref()
     }
 
-    // The file named by the visible tool heading under the pointer.
+    #[cfg(test)]
     pub(super) fn file_at<'a>(&self, view: &'a View, col: u16, row: u16) -> Option<&'a Path> {
-        if self.reading() || !self.regions.history.contains(Position::new(col, row)) {
-            return None;
+        match self.open_hit_at(view, col, row)?.hit {
+            OpenHit::File(path, _) => Some(path),
+            _ => None,
         }
-        let file = match self.target_at(row)? {
+    }
+
+    fn file_target<'a>(&self, view: &'a View, target: Target) -> Option<(&'a Path, FileLoc)> {
+        match target {
             Target::PendingTool(at) => {
                 let id = self.pending_tool_id(at)?;
-                view.state.tools.iter().find(|t| t.id == id)?.file()
+                let tool = view.state.tools.iter().find(|t| t.id == id)?;
+                match &tool.run {
+                    super::call::Run::Landed(call) => call.file_target(),
+                    _ => Some((tool.file()?, FileLoc::default())),
+                }
             }
-            Target::Scrollback(idx, line) => view.surface.scrollback.get(idx)?.file(line),
+            Target::Scrollback(idx, line) => view.surface.scrollback.get(idx)?.file_target(line),
             _ => None,
-        }?;
-        let at = row_in(self.regions.history, row)?;
-        let text = self.drawn.get(at)?.trim_end();
-        let indent = &text[..text.len() - text.trim_start().len()];
-        let col = usize::from(col - self.regions.history.x);
-        (pi_store::text::width(indent)..pi_store::text::width(text))
-            .contains(&col)
-            .then_some(file)
+        }
     }
 
     pub(super) fn page_command_at(&self, col: u16, row: u16) -> Option<u64> {
@@ -533,6 +636,120 @@ impl Ui {
         })
     }
 
+    // Maps a screen cell on a wrapped logical line back to its unwrapped column.
+    fn line_col(
+        &self,
+        row_idx: usize,
+        col_in_row: usize,
+        line: &ratatui::text::Line<'_>,
+        border: Option<&ratatui::text::Line<'_>>,
+    ) -> Option<LineCol> {
+        let width = self.screen.width();
+        let lead = border
+            .filter(|border| border.width() < width)
+            .map_or(0, |b| pi_store::text::width(&screen::plain(b)));
+        let wrap = *self.row_of.get(row_idx)?;
+        let body_col = col_in_row.checked_sub(lead)?;
+        // Read off the rows as laid, sessions as spaces and escapes gone, so the
+        // columns counted and the text taken are the same characters.
+        let drawn: Vec<String> = screen::wrap(border, line, width)
+            .iter()
+            .map(|r| select::cols(&screen::plain(r), lead, usize::MAX))
+            .collect();
+        let rows: Vec<usize> = drawn.iter().map(|r| pi_store::text::width(r)).collect();
+        // Padding after a short wrap is not the start of the next row.
+        if body_col >= *rows.get(wrap)? {
+            return None;
+        }
+        let col = rows[..wrap].iter().sum::<usize>() + body_col;
+        Some(LineCol {
+            drawn,
+            rows,
+            lead,
+            wrap,
+            col,
+            row: row_idx,
+            last: usize::from(self.regions.history.height).saturating_sub(1),
+        })
+    }
+
+    // Right-click and hover follow the same link, with tool headings taking priority.
+    pub(super) fn open_hit_at<'a>(
+        &self,
+        view: &'a View,
+        col: u16,
+        row: u16,
+    ) -> Option<OpenMatch<'a>> {
+        let history = self.regions.history;
+        if !history.contains(Position::new(col, row)) {
+            return None;
+        }
+        let target = self.target_at(row)?;
+        if self.read.is_some() && !matches!(target, Target::Text(_)) {
+            return None;
+        }
+        let row_idx = usize::from(row - history.y);
+        let col_in_row = usize::from(col - history.x);
+        if !self.reading()
+            && let Some((path, loc)) = self.file_target(view, target)
+            && let Some(text) = self.drawn.get(row_idx)
+        {
+            let text = text.trim_end();
+            let indent = &text[..text.len() - text.trim_start().len()];
+            let span = pi_store::text::width(indent)..pi_store::text::width(text);
+            if span.contains(&col_in_row) {
+                return Some(OpenMatch {
+                    hit: OpenHit::File(path, loc),
+                    source: None,
+                    fragments: vec![(row_idx, span)],
+                });
+            }
+        }
+        let width = self.screen.width();
+        let (line, border, links, source) = match &target {
+            Target::Scrollback(idx, i) => {
+                let row = view.surface.scrollback.get(*idx)?;
+                let (line, border) = row.line(*i, &self.paint, width);
+                let links = row.links(*i, &self.paint, width);
+                (line, border, links, Some(row))
+            }
+            Target::Text(n) => {
+                let page = self.page()?.get(*n)?;
+                (
+                    page.line.clone(),
+                    page.prefix.as_ref().map(|p| p.first.clone()),
+                    page.links.clone(),
+                    None,
+                )
+            }
+            _ => return None,
+        };
+        let at = self.line_col(row_idx, col_in_row, &line, border.as_ref())?;
+        if let Some(link) = crate::unit::link_span_at(&links, at.col) {
+            return Some(OpenMatch {
+                hit: OpenHit::Link(link.target.clone()),
+                source,
+                fragments: at.fragments(link.range.clone()).collect(),
+            });
+        }
+        let has_newline = line.spans.iter().any(|s| s.content.contains('\n'));
+        let (token, fragments) = if has_newline {
+            let row_text = at.drawn.get(at.wrap)?;
+            let row_col = col_in_row.checked_sub(at.lead)?;
+            let (token, start, end) = open::path_token_span(row_text, row_col)?;
+            (token, vec![(row_idx, start + at.lead..end + at.lead)])
+        } else {
+            let full = at.drawn.concat();
+            let (token, start, end) = open::path_token_span(&full, at.col)?;
+            (token, at.fragments(start..end).collect())
+        };
+        Some(OpenMatch {
+            hit: OpenHit::Token(token),
+            source,
+            fragments,
+        })
+    }
+
     // The stretch under `at` that reads as one — code, a link — and its
     // text, found in the line it belongs to however that wrapped.
     pub(super) fn unit_selection(&self, view: &View, at: Point) -> Option<(Selection, String)> {
@@ -556,18 +773,8 @@ impl Ui {
         if units.is_empty() {
             return None;
         }
-        let lead = border
-            .as_ref()
-            .filter(|border| border.width() < width)
-            .map_or(0, |b| pi_store::text::width(&screen::plain(b)));
-        // Read off the rows as laid, sessions as spaces and escapes gone, so the
-        // columns counted and the text taken are the same characters.
-        let drawn: Vec<String> = (screen::wrap(border.as_ref(), &line, width).iter())
-            .map(|r| select::cols(&screen::plain(r), lead, usize::MAX))
-            .collect();
-        let rows: Vec<usize> = drawn.iter().map(|r| pi_store::text::width(r)).collect();
-        let k = *self.row_of.get(at.row)?;
-        let col = rows.iter().take(k).sum::<usize>() + at.col.checked_sub(lead)?;
+        let line_col = self.line_col(at.row, at.col, &line, border.as_ref())?;
+        let col = line_col.col;
         let unit = crate::unit::at(&units, col)?;
         let cell = match self.row_targets.get(at.row)? {
             Target::Scrollback(idx, _) => {
@@ -581,46 +788,32 @@ impl Ui {
         let text = cell
             .as_ref()
             .map(|(_, text, _)| text.to_string())
-            .unwrap_or_else(|| select::cols(&drawn.concat(), unit.start, unit.end));
-        // Cell `c` of the line where it is drawn: which of its rows, what column.
-        let place = |mut c: usize| {
-            let mut j = 0;
-            while j + 1 < rows.len() && c >= rows[j] {
-                c -= rows[j];
-                j += 1;
-            }
-            (j, c + lead)
-        };
+            .unwrap_or_else(|| select::cols(&line_col.drawn.concat(), unit.start, unit.end));
         // Rows past the window's edges are held at the edge row.
-        let last = (self.regions.history.height as usize).saturating_sub(1);
-        let point = |(j, col): (usize, usize), edge: Point| match (at.row + j).checked_sub(k) {
-            Some(row) if row <= last => Point { row, col },
-            _ => edge,
+        let point = |col, edge| {
+            let (row, col) = line_col.place(col);
+            line_col
+                .visible_row(row)
+                .map_or(edge, |row| Point { row, col })
         };
-        let anchor = point(place(unit.start), Point { row: 0, col: lead });
-        let head = point(
-            place(unit.end - 1),
+        let anchor = point(
+            unit.start,
             Point {
-                row: last,
+                row: 0,
+                col: line_col.lead,
+            },
+        );
+        let head = point(
+            unit.end - 1,
+            Point {
+                row: line_col.last,
                 col: usize::MAX - 1,
             },
         );
         let mut fragments = Vec::new();
         if let Some((_, _, ranges)) = &cell {
             for range in ranges {
-                let (first_row, first_col) = place(range.start);
-                let (last_row, last_col) = place(range.end - 1);
-                for (j, row_width) in rows.iter().enumerate().take(last_row + 1).skip(first_row) {
-                    if let Some(row) = (at.row + j).checked_sub(k).filter(|row| *row <= last) {
-                        let start = if j == first_row { first_col } else { lead };
-                        let end = if j == last_row {
-                            last_col + 1
-                        } else {
-                            row_width + lead
-                        };
-                        fragments.push((row, start..end));
-                    }
-                }
+                fragments.extend(line_col.fragments(range.clone()));
             }
         }
         let anchor = fragments.first().map_or(anchor, |(row, range)| Point {

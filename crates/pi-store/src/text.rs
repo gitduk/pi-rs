@@ -236,8 +236,13 @@ pub fn collapsed(s: &str) -> String {
 
 /// Display columns of one line, with escapes omitted and graphemes kept whole.
 pub fn width(s: &str) -> usize {
+    end_column(s, 0)
+}
+
+/// Column after drawing a span at `start`, accounting for tab stops.
+pub fn end_column(s: &str, start: usize) -> usize {
     let shown = DisplayText::new(s);
-    graphemes(&shown.text).fold(0, |col, (_, g)| col + grapheme_width(g, col))
+    graphemes(&shown.text).fold(start, |col, (_, g)| col + grapheme_width(g, col))
 }
 
 /// `s` with each session spelled as the spaces it runs to; a `\n` starts over.

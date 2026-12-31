@@ -8,6 +8,7 @@ use super::call::Call;
 use super::{Fold, Opening, page_of};
 use crate::render::{self, Outcome, Paint};
 use crate::tui::browse::PageLine;
+use crate::tui::open::FileLoc;
 use crate::tui::{THINKING, screen};
 use pi_store::icons;
 
@@ -861,7 +862,7 @@ impl Group {
     }
 
     // The file the call on window row `i` works on, when it names one.
-    pub(super) fn file(&self, i: usize) -> Option<&std::path::Path> {
+    pub(super) fn file_target(&self, i: usize) -> Option<(&std::path::Path, FileLoc)> {
         let at = self.framed().at(i)?;
         match unit_at(
             &self.steps,
@@ -870,8 +871,8 @@ impl Group {
             self.show_thinking,
             at,
         )? {
-            (Unit::Step(Step::Tool(call)), 0) => call.file(),
-            (Unit::Pending(tool), _) => tool.file.as_deref(),
+            (Unit::Step(Step::Tool(call)), 0) => call.file_target(),
+            (Unit::Pending(tool), _) => Some((tool.file.as_deref()?, FileLoc::default())),
             _ => None,
         }
     }
@@ -1095,6 +1096,12 @@ impl Group {
         self.framed()
             .at(i)
             .map_or_else(Vec::new, |at| self.drawn(i, at, paint, usize::MAX).0.units)
+    }
+
+    pub(super) fn links(&self, i: usize, paint: &Paint) -> crate::unit::Links {
+        self.framed()
+            .at(i)
+            .map_or_else(Vec::new, |at| self.drawn(i, at, paint, usize::MAX).0.links)
     }
 
     pub(super) fn continuation(

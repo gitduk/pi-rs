@@ -391,30 +391,17 @@ fn fenced(
 ) -> Vec<Rendered> {
     let mut open: Option<(usize, Vec<String>)> = None;
     let mut out: Vec<Rendered> = Vec::with_capacity(lines.len());
-    for Rendered {
-        line,
-        units,
-        prefix,
-        cells,
-        ..
-    } in lines
-    {
-        let text: String = line.spans.iter().map(|s| s.content.as_ref()).collect();
+    for mut row in lines {
+        let text: String = row.line.spans.iter().map(|s| s.content.as_ref()).collect();
         let Some(lang) = text.strip_prefix(FENCE) else {
-            let coded = match &mut open {
+            row.coded = match &mut open {
                 Some((_, body)) => {
                     body.push(text);
                     Coded::Code
                 }
                 None => Coded::Text,
             };
-            out.push(Rendered {
-                line,
-                coded,
-                units,
-                prefix,
-                cells,
-            });
+            out.push(row);
             continue;
         };
         match open.take() {
@@ -426,8 +413,9 @@ fn fenced(
                     line: badge_with(lang, note.trim(), badge, muted),
                     coded: Coded::Badge(String::new()),
                     units: Vec::new(),
+                    links: Vec::new(),
                     cells: Vec::new(),
-                    prefix,
+                    prefix: row.prefix,
                 });
             }
         }
@@ -468,6 +456,7 @@ pub struct Rendered {
     pub line: Line<'static>,
     pub coded: Coded,
     pub units: crate::unit::Units,
+    pub links: crate::unit::Links,
     pub cells: Vec<crate::unit::CellFragment>,
     pub prefix: Option<Prefix>,
 }
@@ -526,6 +515,17 @@ impl Rendered {
             .map(|r| r.start + lead..r.end + lead)
             .collect()
     }
+
+    pub fn full_links(&self) -> crate::unit::Links {
+        let lead = self.prefix.as_ref().map_or(0, |p| p.first.width());
+        self.links
+            .iter()
+            .map(|link| crate::unit::Link {
+                range: link.range.start + lead..link.range.end + lead,
+                target: link.target.clone(),
+            })
+            .collect()
+    }
 }
 
 /// Parse and render Markdown into styled lines, including block prefixes.
@@ -558,6 +558,7 @@ pub(crate) fn render_coded_at(text: &str, paint: &Paint, width: Option<usize>) -
                 line: Line::from(l.to_string()),
                 coded: Coded::Text,
                 units: Vec::new(),
+                links: Vec::new(),
                 cells: Vec::new(),
                 prefix: None,
             })
@@ -580,15 +581,12 @@ pub(crate) fn render_coded_at(text: &str, paint: &Paint, width: Option<usize>) -
             paint.background,
         )
     });
-    let parsed = options.render(&marked, width);
+    let has_marks = matches!(marked, Cow::Owned(_));
+    let parsed = options.render(&marked, width, has_marks);
     // Flatten block and inline styles onto the owned spans before measuring.
-    let mut table_units = Vec::with_capacity(parsed.len());
-    let mut table_cells = Vec::with_capacity(parsed.len());
-    let (lines, prefixes): (Vec<_>, Vec<_>) = parsed
+    let (lines, metadata): (Vec<_>, Vec<_>) = parsed
         .into_iter()
         .map(|row| {
-            table_units.push(row.units);
-            table_cells.push(row.cells);
             let line = row.line;
             let line_style = line.style;
             let spans: Vec<Span<'static>> = line
@@ -603,31 +601,30 @@ pub(crate) fn render_coded_at(text: &str, paint: &Paint, width: Option<usize>) -
                     Span::styled(span.content.into_owned(), style)
                 })
                 .collect();
-            (Line::from(spans), row.prefix)
+            (
+                Line::from(spans),
+                (row.units, row.links, row.prefix, row.cells),
+            )
         })
         .unzip();
-    let lines = match marked {
-        Cow::Owned(_) => crate::unit::strip(lines),
-        Cow::Borrowed(_) => lines.into_iter().map(|l| (l, Vec::new())).collect(),
+    let lines = if has_marks {
+        crate::unit::strip(lines)
+    } else {
+        lines.into_iter().map(|l| (l, Vec::new())).collect()
     };
-    let lines: Vec<_> = lines
-        .into_iter()
-        .zip(table_units)
-        .zip(prefixes)
-        .map(|(((line, mut units), table_units), prefix)| {
-            units.extend(table_units);
-            (line, units, prefix)
-        })
-        .collect();
     let lines = lines
         .into_iter()
-        .zip(table_cells)
-        .map(|((line, units, prefix), cells)| Rendered {
-            line,
-            units,
-            prefix,
-            cells,
-            coded: Coded::Text,
+        .zip(metadata)
+        .map(|((line, mut units), (table_units, links, prefix, cells))| {
+            units.extend(table_units);
+            Rendered {
+                line,
+                units,
+                links,
+                prefix,
+                cells,
+                coded: Coded::Text,
+            }
         })
         .collect();
     fenced(lines, badge, muted)

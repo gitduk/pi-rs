@@ -3,6 +3,7 @@
 //! same thing — only where it sits, and so how many rows it may take, differs.
 
 use std::ops::Range;
+use std::sync::Arc;
 use std::time::Duration;
 
 use ratatui::text::Line;
@@ -13,6 +14,7 @@ use super::steps::{STEP_INDENT, StepMark, text_team};
 use super::{Fold, Opening, page_of};
 use crate::render::{self, Outcome, Paint};
 use crate::tui::browse::PageLine;
+use crate::tui::open::{FileLoc, FileTarget, split_location};
 use pi_store::text;
 
 /// One row under a call's line: what it was made with, or what came back.
@@ -69,7 +71,7 @@ pub struct Call {
     // Where the call ran, when not the workspace root.
     cwd: Option<String>,
     // The file it works on, when it names one: what a right click opens.
-    file: Option<std::path::PathBuf>,
+    file: Option<Arc<FileTarget>>,
     pub took: Option<Duration>,
     // Open where it stands, or closed to its own line. Its place sets this
     // when it lands; from then it is the reader's.
@@ -227,13 +229,60 @@ impl Call {
 
     /// The file the call works on, when it names one.
     pub fn on_file(mut self, file: Option<std::path::PathBuf>) -> Self {
-        self.file = file;
+        self.file = file.map(|path| {
+            Arc::new(FileTarget {
+                path,
+                loc: self.file_loc(),
+            })
+        });
         self
     }
 
     /// The file the call works on, when it names one: what a right click opens.
     pub fn file(&self) -> Option<&std::path::Path> {
-        self.file.as_deref()
+        self.file.as_ref().map(|file| file.path.as_path())
+    }
+
+    pub(in crate::tui) fn file_target(&self) -> Option<(&std::path::Path, FileLoc)> {
+        self.file
+            .as_ref()
+            .map(|file| (file.path.as_path(), file.loc))
+    }
+
+    // Resolve the location once when the call lands. Hover only needs the heading.
+    fn file_loc(&self) -> FileLoc {
+        match self.change_line() {
+            Some(line) => FileLoc {
+                line: Some(line),
+                col: None,
+            },
+            None => {
+                let head = self.text.trim();
+                let head = head.strip_suffix(" more").unwrap_or(head);
+                let first = head.split('…').next().unwrap_or(head);
+                split_location(first.trim()).1
+            }
+        }
+    }
+
+    fn change_line(&self) -> Option<usize> {
+        let mut fallback = None;
+        for part in &self.body {
+            let Part::Change(line) = part else {
+                continue;
+            };
+            let tool::row::Kind::Line { sign, n, .. } = tool::row::kind(line) else {
+                continue;
+            };
+            if n == 0 {
+                continue;
+            }
+            if sign != tool::row::Sign::Kept {
+                return Some(n);
+            }
+            fallback.get_or_insert(n);
+        }
+        fallback
     }
 
     /// Whether it landed well: a failed call is read on its own line.

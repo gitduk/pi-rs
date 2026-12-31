@@ -2,6 +2,7 @@
 //! code stay literal while nested blocks retain their own indentation.
 
 use std::ops::Range;
+use std::sync::Arc;
 
 use pulldown_cmark::{BlockQuoteKind, CodeBlockKind, Event, Parser, Tag, TextMergeWithOffset};
 use ratatui::style::{Modifier, Style};
@@ -15,6 +16,7 @@ pub(crate) struct Row {
     pub line: Line<'static>,
     pub prefix: Option<Prefix>,
     pub units: crate::unit::Units,
+    pub links: crate::unit::Links,
     pub cells: Vec<crate::unit::CellFragment>,
 }
 
@@ -24,6 +26,7 @@ impl From<Line<'static>> for Row {
             line,
             prefix: None,
             units: Vec::new(),
+            links: Vec::new(),
             cells: Vec::new(),
         }
     }
@@ -55,13 +58,19 @@ fn tree<'a>(events: &mut impl Iterator<Item = (Event<'a>, Range<usize>)>) -> Vec
     nodes
 }
 
-pub(super) fn render(text: &str, format: &Format, width: Option<usize>) -> Vec<Row> {
+pub(super) fn render(
+    text: &str,
+    format: &Format,
+    width: Option<usize>,
+    has_marks: bool,
+) -> Vec<Row> {
     let parser = Parser::new_ext(text, crate::unit::options());
     let nodes = tree(&mut TextMergeWithOffset::new(parser.into_offset_iter()));
     Document {
         text,
         format,
         width,
+        has_marks,
     }
     .blocks(&nodes, 0)
 }
@@ -70,14 +79,21 @@ struct Document<'a> {
     text: &'a str,
     format: &'a Format,
     width: Option<usize>,
+    has_marks: bool,
+}
+
+#[derive(Default)]
+struct InlineLine {
+    line: Line<'static>,
+    links: crate::unit::Links,
+    width: usize,
 }
 
 impl Document<'_> {
     fn indented(&self, columns: usize) -> Document<'_> {
         Document {
-            text: self.text,
-            format: self.format,
             width: self.width.map(|width| width.saturating_sub(columns).max(1)),
+            ..*self
         }
     }
 
@@ -106,7 +122,7 @@ impl Document<'_> {
                 continue;
             }
             if inline_start < i {
-                rows.extend(self.inline(&nodes[inline_start..i], Style::default(), true, depth));
+                rows.extend(self.inline(&nodes[inline_start..i], Style::default(), depth));
             }
             let gap = matches!(
                 node.event,
@@ -126,7 +142,7 @@ impl Document<'_> {
             inline_start = i + 1;
         }
         if inline_start < nodes.len() {
-            rows.extend(self.inline(&nodes[inline_start..], Style::default(), true, depth));
+            rows.extend(self.inline(&nodes[inline_start..], Style::default(), depth));
         }
         rows
     }
@@ -134,17 +150,14 @@ impl Document<'_> {
     fn block(&self, node: &Node<'_>, depth: usize) -> Vec<Row> {
         let sheet = &self.format.sheet;
         match &node.event {
-            Event::Start(Tag::Paragraph) => {
-                self.inline(&node.children, Style::default(), true, depth)
-            }
+            Event::Start(Tag::Paragraph) => self.inline(&node.children, Style::default(), depth),
             Event::Start(Tag::Heading {
                 level,
                 id,
                 classes,
                 attrs,
             }) => {
-                let mut rows =
-                    self.inline(&node.children, sheet.heading(*level as u8), true, depth);
+                let mut rows = self.inline(&node.children, sheet.heading(*level as u8), depth);
                 let mut metadata = Vec::new();
                 if let Some(id) = id {
                     metadata.push(format!("#{id}"));
@@ -239,7 +252,7 @@ impl Document<'_> {
             }
             Event::Start(Tag::DefinitionList) => self.blocks(&node.children, depth),
             Event::Start(Tag::DefinitionListTitle) => {
-                self.inline(&node.children, sheet.definition_term(), true, depth)
+                self.inline(&node.children, sheet.definition_term(), depth)
             }
             Event::Start(Tag::DefinitionListDefinition) => {
                 let mut rows = self.indented(2).blocks(&node.children, depth);
@@ -282,20 +295,19 @@ impl Document<'_> {
                         && !source.ends_with('|')
                         && crate::block::cells(source).len() == 1
                     {
-                        spillover.extend(self.inline(&row.children, Style::default(), true, depth));
+                        spillover.extend(self.inline(&row.children, Style::default(), depth));
                         continue;
                     }
                     let cells = row
                         .children
                         .iter()
                         .map(|cell| {
-                            table::Cell::new(
-                                self.inline(&cell.children, Style::default(), true, depth)
-                                    .into_iter()
-                                    .map(|row| row.line)
-                                    .collect(),
-                                cell.range.start,
-                            )
+                            let lines = self
+                                .inline(&cell.children, Style::default(), depth)
+                                .into_iter()
+                                .map(|row| (row.line, row.links))
+                                .collect();
+                            table::Cell::new(lines, cell.range.start)
                         })
                         .collect();
                     if matches!(row.event, Event::Start(Tag::TableHead)) {
@@ -327,9 +339,10 @@ impl Document<'_> {
                     rule: true,
                 }),
                 units: Vec::new(),
+                links: Vec::new(),
                 cells: Vec::new(),
             }],
-            _ => self.inline(&node.children, Style::default(), true, depth),
+            _ => self.inline(&node.children, Style::default(), depth),
         }
     }
 
@@ -351,10 +364,16 @@ impl Document<'_> {
             .collect()
     }
 
-    fn inline(&self, nodes: &[Node<'_>], style: Style, autolink: bool, depth: usize) -> Vec<Row> {
-        let mut lines = vec![Line::default()];
-        self.spans(nodes, style, autolink, depth, &mut lines);
-        lines.into_iter().map(Row::from).collect()
+    fn inline(&self, nodes: &[Node<'_>], style: Style, depth: usize) -> Vec<Row> {
+        let mut lines = vec![InlineLine::default()];
+        self.spans(nodes, style, true, None, depth, &mut lines);
+        lines
+            .into_iter()
+            .map(|inline| Row {
+                links: inline.links,
+                ..Row::from(inline.line)
+            })
+            .collect()
     }
 
     fn spans(
@@ -362,75 +381,97 @@ impl Document<'_> {
         nodes: &[Node<'_>],
         style: Style,
         autolink: bool,
+        link: Option<&Arc<str>>,
         depth: usize,
-        lines: &mut Vec<Line<'static>>,
+        lines: &mut Vec<InlineLine>,
     ) {
         let sheet = &self.format.sheet;
         for node in nodes {
             match &node.event {
                 Event::Text(text) if autolink => {
-                    for part in super::link_finder().spans(text) {
-                        let style = if part.kind().is_some() {
-                            style.patch(sheet.link())
-                        } else {
-                            style
-                        };
-                        push(lines, part.as_str(), style);
+                    for (seg, is_mark) in crate::unit::split_marks(text, self.has_marks) {
+                        if is_mark {
+                            self.push(lines, seg, style, link);
+                            continue;
+                        }
+                        for part in super::link_finder().spans(seg) {
+                            let text = part.as_str();
+                            let Some(kind) = part.kind() else {
+                                self.push(lines, text, style, link);
+                                continue;
+                            };
+                            let target: Arc<str> = match kind {
+                                linkify::LinkKind::Email => format!("mailto:{text}").into(),
+                                _ => text.into(),
+                            };
+                            self.push(lines, text, style.patch(sheet.link()), Some(&target));
+                        }
                     }
                 }
-                Event::Text(text) => push(lines, text, style),
-                Event::Code(text) => push(lines, text, style.patch(sheet.code())),
-                Event::SoftBreak => push(lines, " ", style),
-                Event::HardBreak => lines.push(Line::default()),
+                Event::Text(text) => self.push(lines, text, style, link),
+                Event::Code(text) => self.push(lines, text, style.patch(sheet.code()), link),
+                Event::SoftBreak => self.push(lines, " ", style, link),
+                Event::HardBreak => lines.push(InlineLine::default()),
                 Event::InlineHtml(text) | Event::Html(text) => {
-                    push(lines, text, style.patch(sheet.html()))
+                    self.push(lines, text, style.patch(sheet.html()), link)
                 }
-                Event::InlineMath(text) => push(
+                Event::InlineMath(text) => self.push(
                     lines,
                     &format!("${text}$"),
                     style.patch(sheet.math_inline()),
+                    link,
                 ),
-                Event::DisplayMath(text) => push(
+                Event::DisplayMath(text) => self.push(
                     lines,
                     &format!("$${text}$$"),
                     style.patch(sheet.math_display()),
+                    link,
                 ),
-                Event::FootnoteReference(label) => push(
+                Event::FootnoteReference(label) => self.push(
                     lines,
                     &format!("[{label}]"),
                     style.patch(sheet.footnote_ref()),
+                    link,
                 ),
                 Event::TaskListMarker(checked) if depth == 0 => {
-                    push(lines, if *checked { "☑ " } else { "☐ " }, style)
+                    self.push(lines, if *checked { "☑ " } else { "☐ " }, style, link)
                 }
                 Event::TaskListMarker(_) => {}
                 Event::Start(Tag::Link {
                     dest_url, title, ..
                 }) => {
+                    let target = self.link_target(dest_url.as_ref());
                     self.spans(
                         &node.children,
                         style.patch(sheet.link()),
                         false,
+                        target.as_ref().or(link),
                         depth,
                         lines,
                     );
                     let label = plain(&node.children);
                     let distinct = label != dest_url.as_ref()
                         && format!("mailto:{label}") != dest_url.as_ref();
-                    self.destination(lines, style, dest_url, title, distinct);
+                    self.destination(lines, style, dest_url, title, distinct, target.as_ref());
                 }
                 Event::Start(Tag::Image {
                     dest_url, title, ..
                 }) => {
+                    let target = self.link_target(dest_url.as_ref());
                     let alt = plain(&node.children).replace('\n', " ");
                     let description = if alt.is_empty() {
                         "[img]".to_string()
                     } else {
                         format!("[img] {alt}")
                     };
-                    push(lines, &description, style.patch(sheet.image_alt()));
+                    self.push(
+                        lines,
+                        &description,
+                        style.patch(sheet.image_alt()),
+                        target.as_ref().or(link),
+                    );
                     let distinct = !dest_url.is_empty() && alt != dest_url.as_ref();
-                    self.destination(lines, style, dest_url, title, distinct);
+                    self.destination(lines, style, dest_url, title, distinct, target.as_ref());
                 }
                 Event::Start(tag) => {
                     let nested = match tag {
@@ -442,7 +483,7 @@ impl Document<'_> {
                         }
                         _ => style,
                     };
-                    self.spans(&node.children, nested, autolink, depth, lines);
+                    self.spans(&node.children, nested, autolink, link, depth, lines);
                 }
                 Event::End(_) | Event::Rule => {}
             }
@@ -451,38 +492,52 @@ impl Document<'_> {
 
     fn destination(
         &self,
-        lines: &mut Vec<Line<'static>>,
+        lines: &mut Vec<InlineLine>,
         style: Style,
         url: &str,
         title: &str,
         distinct: bool,
+        target: Option<&Arc<str>>,
     ) {
         if !distinct && title.is_empty() {
             return;
         }
-        push(lines, " (", style);
+        self.push(lines, " (", style, None);
         if distinct {
-            push(lines, url, style.patch(self.format.sheet.link()));
+            self.push(lines, url, style.patch(self.format.sheet.link()), target);
         }
         if !title.is_empty() {
             let space = if distinct { " " } else { "" };
-            push(lines, &format!("{space}\"{title}\""), style);
+            self.push(lines, &format!("{space}\"{title}\""), style, None);
         }
-        push(lines, ")", style);
+        self.push(lines, ")", style, None);
     }
-}
 
-fn push(lines: &mut Vec<Line<'static>>, text: &str, style: Style) {
-    for (i, line) in text.split('\n').enumerate() {
-        if i > 0 {
-            lines.push(Line::default());
-        }
-        if !line.is_empty() {
-            lines
-                .last_mut()
-                .expect("one line")
-                .spans
-                .push(Span::styled(line.to_string(), style));
+    fn link_target(&self, dest_url: &str) -> Option<Arc<str>> {
+        let cleaned = crate::unit::clean(dest_url, self.has_marks);
+        (!cleaned.is_empty()).then(|| Arc::<str>::from(cleaned.as_ref()))
+    }
+
+    fn push(&self, lines: &mut Vec<InlineLine>, text: &str, style: Style, link: Option<&Arc<str>>) {
+        for (i, line) in text.split('\n').enumerate() {
+            if i > 0 {
+                lines.push(InlineLine::default());
+            }
+            if !line.is_empty() {
+                let target = lines.last_mut().expect("one line");
+                let end = pi_store::text::end_column(
+                    &crate::unit::clean(line, self.has_marks),
+                    target.width,
+                );
+                if let Some(dest) = link {
+                    crate::unit::push_link(&mut target.links, target.width..end, dest);
+                }
+                target.width = end;
+                target
+                    .line
+                    .spans
+                    .push(Span::styled(line.to_string(), style));
+            }
         }
     }
 }

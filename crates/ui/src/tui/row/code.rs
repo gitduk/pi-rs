@@ -2,7 +2,7 @@
 //! table drawn whole. A click on a badge copies what it holds; a table's
 //! cells are selected individually.
 
-use std::cell::RefCell;
+use std::cell::{Ref, RefCell};
 use std::time::Instant;
 
 use ratatui::style::Modifier;
@@ -10,7 +10,7 @@ use ratatui::text::{Line, Span};
 
 use crate::block::Form;
 use crate::render::{self, Paint};
-use crate::unit::Units;
+use crate::unit::{Links, Units};
 
 // A code block's badge, holding the block's text for a click to copy.
 pub(super) struct Code {
@@ -24,17 +24,16 @@ pub(super) struct Code {
 pub(super) struct Block {
     form: Form,
     pub(super) source: String,
-    // At which width: the line, whether a badge heads it, and the cells
-    // that read as one, counted from where the source starts.
+    // The most recent layout at a given width.
     painted: RefCell<Option<(usize, Box<Painted>)>>,
     pub(super) note: Note,
 }
 
-#[derive(Clone)]
 struct Painted {
     line: Line<'static>,
     badged: bool,
     units: Units,
+    links: Links,
     cells: Vec<crate::unit::CellFragment>,
 }
 
@@ -89,10 +88,10 @@ impl Block {
     }
 
     pub(super) fn line(&self, paint: &Paint, width: usize) -> Line<'static> {
-        let Painted { line, badged, .. } = self.drawn(paint, width);
-        let line = bolded(line, self.note.hovered && badged);
+        let painted = self.drawn(paint, width);
+        let line = bolded(painted.line.clone(), self.note.hovered && painted.badged);
         // Beside a table's border it could wrap and split the table.
-        beside(line, self.note.said().filter(|_| badged), paint)
+        beside(line, self.note.said().filter(|_| painted.badged), paint)
     }
 
     pub(super) fn cell(
@@ -130,33 +129,25 @@ impl Block {
         self.drawn(paint, width).badged
     }
 
-    // The cells of `line` that read as one, past any badge row as drawn
-    // now, whatever note stands beside it.
     pub(super) fn units(&self, paint: &Paint, width: usize) -> Units {
-        let painted = self.drawn(paint, width);
-        let head = if painted.badged {
-            let line = crate::tui::screen::plain(&self.line(paint, width));
-            pi_store::text::width(line.split('\n').next().unwrap_or_default())
-        } else {
-            0
-        };
-        painted
-            .units
-            .into_iter()
-            .map(|u| u.start + head..u.end + head)
-            .collect()
+        self.drawn(paint, width).units.clone()
     }
 
-    fn drawn(&self, paint: &Paint, width: usize) -> Painted {
-        let mut held = self.painted.borrow_mut();
-        match held.as_ref() {
-            Some((at, painted)) if *at == width => painted.as_ref().clone(),
-            _ => {
-                let painted = block_at(self.form, &self.source, paint, width);
-                *held = Some((width, Box::new(painted.clone())));
-                painted
-            }
+    pub(super) fn links(&self, paint: &Paint, width: usize) -> Links {
+        self.drawn(paint, width).links.clone()
+    }
+
+    fn drawn(&self, paint: &Paint, width: usize) -> Ref<'_, Painted> {
+        if self
+            .painted
+            .borrow()
+            .as_ref()
+            .is_none_or(|(at, _)| *at != width)
+        {
+            let painted = block_at(self.form, &self.source, paint, width);
+            *self.painted.borrow_mut() = Some((width, Box::new(painted)));
         }
+        Ref::map(self.painted.borrow(), |cached| &*cached.as_ref().unwrap().1)
     }
 }
 
@@ -196,45 +187,42 @@ fn block_at(form: Form, source: &str, paint: &Paint, width: usize) -> Painted {
         }
         Line::from(spans)
     };
-    let under = |lang: &str, note: &str, body: Vec<Span<'static>>, units: Units| {
+    let under = |lang: &str, note: &str, body: Vec<Span<'static>>| {
         let mut spans = render::badge(lang, note, paint).spans;
         spans.extend(body);
         Painted {
             line: Line::from(spans),
             badged: true,
-            units,
+            units: Vec::new(),
+            links: Vec::new(),
             cells: Vec::new(),
         }
     };
     let plain = || vec![Span::raw(format!("\n{source}"))];
     match form {
         Form::Mermaid => match draw(source, Some(width)) {
-            Drawn::Fits(diagram) => under(
-                "mermaid",
-                "",
-                vec![Span::raw(format!("\n{diagram}"))],
-                Vec::new(),
-            ),
-            Drawn::Wide { needs, has } => under("mermaid", &note(needs, has), plain(), Vec::new()),
-            Drawn::Unread => under("mermaid", "", plain(), Vec::new()),
+            Drawn::Fits(diagram) => under("mermaid", "", vec![Span::raw(format!("\n{diagram}"))]),
+            Drawn::Wide { needs, has } => under("mermaid", &note(needs, has), plain()),
+            Drawn::Unread => under("mermaid", "", plain()),
         },
         Form::Table => {
             let rendered = render::render_coded_at(source, paint, Some(width));
-            let (mut units, mut offset) = (Units::new(), 0);
+            let (mut units, mut links, mut offset) = (Units::new(), Links::new(), 0);
             let mut cells = Vec::new();
             let mut lines = Vec::with_capacity(rendered.len());
             for row in rendered {
-                units.extend(
-                    row.full_units()
-                        .into_iter()
-                        .map(|u| u.start + offset..u.end + offset),
-                );
-                let lead = row.prefix.as_ref().map_or(0, |p| p.first.width());
-                cells.extend(row.cells.iter().cloned().map(|mut cell| {
-                    cell.range = cell.range.start + offset + lead..cell.range.end + offset + lead;
+                let line = row.full_line();
+                let start = offset + row.prefix.as_ref().map_or(0, |p| p.first.width());
+                let shift = |r: std::ops::Range<usize>| r.start + start..r.end + start;
+                units.extend(row.units.into_iter().map(shift));
+                links.extend(row.links.into_iter().map(|mut link| {
+                    link.range = shift(link.range);
+                    link
+                }));
+                cells.extend(row.cells.into_iter().map(|mut cell| {
+                    cell.range = shift(cell.range);
                     cell
                 }));
-                let line = row.full_line();
                 offset += pi_store::text::width(&line.to_string());
                 lines.push(line);
             }
@@ -242,6 +230,7 @@ fn block_at(form: Form, source: &str, paint: &Paint, width: usize) -> Painted {
                 line: joined(lines),
                 badged: false,
                 units,
+                links,
                 cells,
             }
         }

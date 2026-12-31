@@ -7,6 +7,17 @@ session store or the tool script protocol changed shape.
 
 Releases before 3.0.0 are recorded in the commit history, not here.
 
+## Unreleased
+
+### Changed
+
+- Links and bare file paths in answers, the team feed and tool calls are
+  clickable: right-click opens an `http`/`https`/`mailto` URL in the desktop
+  handler, or a file in the editor at the line and column the link, call or
+  `:line:column` suffix names, with hover underlining the target. Links in a
+  teammate's reply resolve against that member's workspace, and `file://` URIs
+  are accepted.
+
 ## 3.3.2 - 2026-12-30
 
 ### Breaking

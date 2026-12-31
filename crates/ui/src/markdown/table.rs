@@ -11,18 +11,20 @@ use super::document::Row;
 const CELL_PADDING: usize = 1;
 const COLUMN_GAP: usize = 2;
 
+type CellLine = (Line<'static>, crate::unit::Links);
+
 #[derive(Default, Clone)]
 pub(super) struct Cell {
     id: usize,
-    lines: Vec<Line<'static>>,
+    lines: Vec<CellLine>,
     text: std::sync::Arc<str>,
 }
 
 impl Cell {
-    pub(super) fn new(lines: Vec<Line<'static>>, id: usize) -> Self {
+    pub(super) fn new(lines: Vec<CellLine>, id: usize) -> Self {
         let text = lines
             .iter()
-            .map(Line::to_string)
+            .map(|(line, _)| line.to_string())
             .collect::<Vec<_>>()
             .join(" ");
         Self {
@@ -35,7 +37,7 @@ impl Cell {
     fn width(&self) -> usize {
         self.lines
             .iter()
-            .map(|line| width(&line.to_string()))
+            .map(|(line, _)| width(&line.to_string()))
             .max()
             .unwrap_or(0)
     }
@@ -48,18 +50,38 @@ impl Cell {
             .max(1)
     }
 
-    fn wrap(&self, columns: usize) -> Vec<Line<'static>> {
-        let lines: Vec<_> = self
-            .lines
-            .iter()
-            .flat_map(|line| crate::wrap::fit(line, columns))
-            .collect();
-        if lines.is_empty() {
-            vec![Line::default()]
-        } else {
-            lines
+    fn wrap(&self, columns: usize) -> Vec<CellLine> {
+        let mut out = Vec::new();
+        for (line, links) in &self.lines {
+            let mut offset = 0;
+            for wline in crate::wrap::fit(line, columns) {
+                if links.is_empty() {
+                    out.push((wline, Vec::new()));
+                    continue;
+                }
+                let w = width(&wline.to_string());
+                let slice = slice_links(links, offset, offset + w);
+                offset += w;
+                out.push((wline, slice));
+            }
+        }
+        if out.is_empty() {
+            out.push(CellLine::default());
+        }
+        out
+    }
+}
+
+fn slice_links(links: &[crate::unit::Link], from: usize, to: usize) -> crate::unit::Links {
+    let mut out = Vec::new();
+    for link in links {
+        let start = link.range.start.max(from);
+        let end = link.range.end.min(to);
+        if start < end {
+            crate::unit::push_link(&mut out, start - from..end - from, &link.target);
         }
     }
+    out
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -204,7 +226,7 @@ fn allocate(columns: &[Column], available: Option<usize>) -> Option<Vec<usize>> 
     Some(widths)
 }
 
-type WrappedRow = Vec<Vec<Line<'static>>>;
+type WrappedRow = Vec<Vec<CellLine>>;
 
 fn wrap_row(row: &[Cell], widths: &[usize]) -> WrappedRow {
     row.iter()
@@ -264,7 +286,7 @@ pub(super) fn render(
     let label_style = sheet.table_header().add_modifier(Modifier::BOLD);
     // Header colour takes precedence over inline code and link colours.
     for cell in &mut header {
-        for line in &mut cell.lines {
+        for (line, _) in &mut cell.lines {
             for span in &mut line.spans {
                 span.style = span.style.patch(label_style);
             }
@@ -328,12 +350,13 @@ fn separator(widths: &[usize], glyph: char, style: Style) -> Row {
 }
 
 // Selection follows cell content, including in the vertical layout, and omits padding.
-fn append_cell(row: &mut Row, line: &Line<'_>, style: Style, source: &Cell) {
+fn append_cell(row: &mut Row, (line, links): &CellLine, style: Style, source: &Cell) {
     let text = line.to_string();
     let lead = text.len() - text.trim_start().len();
     let content = text.trim();
+    let col = width(&row.line.to_string());
     if !content.is_empty() {
-        let start = width(&row.line.to_string()) + width(&text[..lead]);
+        let start = col + width(&text[..lead]);
         let range = start..start + width(content);
         row.units.push(range.clone());
         row.cells.push(crate::unit::CellFragment {
@@ -341,6 +364,13 @@ fn append_cell(row: &mut Row, line: &Line<'_>, style: Style, source: &Cell) {
             id: source.id,
             text: source.text.clone(),
         });
+    }
+    for link in links {
+        crate::unit::push_link(
+            &mut row.links,
+            link.range.start + col..link.range.end + col,
+            &link.target,
+        );
     }
     row.line.spans.extend(line.spans.iter().map(|span| {
         Span::styled(
@@ -358,11 +388,13 @@ fn grid_row(
     alignments: &[Alignment],
     style: Style,
 ) {
+    let empty = CellLine::default();
     let height = cells.iter().map(Vec::len).max().unwrap_or(1);
     for i in 0..height {
-        let last_visible = cells
-            .iter()
-            .rposition(|cell| cell.get(i).is_some_and(|line| width(&line.to_string()) > 0));
+        let last_visible = cells.iter().rposition(|cell| {
+            cell.get(i)
+                .is_some_and(|(line, _)| width(&line.to_string()) > 0)
+        });
         let mut row: Row = Line::default().into();
         let Some(last_visible) = last_visible else {
             out.push(row);
@@ -375,8 +407,8 @@ fn grid_row(
             .enumerate()
             .take(last_visible + 1)
         {
-            let line = cell.get(i).cloned().unwrap_or_default();
-            let padding = w.saturating_sub(width(&line.to_string()));
+            let line = cell.get(i).unwrap_or(&empty);
+            let padding = w.saturating_sub(width(&line.0.to_string()));
             let left = match alignment {
                 Alignment::Left | Alignment::None => 0,
                 Alignment::Center => padding / 2,
@@ -385,7 +417,7 @@ fn grid_row(
             row.line
                 .spans
                 .push(Span::raw(" ".repeat(CELL_PADDING + left)));
-            append_cell(&mut row, &line, style, &sources[column]);
+            append_cell(&mut row, line, style, &sources[column]);
             if column < last_visible {
                 row.line.spans.push(Span::raw(
                     " ".repeat(padding - left + CELL_PADDING + COLUMN_GAP),
@@ -458,12 +490,12 @@ fn records(
                 let mut row: Row = Line::default().into();
                 if aligned && n == 0 {
                     row.line.spans.push(Span::raw(" "));
-                    append_cell(
-                        &mut row,
-                        &Line::from(label.text.to_string()),
-                        label_style,
-                        label,
-                    );
+                    for (i, part) in label.wrap(label_width.max(1)).iter().enumerate() {
+                        if i > 0 {
+                            row.line.spans.push(Span::raw(" "));
+                        }
+                        append_cell(&mut row, part, label_style, label);
+                    }
                     row.line
                         .spans
                         .push(Span::raw(" ".repeat(label_width - width(&label.text) + 2)));
@@ -650,6 +682,8 @@ mod tests {
             got.iter()
                 .any(|line| line.trim_start().starts_with("Reason  A long explanatory"))
         );
+        let linked = render(&source.replace("Issue", "[Issue](a.md)"), 50);
+        assert_eq!(crate::unit::link_at(&linked[0].links, 1), Some("a.md"));
     }
 
     #[test]

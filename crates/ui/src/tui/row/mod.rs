@@ -3,6 +3,7 @@
 
 use std::cell::{Cell, RefCell};
 use std::num::NonZeroUsize;
+use std::path::Path;
 use std::sync::Arc;
 
 use ratatui::style::Style as RStyle;
@@ -11,6 +12,7 @@ use ratatui::text::{Line, Span};
 use crate::block;
 use crate::render::{self, Paint};
 use crate::tui::browse::PageLine;
+use crate::tui::open::FileLoc;
 use crate::tui::screen;
 use pi_core::core::resolve::Resolved;
 use pi_store::icons;
@@ -31,12 +33,13 @@ use relayed::Relayed;
 use steps::Group;
 pub use steps::{PendingTool, Stage, Step, StepMark, out_for};
 
-pub struct Row(
-    Kind,
-    Height,
-    Option<Arc<render::Prefix>>,
-    Option<agent::session::EntryId>,
-);
+pub struct Row(Kind, Height, Option<Arc<render::Prefix>>, Option<Source>);
+
+enum Source {
+    Entry(agent::session::EntryId),
+    // A past teammate may no longer have a workspace in the roster.
+    Member(Option<Arc<Path>>),
+}
 
 // The rows this row takes on screen at one width, wraps included —
 // counted per logical line and cached until width or content changes.
@@ -205,8 +208,8 @@ enum Kind {
         hangs: bool,
     },
     // What the model answered, one row per markdown line, with what in it
-    // reads as one. Its own kind, not a notice: it is half the conversation.
-    Answer(Line<'static>, crate::unit::Units),
+    // reads as one and any clickable links. Its own kind, not a notice: it is half the conversation.
+    Answer(Line<'static>, crate::unit::Units, crate::unit::Links),
     Speaker(Line<'static>),
     // A line of an answer's code block, indented by `CODE_INDENT`.
     CodeLine(Line<'static>),
@@ -331,11 +334,14 @@ impl Row {
     }
 
     pub(super) fn entry(&self) -> Option<agent::session::EntryId> {
-        self.3
+        match self.3 {
+            Some(Source::Entry(id)) => Some(id),
+            _ => None,
+        }
     }
 
     pub(super) fn bind_entry(&mut self, id: agent::session::EntryId) {
-        self.3 = Some(id);
+        self.3 = Some(Source::Entry(id));
     }
 
     // The row as something that opens and closes, if it is one.
@@ -371,9 +377,21 @@ impl Row {
         Self::new(Kind::Speaker(header))
     }
 
+    pub(super) fn link_root<'a>(&'a self, current: &'a Path) -> Option<&'a Path> {
+        match &self.3 {
+            Some(Source::Member(workspace)) => workspace.as_deref(),
+            _ => Some(current),
+        }
+    }
+
     // Most lines in one reply share a margin. Lists and quotes keep their
     // own markers inside it, including on continuation lines.
-    pub(super) fn with_margin(mut self, margin: Arc<render::Prefix>) -> Self {
+    pub(super) fn with_member(
+        mut self,
+        margin: Arc<render::Prefix>,
+        workspace: Option<Arc<Path>>,
+    ) -> Self {
+        self.3 = Some(Source::Member(workspace));
         if let Some(inner) = &mut self.2 {
             let inner = Arc::make_mut(inner);
             inner
@@ -423,7 +441,7 @@ impl Row {
 
     /// A blank line within rendered content.
     pub fn gap() -> Self {
-        Self::new(Kind::Answer(Line::default(), Vec::new()))
+        Self::new(Kind::Answer(Line::default(), Vec::new(), Vec::new()))
     }
 
     /// Whether this row is where a turn begins: something said, or relayed.
@@ -514,7 +532,7 @@ impl Row {
                         note: Default::default(),
                     })),
                     render::Coded::Code => Self::new(Kind::CodeLine(r.line)),
-                    render::Coded::Text => Self::new(Kind::Answer(r.line, r.units)),
+                    render::Coded::Text => Self::new(Kind::Answer(r.line, r.units, r.links)),
                 };
                 row.2 = prefix.map(Arc::new);
                 row
@@ -524,7 +542,7 @@ impl Row {
             return markdown(text).collect();
         }
         let blank = Self::gap;
-        let is_blank = |row: &Self| matches!(row, Self(Kind::Answer(l, _), _, _, _) if l.spans.is_empty() && row.2.is_none());
+        let is_blank = |row: &Self| matches!(row, Self(Kind::Answer(l, _, _), _, _, _) if l.spans.is_empty() && row.2.is_none());
         let mut rows: Vec<Self> = Vec::new();
         let pieces = block::pieces(text);
         let references = if pieces
@@ -618,15 +636,15 @@ impl Row {
     }
 
     /// The file named by the tool heading on line `i`.
-    pub fn file(&self, i: usize) -> Option<&std::path::Path> {
+    pub(super) fn file_target(&self, i: usize) -> Option<(&std::path::Path, FileLoc)> {
         let source = match self.layout_line(i) {
             Some(LayoutLine::More { .. }) => return None,
             Some(LayoutLine::Content { source, .. }) => source,
             None => i,
         };
         match &self.0 {
-            Kind::Call(call) if source == 0 => call.file(),
-            Kind::Steps(group) => group.file(source),
+            Kind::Call(call) if source == 0 => call.file_target(),
+            Kind::Steps(group) => group.file_target(source),
             _ => None,
         }
     }
@@ -1100,7 +1118,7 @@ impl Row {
     ) -> (Line<'static>, Option<Line<'static>>) {
         let (line, border) = match &self.0 {
             Kind::Said { border, body, .. } => (body.clone(), Some(border.clone())),
-            Kind::Answer(text, _) | Kind::Speaker(text) => (text.clone(), None),
+            Kind::Answer(text, _, _) | Kind::Speaker(text) => (text.clone(), None),
             Kind::Banner(banner) => (banner.line(i, paint, width), None),
             Kind::Lines(lines) => lines[i].clone(),
             Kind::AttachedSkills { line, .. } => (line.clone(), None),
@@ -1178,10 +1196,26 @@ impl Row {
         }
         let i = self.source_line(i);
         match &self.0 {
-            Kind::Answer(_, units) => units.clone(),
+            Kind::Answer(_, units, _) => units.clone(),
             Kind::Relayed(r) => r.units(i),
             Kind::Steps(g) => g.units(i, paint),
             Kind::Block(b) => b.units(paint, self.block_width(width)),
+            _ => Vec::new(),
+        }
+    }
+
+    /// The clickable links in line `i`, as cell ranges of the line `line`
+    /// gives, its border not counted.
+    pub fn links(&self, i: usize, paint: &Paint, width: usize) -> crate::unit::Links {
+        if self.has_more(i, width) {
+            return Vec::new();
+        }
+        let i = self.source_line(i);
+        match &self.0 {
+            Kind::Answer(_, _, links) => links.clone(),
+            Kind::Relayed(r) => r.links(i),
+            Kind::Steps(g) => g.links(i, paint),
+            Kind::Block(b) => b.links(paint, self.block_width(width)),
             _ => Vec::new(),
         }
     }
@@ -1223,7 +1257,9 @@ impl Row {
             Kind::Relayed(_) => Section::Relayed,
             Kind::Call(_) => Section::Tools,
             Kind::Steps(group) if group.has_tools() => Section::Tools,
-            Kind::Answer(line, _) if !line.spans.is_empty() || self.2.is_some() => Section::Prose,
+            Kind::Answer(line, _, _) if !line.spans.is_empty() || self.2.is_some() => {
+                Section::Prose
+            }
             Kind::CodeLine(_) | Kind::Code(_) | Kind::Block(_) => Section::Prose,
             _ => Section::Other,
         }
@@ -1297,6 +1333,7 @@ impl From<crate::render::Rendered> for PageLine {
         let mut page = Self {
             line: r.line,
             units: r.units,
+            links: r.links,
             prefix: r.prefix.map(Box::new),
             copies: None,
         };

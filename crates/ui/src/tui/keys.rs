@@ -110,7 +110,7 @@ impl Ui {
                         self.leave_background();
                     }
                 }
-                return self.mouse(view, mouse);
+                return self.mouse(session, view, mouse);
             }
             // The terminal reports the window losing or regaining the person's
             // attention; nothing here reads a key, so it changes no view.
@@ -581,7 +581,12 @@ impl Ui {
 
     // The wheel turns a group's window under the pointer while it can move,
     // and otherwise scrolls what is shown.
-    fn mouse(&mut self, view: &mut View, mouse: crossterm::event::MouseEvent) -> Asked {
+    fn mouse(
+        &mut self,
+        session: &Session,
+        view: &mut View,
+        mouse: crossterm::event::MouseEvent,
+    ) -> Asked {
         match mouse.kind {
             MouseEventKind::ScrollUp | MouseEventKind::ScrollDown => {
                 let up = matches!(mouse.kind, MouseEventKind::ScrollUp);
@@ -607,10 +612,13 @@ impl Ui {
                 self.on_press(view, mouse.column, mouse.row);
             }
             MouseEventKind::Down(crossterm::event::MouseButton::Right) => {
-                if let Some(file) = self.file_at(view, mouse.column, mouse.row) {
+                if let Some(matched) = self.open_hit_at(view, mouse.column, mouse.row) {
                     self.press = None;
                     self.selection = None;
-                    return Asked::Own(Deed::OpenFile(file.to_path_buf()));
+                    match matched.deed(session.root()) {
+                        Ok(deed) => return Asked::Own(deed),
+                        Err(why) => self.flash(why),
+                    }
                 }
             }
             MouseEventKind::Up(crossterm::event::MouseButton::Left) => {

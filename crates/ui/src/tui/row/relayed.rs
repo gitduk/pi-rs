@@ -100,6 +100,7 @@ impl Relayed {
                 _ => None,
             },
             units: r.units.clone(),
+            links: r.links.clone(),
             prefix: r.prefix.clone().map(Box::new),
         };
         (page, Some(Line::from(indent)))
@@ -109,6 +110,11 @@ impl Relayed {
     pub(super) fn units(&self, i: usize) -> crate::unit::Units {
         self.body_at(i)
             .map_or_else(Vec::new, |row| row.units.clone())
+    }
+
+    pub(super) fn links(&self, i: usize) -> crate::unit::Links {
+        self.body_at(i)
+            .map_or_else(Vec::new, |row| row.links.clone())
     }
 
     pub(super) fn hover(&mut self, hovered: bool) {

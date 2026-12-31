@@ -369,7 +369,7 @@ impl Ui {
         self.drawn_width = width;
         let stamps = self.sent_stamps(view, regions.history);
         let [_, (_, commands_base), (_, over_base), (_, bar_base)] = stretches;
-        let (rows, executions, over_lines, bar) = match &self.selection {
+        let (mut rows, executions, over_lines, bar) = match &self.selection {
             Some(sel) => (
                 super::select::highlight(rows, sel, 0, |at| self.lead(view, at)),
                 super::select::highlight(executions, sel, commands_base, |_| 0),
@@ -378,6 +378,19 @@ impl Ui {
             ),
             None => (rows, executions, over_lines, bar),
         };
+        if let Some((col, row)) = self.pointer
+            && let Some(matched) = self.open_hit_at(view, col, row)
+            && matched.underline()
+        {
+            let underline =
+                ratatui::style::Style::new().add_modifier(ratatui::style::Modifier::UNDERLINED);
+            for (row_idx, range) in matched.fragments {
+                if let Some(line) = rows.get_mut(row_idx) {
+                    let old = std::mem::take(line);
+                    *line = super::select::modified(old, range.start, range.end, underline);
+                }
+            }
+        }
 
         self.below = if self.background_focus.is_some() {
             0

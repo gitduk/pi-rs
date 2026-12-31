@@ -1087,6 +1087,38 @@ fn a_search_hit_on_the_newest_rows_holds_as_the_stream_grows() {
     assert_eq!(at(&ui), found, "where it was found");
 }
 
+#[test]
+fn a_wrapped_member_link_opens_only_on_its_text_in_the_senders_workspace() {
+    use crate::tui::{Deed, open};
+    use std::path::Path;
+    use std::sync::Arc;
+
+    let mut ui = test_ui(12, 10);
+    let (_dir, session) = a_running_session();
+    let mut view = View::default();
+    let margin = Arc::new(crate::render::Prefix::hanging("  ".into()));
+    let workspace = Path::new("/team/other");
+    let rows = Row::answer("abcde [longlabel](main.rs:42:3)", &Paint::new(true));
+    view.surface.scrollback.extend(
+        rows.into_iter()
+            .map(|row| row.with_member(margin.clone(), Some(Arc::from(workspace)))),
+    );
+    ui.flush(&session, &mut view);
+    let first =
+        ui.regions.history.y + ui.drawn.iter().position(|r| r.contains("abcde")).unwrap() as u16;
+    assert!(ui.open_hit_at(&view, 8, first).is_none());
+    let hit = ui.open_hit_at(&view, 2, first + 1).unwrap();
+    let Deed::Open {
+        target: open::Target::File(file),
+        ..
+    } = hit.deed(session.root()).unwrap()
+    else {
+        panic!("expected file link");
+    };
+    assert_eq!(file.path, workspace.join("main.rs"));
+    assert_eq!((file.loc.line, file.loc.col), (Some(42), Some(3)));
+}
+
 // Code wrapped over rows is taken whole from any of them: as the line holds
 // it, not as the rows cut it.
 #[test]

@@ -226,8 +226,13 @@ pub(super) struct Format {
 }
 
 impl Format {
-    pub(super) fn render(&self, text: &str, width: Option<usize>) -> Vec<document::Row> {
-        document::render(text, self, width)
+    pub(super) fn render(
+        &self,
+        text: &str,
+        width: Option<usize>,
+        has_marks: bool,
+    ) -> Vec<document::Row> {
+        document::render(text, self, width, has_marks)
     }
 }
 

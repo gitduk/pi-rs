@@ -521,7 +521,10 @@ fn right_click_opens_the_resolved_file_on_the_visible_heading() {
     let click = mouse_event(MouseEventKind::Down(MouseButton::Right), row);
     assert!(matches!(
         ui.key(&session, &mut view, click, true),
-        crate::tui::Asked::Own(crate::tui::Deed::OpenFile(file)) if file == path
+        crate::tui::Asked::Own(crate::tui::Deed::Open {
+            target: crate::tui::open::Target::File(file),
+            missing: crate::tui::open::Missing::Report,
+        }) if file.path == path && file.loc.line.is_none()
     ));
     assert_eq!(ui.file_at(&view, ui.regions.history.right() - 1, row), None);
 
@@ -551,7 +554,7 @@ fn right_click_opens_the_resolved_file_on_the_visible_heading() {
             .unwrap() as u16;
     assert_eq!(ui.file_at(&view, 5, row), Some(path.as_path()));
     ui.open_page(vec![ratatui::text::Line::from("details").into()]);
-    assert_eq!(ui.file_at(&view, 5, row), None);
+    assert!(ui.open_hit_at(&view, 5, row).is_none());
 }
 
 // A failing call is never the row's: the row would name it, count it and

@@ -101,6 +101,7 @@ pub(super) struct PageLine {
     pub(super) line: Line<'static>,
     pub(super) copies: Option<String>,
     pub(super) units: crate::unit::Units,
+    pub(super) links: crate::unit::Links,
     pub(super) prefix: Option<Box<crate::render::Prefix>>,
 }
 
@@ -110,6 +111,7 @@ impl From<Line<'static>> for PageLine {
             line,
             copies: None,
             units: Vec::new(),
+            links: Vec::new(),
             prefix: None,
         }
     }

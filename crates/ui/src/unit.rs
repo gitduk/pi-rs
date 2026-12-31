@@ -14,6 +14,16 @@ use ratatui::text::{Line, Span};
 /// The cell ranges of a line that read as one.
 pub type Units = Vec<Range<usize>>;
 
+/// A link target spanning display columns `range` of a rendered line.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Link {
+    pub range: Range<usize>,
+    pub target: std::sync::Arc<str>,
+}
+
+/// The clickable link ranges of a line.
+pub type Links = Vec<Link>;
+
 /// One displayed fragment and the complete cell it copies.
 #[derive(Debug, Clone)]
 pub struct CellFragment {
@@ -205,6 +215,71 @@ pub fn at(units: &[Range<usize>], col: usize) -> Option<Range<usize>> {
         .cloned()
 }
 
+/// The innermost link holding display column `col`.
+pub fn link_span_at(links: &[Link], col: usize) -> Option<&Link> {
+    links
+        .iter()
+        .filter(|l| l.range.contains(&col))
+        .min_by_key(|l| l.range.len())
+}
+
+/// The target of the innermost link holding display column `col`.
+pub fn link_at(links: &[Link], col: usize) -> Option<&str> {
+    link_span_at(links, col).map(|l| l.target.as_ref())
+}
+
+/// Append `range` for `target`, merging adjacent runs of the same target.
+pub fn push_link(links: &mut Links, range: Range<usize>, target: &std::sync::Arc<str>) {
+    if range.start >= range.end {
+        return;
+    }
+    if let Some(last) = links.last_mut()
+        && last.target.as_ref() == target.as_ref()
+        && last.range.end == range.start
+    {
+        last.range.end = range.end;
+        return;
+    }
+    links.push(Link {
+        range,
+        target: target.clone(),
+    });
+}
+
+/// `text` with unit boundary marks removed.
+pub(crate) fn clean(text: &str, has_marks: bool) -> Cow<'_, str> {
+    if !has_marks || !text.contains([OPEN, CLOSE]) {
+        Cow::Borrowed(text)
+    } else {
+        Cow::Owned(
+            text.chars()
+                .filter(|c| !matches!(*c, OPEN | CLOSE))
+                .collect(),
+        )
+    }
+}
+
+/// Splits `text` around unit boundary marks, keeping marks as standalone slices.
+pub(crate) fn split_marks(mut text: &str, has_marks: bool) -> impl Iterator<Item = (&str, bool)> {
+    std::iter::from_fn(move || {
+        if text.is_empty() {
+            return None;
+        }
+        if !has_marks {
+            return Some((std::mem::take(&mut text), false));
+        }
+        if let Some(rest) = text.strip_prefix([OPEN, CLOSE]) {
+            let mark = &text[..text.len() - rest.len()];
+            text = rest;
+            return Some((mark, true));
+        }
+        let end = text.find([OPEN, CLOSE]).unwrap_or(text.len());
+        let part = &text[..end];
+        text = &text[end..];
+        Some((part, false))
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -269,6 +344,19 @@ mod tests {
         let got = units("icon \u{E001} and `code`");
         assert_eq!(got[0].0, "icon \u{E001} and code");
         assert!(got[0].1.is_empty());
+
+        let paint = crate::render::Paint::new(true);
+        let rows = crate::render::render_coded("\u{E001} [open](a\u{E002}b.md)", &paint);
+        assert_eq!(link_at(&rows[0].links, 1), None);
+        assert_eq!(link_at(&rows[0].links, 2), Some("a\u{E002}b.md"));
+    }
+
+    #[test]
+    fn a_link_after_a_styled_span_uses_the_next_tab_stop() {
+        let paint = crate::render::Paint::new(true);
+        let rows = crate::render::render_coded("**abc**\t[X](dest.md)", &paint);
+        assert_eq!(link_at(&rows[0].links, 8), Some("dest.md"));
+        assert_eq!(link_at(&rows[0].links, 9), None);
     }
 
     #[test]

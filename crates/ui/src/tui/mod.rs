@@ -14,6 +14,7 @@ pub(crate) mod statusline;
 pub use keys::WORDS;
 mod menu;
 mod mouse;
+mod open;
 mod row;
 mod run;
 mod screen;
@@ -33,7 +34,6 @@ mod vim;
 use agent::session::EntryId;
 use anyhow::Result;
 use crossterm::event::Event as TermEvent;
-use std::path::PathBuf;
 use tokio::sync::mpsc::UnboundedReceiver;
 
 use crate::render::Paint;
@@ -116,8 +116,10 @@ pub(crate) enum Deed {
     // An empty list stops every running execution in the current checkout.
     StopCommands(Vec<u64>),
     RestartCommands(Vec<u64>),
-    // A call's file in the desktop's handler or the terminal editor.
-    OpenFile(PathBuf),
+    Open {
+        target: open::Target,
+        missing: open::Missing,
+    },
     // Drop the asides: the rows only drawn, never filed.
     Tidy,
     // Step forward or back across already-open sessions.
@@ -151,7 +153,7 @@ impl Deed {
             | Deed::ToggleCommand(_)
             | Deed::StopCommands(_)
             | Deed::RestartCommands(_)
-            | Deed::OpenFile(_)
+            | Deed::Open { .. }
             | Deed::Tidy
             | Deed::StepSession(_)
             | Deed::SelectSession(_)
@@ -177,7 +179,7 @@ enum Wake {
     Queued(Queued),
     // A turn ended and has to be settled, whichever session it belongs to.
     Runtime(pi_core::execution::host::Event),
-    OpenInEditor(PathBuf),
+    OpenInEditor(open::FileTarget),
     // Something only the screen cares about.
     Nothing,
     // Leave. Not a `break` at the arm: the way out has sessions to settle.
@@ -201,7 +203,7 @@ pub struct Tui {
     // Stops the reader while a child holds the terminal.
     hold: Hold,
     drivers: Drivers,
-    file_opens: tokio::task::JoinSet<term::FileOpen>,
+    file_opens: tokio::task::JoinSet<open::FileOpen>,
     // Which session's meta last wrote focus and with what value, so switching
     // sessions or toggling focus clears the previous session and writes only on change.
     reported_focus: Option<(String, bool)>,
@@ -901,8 +903,8 @@ impl Tui {
                 self.land_session_switch(was, res, None);
             }
             Deed::Zoom => self.toggle_zoom(),
-            Deed::OpenFile(path) => {
-                self.file_opens.spawn(term::open_file(path));
+            Deed::Open { target, missing } => {
+                self.file_opens.spawn(target.open(missing));
             }
             Deed::Answer { question, picked } => self.drivers.background().answer(question, picked),
         }
@@ -1270,8 +1272,8 @@ impl Tui {
                     self.runtime_event(event);
                     continue;
                 }
-                Wake::OpenInEditor(path) => {
-                    self.open_in_editor(&path).await;
+                Wake::OpenInEditor(target) => {
+                    self.open_in_editor(&target).await;
                     continue;
                 }
                 Wake::Nothing => continue,

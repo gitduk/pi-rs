@@ -9,6 +9,7 @@ use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender};
 use tokio_util::sync::CancellationToken;
 
 use super::Tui;
+use super::open;
 use super::term::{ConfigDraft, Deafened, EXIT_GRACE, external_editor, scratch_file};
 use super::view::{Doing, Ending, Work, front_view, tail_of, view_at};
 use ::execution::channel::Outcome;
@@ -434,32 +435,31 @@ impl Tui {
     async fn in_editor(
         &mut self,
         path: &std::path::Path,
+        loc: open::FileLoc,
     ) -> (
         Result<std::process::ExitStatus, String>,
         std::io::Result<()>,
     ) {
         let (program, args) = external_editor();
+        let file_args = open::editor_args(&program, path, loc);
         let _parked = self.hold.park().await;
         let _deaf = Deafened::new();
         self.ui.screen.leave();
-        let mut editor = tokio::task::spawn_blocking({
-            let path = path.to_path_buf();
-            move || {
-                let mut cmd = std::process::Command::new(program);
-                cmd.args(args).arg(&path);
-                // SIG_IGN is inherited across exec, and an editor installing
-                // no handler would be the one that could not be interrupted.
-                #[cfg(unix)]
-                unsafe {
-                    use std::os::unix::process::CommandExt;
-                    cmd.pre_exec(|| {
-                        libc::signal(libc::SIGINT, libc::SIG_DFL);
-                        libc::signal(libc::SIGQUIT, libc::SIG_DFL);
-                        Ok(())
-                    });
-                }
-                cmd.status()
+        let mut editor = tokio::task::spawn_blocking(move || {
+            let mut cmd = std::process::Command::new(program);
+            cmd.args(args).args(file_args);
+            // SIG_IGN is inherited across exec, and an editor installing
+            // no handler would be the one that could not be interrupted.
+            #[cfg(unix)]
+            unsafe {
+                use std::os::unix::process::CommandExt;
+                cmd.pre_exec(|| {
+                    libc::signal(libc::SIGINT, libc::SIG_DFL);
+                    libc::signal(libc::SIGQUIT, libc::SIG_DFL);
+                    Ok(())
+                });
             }
+            cmd.status()
         });
         let ran = loop {
             tokio::select! {
@@ -495,7 +495,7 @@ impl Tui {
             }
         };
         let path = draft.as_ref().map_or(file.path.as_path(), |d| &d.path);
-        let (ran, resumed) = self.in_editor(path).await;
+        let (ran, resumed) = self.in_editor(path, open::FileLoc::default()).await;
         let unchanged = file.unseed();
         if let Err(e) = resumed {
             self.say_notice_of(
@@ -539,16 +539,19 @@ impl Tui {
     }
 
     // With no desktop, hand the terminal to the editor for the existing file.
-    pub(super) async fn open_in_editor(&mut self, path: &std::path::Path) {
-        let (ran, resumed) = self.in_editor(path).await;
+    pub(super) async fn open_in_editor(&mut self, target: &open::FileTarget) {
+        let (ran, resumed) = self.in_editor(&target.path, target.loc).await;
         if let Err(e) = resumed {
             self.notice(format!("the screen did not come back: {e}"));
             return;
         }
         match ran {
-            Err(e) => self.notice(format!("could not open {}: {e}", path.display())),
+            Err(e) => self.notice(format!("could not open {}: {e}", target.path.display())),
             Ok(status) if !status.success() => {
-                self.notice(format!("editor exited {status} on {}", path.display()));
+                self.notice(format!(
+                    "editor exited {status} on {}",
+                    target.path.display()
+                ));
             }
             Ok(_) => {}
         }
@@ -564,7 +567,7 @@ impl Tui {
                 return;
             }
         };
-        let (ran, resumed) = self.in_editor(&path).await;
+        let (ran, resumed) = self.in_editor(&path, open::FileLoc::default()).await;
 
         let (mut keep, mut said) = match ran {
             Err(why) => (false, Some(why)),

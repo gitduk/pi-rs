@@ -3,6 +3,7 @@
 //! across every concurrently running session.
 
 use std::collections::VecDeque;
+use std::path::Path;
 use std::sync::Arc;
 
 use ratatui::style::Style;
@@ -15,7 +16,7 @@ use super::{THINKING, Ui, session_name};
 use crate::render::{Paint, Prefix};
 use pi_core::core::Core;
 use pi_core::core::session::Session;
-use pi_core::core::team::{TeamEntry, TeamKind, TeamSender};
+use pi_core::core::team::{TeamEntry, TeamKind, TeamMember, TeamSender};
 use pi_store::icons;
 
 #[derive(Default)]
@@ -62,7 +63,7 @@ impl TeamView {
         let rows = &mut self.view.surface.scrollback;
         for entry in &entries[self.entry_rows.len()..] {
             let before = rows.len();
-            let has_sep = append_entry(rows, entry, &ui.paint);
+            let has_sep = append_entry(rows, entry, core.team.members(), &ui.paint);
             self.entry_rows
                 .push_back((entry.seq, has_sep, rows.len() - before));
         }
@@ -127,7 +128,12 @@ impl TeamView {
     }
 }
 
-fn append_entry(rows: &mut Scrollback, entry: &TeamEntry, paint: &Paint) -> bool {
+fn append_entry(
+    rows: &mut Scrollback,
+    entry: &TeamEntry,
+    members: &[TeamMember],
+    paint: &Paint,
+) -> bool {
     // A system note belongs to the member it names, so it never reads as part
     // of the person's speech above it: it stands clear of an echoed prompt.
     let after_prompt = matches!(
@@ -159,7 +165,11 @@ fn append_entry(rows: &mut Scrollback, entry: &TeamEntry, paint: &Paint) -> bool
             }
             rows.extend(Row::prompt(&entry.text, entry.at, paint));
         }
-        (TeamSender::Member { .. }, kind) => {
+        (TeamSender::Member { session, .. }, kind) => {
+            let workspace = members
+                .iter()
+                .find(|member| &member.session == session)
+                .map(|member| Arc::<Path>::from(member.workspace.as_path()));
             let speaker = paint.role_span(&paint.theme.heading, entry.sender.label());
             let accent = Style {
                 fg: speaker.style.fg,
@@ -179,12 +189,14 @@ fn append_entry(rows: &mut Scrollback, entry: &TeamEntry, paint: &Paint) -> bool
             } else if let Some(summary) = &entry.tools_summary {
                 spans.push(paint.span(&paint.theme.muted, format!("{}{summary}", icons::PART_SEP)));
             }
-            rows.push(Row::speaker(Line::from(spans)).with_margin(margin(accent)));
+            rows.push(
+                Row::speaker(Line::from(spans)).with_member(margin(accent), workspace.clone()),
+            );
             let body = margin(faded);
             rows.extend(
                 Row::answer(&entry.text, paint)
                     .into_iter()
-                    .map(|row| row.with_margin(body.clone())),
+                    .map(|row| row.with_member(body.clone(), workspace.clone())),
             );
         }
         (TeamSender::System, _) => {
