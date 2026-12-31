@@ -220,9 +220,25 @@ impl Ui {
         }
     }
 
+    fn close_rewind_prompt(&mut self) -> Option<super::RewindPrompt> {
+        let prompt = self.rewind_prompt.take()?;
+        match prompt.saved_editor.as_deref() {
+            Some(text) => self.editor.set_line(text),
+            None => self.editor.clear(),
+        }
+        self.list.marked = prompt.saved_marked.clone();
+        self.list.restart();
+        self.disarm();
+        Some(prompt)
+    }
+
     // The stop: whatever is over the editor closes, and a run stops. With
     // neither, it says the next one leaves.
     fn cancel(&mut self, view: &mut View, running: bool) -> Asked {
+        if self.close_rewind_prompt().is_some() {
+            self.flash("rewind cancelled");
+            return Asked::Own(Deed::Nothing);
+        }
         let focused = self.jobs_open || self.background_focus.is_some();
         self.leave_background();
         let closed = self.close_overlay(view) || focused;
@@ -261,6 +277,14 @@ impl Ui {
         key: crossterm::event::KeyEvent,
         action: Option<Action>,
     ) -> Asked {
+        if self.rewind_prompt.is_some()
+            && key.code == crossterm::event::KeyCode::Esc
+            && key.modifiers.is_empty()
+        {
+            self.close_rewind_prompt();
+            self.flash("rewind cancelled");
+            return Asked::Own(Deed::Nothing);
+        }
         if matches!(action, Some(Action::DeleteCharBack))
             && let Some((origin, cursor)) = self.list.take_preview(self.editor.text())
         {
@@ -324,9 +348,17 @@ impl Ui {
             Some(action @ (Action::MenuNext | Action::MenuPrevious)) => self.step_menu(action),
             // Only a question's options are sent together.
             Some(Action::MenuMark) => {
-                if let Some(MenuEntry::Pick { at, .. }) = self.highlighted() {
+                if self.rewind_prompt.is_none()
+                    && let Some(MenuEntry::Pick { at, .. }) = self.highlighted()
+                {
                     self.list.mark(at);
                 }
+            }
+            // A rewind confirmation closes without touching disk or transcript.
+            Some(Action::MenuDismiss) if self.rewind_prompt.is_some() => {
+                self.close_rewind_prompt();
+                self.flash("rewind cancelled");
+                return Asked::Own(Deed::Nothing);
             }
             // A question's list is let go only by closing the question.
             Some(Action::MenuDismiss)
@@ -350,11 +382,31 @@ impl Ui {
         // What is sent is answered on the transcript, not the page.
         self.close_overlay(view);
         if let Some(MenuEntry::Pick { at, .. }) = self.highlighted() {
+            if let Some(prompt) = self.close_rewind_prompt() {
+                let Some((_, choice)) = prompt.options.get(at) else {
+                    return Asked::Own(Deed::Nothing);
+                };
+                return match *choice {
+                    super::RewindChoice::Mode(mode) => Asked::Own(Deed::RewindWith {
+                        session: prompt.session,
+                        entry: prompt.entry,
+                        mode,
+                    }),
+                    super::RewindChoice::Cancel => {
+                        self.flash("rewind cancelled");
+                        Asked::Own(Deed::Nothing)
+                    }
+                };
+            }
             let picks: Vec<usize> = match self.list.marked.is_empty() {
                 true => vec![at],
                 false => self.list.marked.iter().copied().collect(),
             };
             return self.answer(&picks, None);
+        }
+        if self.rewind_prompt.is_some() {
+            self.flash("pick an option or press esc to cancel");
+            return Asked::Own(Deed::Nothing);
         }
         self.commit_completion();
         let typed = self.editor.take();
@@ -529,6 +581,9 @@ impl Ui {
             MenuEntry::Hit { .. } => self.search_enter(view),
             // Onto the line, to send as it is or changed.
             MenuEntry::Pick { at, .. } => {
+                if self.rewind_prompt.is_some() {
+                    return;
+                }
                 let option = self.questions.first().and_then(|q| q.options.get(at));
                 if let Some(option) = option.cloned() {
                     self.editor.set_line(&option);

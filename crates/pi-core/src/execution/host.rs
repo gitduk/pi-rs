@@ -61,13 +61,20 @@ pub fn prepare(
     let entry = chat.send(prompt);
     let entries = chat.entries()[previous..].to_vec();
     let cancel = session.ctx().cancel.child_token();
+    let checkpoints = pi_store::session::checkpoints::Checkpoints::new(
+        &store.session_dir(session.root(), session.id()),
+        session.root().to_path_buf(),
+    );
+    let ctx = session
+        .ctx_for(cancel.clone())
+        .with_recorder(Arc::new(checkpoints.bind(entry.0)));
     let save = Save::of(session, store);
     let turn = Turn {
         responder,
         request,
         session: chat,
         agent: session.agent().clone(),
-        ctx: session.ctx_for(cancel.clone()),
+        ctx,
         events: session.sender().clone(),
         input: crate::driver::input::Input::new(
             session.root().to_path_buf(),

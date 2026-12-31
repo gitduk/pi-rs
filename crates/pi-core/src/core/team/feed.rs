@@ -256,12 +256,41 @@ impl Feed {
         }
     }
 
-    pub(super) fn remove_withdrawn(&mut self) -> bool {
+    pub(super) fn take_withdrawn(&mut self) -> Vec<Arc<TeamEntry>> {
         if !self.entries.iter().any(|e| e.withdrawn()) {
+            return Vec::new();
+        }
+        let entries = Arc::make_mut(&mut self.entries);
+        let mut removed = Vec::new();
+        let mut kept = Vec::with_capacity(entries.len());
+        for entry in entries.drain(..) {
+            if entry.withdrawn() {
+                removed.push(entry);
+            } else {
+                kept.push(entry);
+            }
+        }
+        *entries = kept;
+        removed
+    }
+
+    pub(super) fn restore_entries(&mut self, restored: Vec<Arc<TeamEntry>>) -> bool {
+        if restored.is_empty() {
             return false;
         }
-        Arc::make_mut(&mut self.entries).retain(|e| !e.withdrawn());
-        true
+        let entries = Arc::make_mut(&mut self.entries);
+        let mut added = false;
+        for entry in restored {
+            if entries.iter().any(|e| e.seq == entry.seq) {
+                continue;
+            }
+            entries.push(entry);
+            added = true;
+        }
+        if added {
+            entries.sort_by_key(|e| e.seq);
+        }
+        added
     }
 
     pub(super) fn unread_page(

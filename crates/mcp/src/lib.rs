@@ -744,6 +744,10 @@ impl Tool for Down {
         Tier::Exec
     }
 
+    fn tracks_writes(&self) -> bool {
+        true
+    }
+
     fn schema(&self) -> Value {
         serde_json::json!({ "type": "object", "properties": {} })
     }

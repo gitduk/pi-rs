@@ -37,6 +37,15 @@ impl Tui {
             &intent,
             Intent::Builtin(Builtin::ListModels | Builtin::RefreshModels)
         );
+        if matches!(origin, Origin::Typed)
+            && let Intent::Builtin(Builtin::Rewind(arg)) = &intent
+            && let Ok(id) = arg.trim().parse::<u64>()
+        {
+            self.drivers.started(request, false);
+            self.rewind_turn(agent::session::EntryId(id));
+            self.complete(request, Output::Notice(String::new()), Outcome::Done);
+            return false;
+        }
         // Check script input before dispatch, which can open a named session.
         let action = match (origin, intent) {
             (Origin::Input(_), Intent::Prompt(text)) if !self.core.addressed_to_team(&text) => {
@@ -227,13 +236,14 @@ impl Tui {
             Change::None => {}
             Change::Session => {
                 self.ui.zoomed = false;
+                self.ui.rewind_prompt = None;
                 self.rebuild_front();
                 self.ui.lists.at(self.core.session().root());
             }
             Change::Directory => self.follow_root(),
             Change::Rewound(outcome) => match outcome {
                 Rewound::Nothing => {}
-                Rewound::Kept => self.rebuild_front(),
+                Rewound::Kept | Rewound::Redone => self.rebuild_front(),
                 Rewound::Unsent(text) => {
                     self.rebuild_front();
                     if self.ui.editor.is_empty() {

@@ -252,6 +252,10 @@ impl Tool for Edit {
         Tier::Write
     }
 
+    fn tracks_writes(&self) -> bool {
+        true
+    }
+
     async fn execute(&self, args: Value, ctx: &Ctx) -> Result<ToolOutput, ToolError> {
         let args: Args = tool::parse_args_hinted(prepare(args), ARGS_HINT)?;
         let path = args.path.as_str();
@@ -306,8 +310,42 @@ impl Tool for Edit {
             return Err(ToolError::Invalid(why));
         }
 
+        let mut checkpoint_notes = Vec::new();
+        match tokio::fs::symlink_metadata(&real).await {
+            Ok(sym) if sym.file_type().is_file() => {
+                if let Err(why) = ctx.before_write(
+                    &real,
+                    tool::BeforeWrite::Bytes {
+                        bytes: content.as_bytes(),
+                        mode: crate::write::file_mode(&real),
+                    },
+                ) {
+                    checkpoint_notes.push(why);
+                }
+            }
+            Ok(_) => {
+                if let Err(why) = ctx.before_write(&real, tool::BeforeWrite::NotRegular) {
+                    checkpoint_notes.push(why);
+                }
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                if let Err(why) =
+                    ctx.before_write(&real, tool::BeforeWrite::Absent { created_dirs: &[] })
+                {
+                    checkpoint_notes.push(why);
+                }
+            }
+            Err(e) => checkpoint_notes.push(format!("stat failed before edit: {e}")),
+        }
         crate::write::atomic_write(&real, applied.content.as_bytes()).await?;
         ctx.note_write(&real);
+        if let Err(why) = ctx.after_write(
+            &real,
+            applied.content.as_bytes(),
+            crate::write::file_mode(&real),
+        ) {
+            checkpoint_notes.push(why);
+        }
         // The model just saw this change; the note is for outside drift.
         ctx.note_view(&real, &applied.content);
         // What the tool is being asked to do, by shape: the one number that
@@ -338,7 +376,16 @@ impl Tool for Edit {
         if stale {
             report.push_str(&format!("\nfile changed since your last view: {path}"));
         }
+        let mut screen = sketch(path, &applied, usize::MAX);
+        let warned = !checkpoint_notes.is_empty();
+        for why in checkpoint_notes {
+            let line = format!("\ncheckpoint unavailable: {why}");
+            report.push_str(&line);
+            screen.push_str(&line);
+        }
+        let mut out = ToolOutput::text(report).with_screen(screen);
+        out.warned = warned;
         // The model is spared a long run; the screen carries it whole.
-        Ok(ToolOutput::text(report).with_screen(sketch(path, &applied, usize::MAX)))
+        Ok(out)
     }
 }

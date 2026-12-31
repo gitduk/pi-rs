@@ -436,20 +436,22 @@ fn a_rewind_unsends_what_was_said_and_keeps_anything_else() {
 
     let step = rewind(&mut core, reply.0.to_string());
     assert!(
-        matches!(step, Step::Rewound(Rewound::Kept, None)),
+        matches!(step, Step::Rewound(Rewound::Kept, ref notes) if notes.is_empty()),
         "{step:?}"
     );
     assert_eq!(on_disk(&core), 2);
 
     match rewind(&mut core, format!(" {} ", first.0)) {
-        Step::Rewound(Rewound::Unsent(text), None) => assert_eq!(text, "first"),
+        Step::Rewound(Rewound::Unsent(text), notes) if notes.is_empty() => {
+            assert_eq!(text, "first");
+        }
         step => panic!("what was said comes back: {step:?}"),
     }
     assert_eq!(on_disk(&core), 0);
 
     let step = rewind(&mut core, first.0.to_string());
     assert!(
-        matches!(step, Step::Rewound(Rewound::Nothing, None)),
+        matches!(step, Step::Rewound(Rewound::Nothing, ref notes) if notes.is_empty()),
         "{step:?}"
     );
     let step = rewind(&mut core, "last".into());

@@ -159,14 +159,33 @@ impl Ui {
         }
     }
 
-    // The first question's options the line narrows to — by their words or
-    // their number — all of them on an empty line, in the order asked.
+    // The local rewind confirmation options, or the first question's options,
+    // narrowed by words or number.
     fn picks(&self, line: &str) -> Vec<MenuEntry> {
         // Not over a page or a search: Normal's bare letters are theirs.
-        let Some(question) = self.questions.first().filter(|_| !self.reading()) else {
+        if self.reading() {
+            return Vec::new();
+        }
+        let typed = line.trim().to_lowercase();
+        if let Some(prompt) = &self.rewind_prompt {
+            return prompt
+                .options
+                .iter()
+                .enumerate()
+                .filter(|(at, (option, _))| {
+                    typed.is_empty()
+                        || option.to_lowercase().contains(&typed)
+                        || typed == (at + 1).to_string()
+                })
+                .map(|(at, (option, _))| MenuEntry::Pick {
+                    at,
+                    show: format!("{} {option}", at + 1),
+                })
+                .collect();
+        }
+        let Some(question) = self.questions.first() else {
             return Vec::new();
         };
-        let typed = line.trim().to_lowercase();
         (question.options.iter().enumerate())
             .filter(|(at, option)| {
                 typed.is_empty()
@@ -191,7 +210,9 @@ impl Ui {
     // The questions up where the front session stands. A new first one starts
     // its list over: nothing marked, the highlight on its first option.
     pub(super) fn sync_questions(&mut self, questions: Vec<Question>) {
-        if questions.first().map(|q| q.id) != self.questions.first().map(|q| q.id) {
+        if questions.first().map(|q| q.id) != self.questions.first().map(|q| q.id)
+            && self.rewind_prompt.is_none()
+        {
             self.list.marked.clear();
             self.list.restart();
         }

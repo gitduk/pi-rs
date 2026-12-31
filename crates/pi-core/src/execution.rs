@@ -97,8 +97,8 @@ pub fn dispatch(core: &mut Core, intent: Intent) -> Action {
         Step::Handled(rows) => (Change::None, Output::Listing(rows)),
         Step::Swap(text) => (Change::Session, Output::Notice(text)),
         Step::Moved(text) => (Change::Directory, Output::Notice(text)),
-        Step::Rewound(outcome, unsaved) => {
-            let text = rewind_output(core, &outcome, unsaved);
+        Step::Rewound(outcome, notes) => {
+            let text = rewind_output(core, &outcome, notes);
             (Change::Rewound(outcome), Output::Notice(text))
         }
         Step::Prompt { send, typed } => return Action::Prompt { send, typed },
@@ -125,23 +125,24 @@ pub fn dispatch(core: &mut Core, intent: Intent) -> Action {
     Action::Complete { change, output }
 }
 
-fn rewind_output(core: &Core, outcome: &Rewound, unsaved: Option<String>) -> String {
-    let text = match outcome {
+fn rewind_output(core: &Core, outcome: &Rewound, notes: Vec<String>) -> String {
+    let tail = || {
+        core.session()
+            .session()
+            .and_then(|s| s.last_node())
+            .map(|n| pi_store::text::clip(n.show(), 60))
+            .filter(|t| !t.is_empty())
+            .map(|t| format!(" — the transcript now ends at {t}"))
+            .unwrap_or_default()
+    };
+    let head = match outcome {
+        Rewound::Nothing if !notes.is_empty() => return crate::input::notice(notes),
         Rewound::Nothing => "nothing to rewind to".into(),
         Rewound::Unsent(_) => "unsent".into(),
-        Rewound::Kept => {
-            let at = core
-                .session()
-                .session()
-                .and_then(|s| s.last_node())
-                .map(|n| pi_store::text::clip(n.show(), 60))
-                .filter(|t| !t.is_empty())
-                .map(|t| format!(" — the transcript now ends at {t}"))
-                .unwrap_or_default();
-            format!("rewound{at}")
-        }
+        Rewound::Kept => format!("rewound{}", tail()),
+        Rewound::Redone => format!("redone{}", tail()),
     };
-    crate::input::notice(std::iter::once(text).chain(unsaved))
+    crate::input::notice(std::iter::once(head).chain(notes))
 }
 
 /// A completed task retains its request, including after a session switch.
@@ -354,11 +355,17 @@ pub async fn bash(
     ctx: tool::Ctx,
     command: String,
     shell: pi_tools::bash::Bash,
+    checkpoints: pi_store::session::checkpoints::Checkpoints,
 ) -> Done {
     let out = guard(async move {
         let (kind, result) = match crate::core::bash::run_bash(&ctx, &command, &shell).await {
-            Ok(out) => {
-                crate::core::bash::record_bash(&mut session, &command, out.text);
+            Ok(mut out) => {
+                if let Some(entry) =
+                    crate::core::bash::record_bash(&mut session, &command, out.text)
+                    && let Err(why) = checkpoints.record_untracked(entry.0, "bash")
+                {
+                    out.output.push(format!("checkpoint unavailable: {why}"));
+                }
                 match out.completion {
                     pi_tools::bash::Completion::Background { id } => (
                         Kind::BashBackground {
@@ -639,6 +646,10 @@ mod tests {
                 ctx.clone(),
                 format!("exit {code}"),
                 pi_tools::bash::Bash::foreground(),
+                pi_store::session::checkpoints::Checkpoints::new(
+                    dir.path(),
+                    dir.path().to_path_buf(),
+                ),
             )
             .await;
             assert!(matches!(done.outcome(), Outcome::Exited(actual) if actual == code));
@@ -669,6 +680,10 @@ mod tests {
                 ctx,
                 command.into(),
                 shell,
+                pi_store::session::checkpoints::Checkpoints::new(
+                    dir.path(),
+                    dir.path().to_path_buf(),
+                ),
             ))
         };
         tokio::time::timeout(std::time::Duration::from_secs(5), async {

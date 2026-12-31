@@ -252,6 +252,7 @@ impl SessionState {
 mod arm;
 mod lifecycle;
 mod save;
+pub use save::{RewindMode, RewindPreview};
 #[cfg(test)]
 mod tests;
 use arm::Runner;

@@ -469,6 +469,12 @@ impl Tool for Subagent {
         Tier::Exec
     }
 
+    fn tracks_writes(&self) -> bool {
+        // Foreground subagents share the caller's recorder; background launches
+        // detach the recorder and explicitly call `note_untracked`.
+        true
+    }
+
     async fn execute(&self, mut args: Value, ctx: &Ctx) -> Result<ToolOutput, ToolError> {
         if self.executions.is_some()
             && let Some(args) = args.as_object_mut()
@@ -494,9 +500,10 @@ impl Tool for Subagent {
         let executions = self.executions.as_ref().ok_or_else(|| {
             ToolError::Invalid("background execution is not available for this subagent".into())
         })?;
-        // Validation remains cancellable; accepted work gets its own lifetime.
+        // Validation remains cancellable; accepted work gets its own lifetime
+        // and must not keep recording into the parent turn's checkpoint log.
         let stop = tokio_util::sync::CancellationToken::new();
-        let detached = ctx.clone().with_cancel(stop.clone());
+        let detached = ctx.clone().with_cancel(stop.clone()).without_recorder();
         let mut prepared = tokio::select! {
             _ = ctx.cancel.cancelled() => return Err(ToolError::Cancelled),
             prepared = self.prepare(args, &detached) => prepared?,
@@ -504,6 +511,7 @@ impl Tool for Subagent {
         if ctx.cancel.is_cancelled() {
             return Err(ToolError::Cancelled);
         }
+        let checkpoint_note = ctx.note_untracked(Self::NAME).err();
         let execution = executions.start(
             ctx.into(),
             Invocation::Task {
@@ -536,10 +544,17 @@ impl Tool for Subagent {
                 ..report
             }
         });
-        Ok(
-            ToolOutput::text(json!({"task_id": id, "status": "running"}).to_string())
-                .with_screen(screen),
-        )
+        let mut text = json!({"task_id": id, "status": "running"}).to_string();
+        let mut screen = screen;
+        let warned = checkpoint_note.is_some();
+        if let Some(why) = checkpoint_note {
+            let line = format!("\ncheckpoint unavailable: {why}");
+            text.push_str(&line);
+            screen.push_str(&line);
+        }
+        let mut out = ToolOutput::text(text).with_screen(screen);
+        out.warned = warned;
+        Ok(out)
     }
 }
 
@@ -585,6 +600,7 @@ impl Subagent {
         if args.background {
             // Reads in another context must not acknowledge changes for the caller.
             child.viewed = Default::default();
+            child = child.without_recorder();
         }
 
         let mut agent = self.agent.as_ref().clone();

@@ -444,6 +444,7 @@ fn values(
                         s.name == typed
                     } else {
                         pi_store::text::matches(&s.note, typed)
+                            || (s.name == "redo" && pi_store::text::matches(&s.name, typed))
                     }
                 })
                 .map(|s| Candidate {

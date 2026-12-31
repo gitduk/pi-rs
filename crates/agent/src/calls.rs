@@ -129,8 +129,26 @@ impl Agent {
                                 })
                                 .await;
                             let (ctx, file) = with_call_reporter(ctx, call, reporter);
+                            let untracked_err =
+                                if matches!(t.tier(), tool::Tier::Exec | tool::Tier::Write)
+                                    && !t.tracks_writes()
+                                {
+                                    ctx.note_untracked(&call.name).err()
+                                } else {
+                                    None
+                                };
                             let mut output =
                                 tool::output::gated(t.as_ref(), call.args.clone(), &ctx).await;
+                            if let (Ok(out), Some(why)) = (&mut output, untracked_err) {
+                                let line = format!("\ncheckpoint unavailable: {why}");
+                                out.content.push(llm::message::ToolResultContent::Text(
+                                    llm::message::Text { text: line.clone() },
+                                ));
+                                if let Some(screen) = &mut out.screen {
+                                    screen.push_str(&line);
+                                }
+                                out.warned = true;
+                            }
                             if let Ok(out) = &mut output
                                 && let Some(note) = self
                                     .brief

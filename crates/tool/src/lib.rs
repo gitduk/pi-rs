@@ -84,6 +84,7 @@ where
     parse_args(args).map_err(|e| ToolError::Invalid(format!("json: {e} — {hint}")))
 }
 
+pub mod checkpoint;
 pub mod fold;
 pub mod limit;
 pub mod output;
@@ -95,6 +96,7 @@ pub mod state;
 mod views;
 pub mod workspace;
 
+pub use checkpoint::{BeforeWrite, Recorder};
 pub use registry::{Registry, Source};
 pub use workspace::Workspace;
 
@@ -352,6 +354,8 @@ pub struct Ctx {
     output: Option<Output>,
     // Where this call reports the resolved file it is accessing.
     file_reporter: Option<FileReporter>,
+    // Optional write-ahead recorder for file mutations and untracked calls.
+    recorder: Option<std::sync::Arc<dyn Recorder>>,
     // Only calls already listening receive a request; an idle request must
     // never change how the next call runs.
     background: tokio::sync::broadcast::Sender<()>,
@@ -396,6 +400,7 @@ impl Ctx {
             progress: None,
             output: None,
             file_reporter: None,
+            recorder: None,
             background: tokio::sync::broadcast::channel(1).0,
         }
     }
@@ -411,6 +416,61 @@ impl Ctx {
     /// Listen for a request to hand this call to its background runtime.
     pub fn background_requests(&self) -> tokio::sync::broadcast::Receiver<()> {
         self.background.subscribe()
+    }
+
+    /// Attach a recorder for write-ahead snapshots and untracked tool calls.
+    pub fn with_recorder(mut self, recorder: std::sync::Arc<dyn Recorder>) -> Self {
+        self.recorder = Some(recorder);
+        self
+    }
+
+    /// Detach any write-ahead recorder so later work cannot log against the
+    /// caller's turn.
+    pub fn without_recorder(mut self) -> Self {
+        self.recorder = None;
+        self
+    }
+
+    /// Record `path`'s pre-write state, if a recorder is attached.
+    pub fn before_write(
+        &self,
+        path: &std::path::Path,
+        state: BeforeWrite<'_>,
+    ) -> Result<(), String> {
+        match &self.recorder {
+            Some(recorder) => recorder.before_write(path, state),
+            None => Ok(()),
+        }
+    }
+
+    /// Record `path`'s post-write bytes and mode, if a recorder is attached.
+    pub fn after_write(
+        &self,
+        path: &std::path::Path,
+        bytes: &[u8],
+        mode: Option<u32>,
+    ) -> Result<(), String> {
+        match &self.recorder {
+            Some(recorder) => recorder.after_write(path, bytes, mode),
+            None => Ok(()),
+        }
+    }
+
+    /// Record a tool call that may mutate files without calling `before_write`.
+    pub fn note_untracked(&self, tool: &str) -> Result<(), String> {
+        match &self.recorder {
+            Some(recorder) => recorder.note_untracked(tool),
+            None => Ok(()),
+        }
+    }
+
+    /// Drop any remembered view of `path` (for example after restoring a file
+    /// to an absent state).
+    pub fn forget_view(&self, path: &std::path::Path) {
+        self.viewed.lock().expect("viewed poisoned").remove(path);
+        if let Some(views) = self.views() {
+            views.forget(path);
+        }
     }
 
     /// Swap in a cancellation token. A caller that runs many turns wants a
@@ -714,6 +774,13 @@ pub trait Tool: Send + Sync {
             },
             vec![message::Block::Data(args.clone())],
         )
+    }
+
+    /// Whether this tool reports file mutations through `Ctx::before_write` /
+    /// `Ctx::after_write`, or provably never modifies workspace files. Other
+    /// `Write`/`Exec` tools are flagged as untracked mutations.
+    fn tracks_writes(&self) -> bool {
+        false
     }
 
     fn concurrency(&self) -> Concurrency {

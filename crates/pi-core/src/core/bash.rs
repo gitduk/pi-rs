@@ -70,15 +70,19 @@ pub fn is_stream_tag(line: &str) -> bool {
 ///
 /// `text` empty means it never ran — cancelled, or the runner refused — and
 /// there is nothing the model should answer with in view.
-pub fn record_bash(session: &mut Session, command: &str, text: String) {
+pub fn record_bash(
+    session: &mut Session,
+    command: &str,
+    text: String,
+) -> Option<agent::session::EntryId> {
     if text.is_empty() {
-        return;
+        return None;
     }
-    session.push_bash(agent::session::Prompt {
+    Some(session.push_bash(agent::session::Prompt {
         text,
         images: Vec::new(),
         shown: Some(format!("!{command}")),
         relayed: None,
         context: Vec::new(),
-    });
+    }))
 }

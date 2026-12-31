@@ -9,6 +9,20 @@ Releases before 3.0.0 are recorded in the commit history, not here.
 
 ## Unreleased
 
+### Added
+
+- Per-session copy-on-write file checkpoints under `<session>/checkpoints/`
+  (keeping `session.jsonl` at format 2), capturing `write` and `edit` changes
+  along with Unix modes and created parent directories before each write,
+  serialized with an exclusive lock file (`checkpoints/.lock`) and durable
+  parent-directory fsyncs. `/rewind` shows per-turn file/untracked-tool
+  badges (including direct `!` shell commands), prompts for confirmation before
+  touching files (session-bound, cancellable with `esc`/`ctrl+c`, preserving
+  any unrelated editor draft or question marks), detects external edits and
+  symlinks, reports snapshot/preview errors explicitly, detaches recorders from
+  background subagents, and saves a one-step redo snapshot (including withdrawn
+  team feed entries) recoverable with `/rewind redo` or `/rewind redo overwrite`.
+
 ### Security
 
 - `--tier write` now allows writes only inside the workspace instead of

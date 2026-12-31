@@ -94,12 +94,31 @@ impl Ui {
         // A question heads its options, and stays up over words that match
         // none of them, since those answer it too; a command's list hides it.
         let picking = menu.iter().all(|e| matches!(e, MenuEntry::Pick { .. }));
-        let mut asked: Vec<Line<'static>> = match self.questions.first() {
-            Some(q) if picking && !self.reading() => {
-                let layers = self.layers_with(session.is_running(), !menu.is_empty());
-                screen::fit(&self.question_head(q, width, layers), width)
+        let mut asked: Vec<Line<'static>> = if let Some(prompt) = &self.rewind_prompt
+            && picking
+            && !self.reading()
+        {
+            let mut lines = Vec::with_capacity(1 + prompt.details.len());
+            lines.push(Line::from(
+                self.paint
+                    .span(&self.paint.theme.status.warn, &prompt.title),
+            ));
+            for detail in &prompt.details {
+                lines.push(Line::from(self.paint.span(&self.paint.theme.muted, detail)));
             }
-            _ => Vec::new(),
+            let mut fitted = Vec::new();
+            for line in lines {
+                fitted.extend(screen::fit(&line, width));
+            }
+            fitted
+        } else {
+            match self.questions.first() {
+                Some(q) if picking && !self.reading() => {
+                    let layers = self.layers_with(session.is_running(), !menu.is_empty());
+                    screen::fit(&self.question_head(q, width, layers), width)
+                }
+                _ => Vec::new(),
+            }
         };
         let area = self.screen.area();
         // Only the normal frame determines the transcript's viewport.

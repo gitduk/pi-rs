@@ -257,6 +257,10 @@ impl Core {
             .ok_or("session transcript is unavailable")?;
         let cancel = session.ctx().cancel.child_token();
         let ctx = session.ctx_for(cancel.clone());
+        let checkpoints = pi_store::session::checkpoints::Checkpoints::new(
+            &self.store.session_dir(session.root(), session.id()),
+            session.root().to_path_buf(),
+        );
         session.begin_for(request, cancel);
         let shell = pi_tools::bash::Bash::new(Arc::new(Commands::new(table)));
         self.runtime.spawn(
@@ -264,7 +268,7 @@ impl Core {
                 request,
                 kind: TaskKind::Bash,
             },
-            crate::execution::bash(request, chat, ctx, command, shell),
+            crate::execution::bash(request, chat, ctx, command, shell, checkpoints),
         );
         Ok(())
     }

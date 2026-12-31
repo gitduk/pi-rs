@@ -40,7 +40,7 @@ use tokio::sync::mpsc::UnboundedReceiver;
 use crate::render::Paint;
 use crate::status;
 use crate::tty;
-use pi_core::core::session::{Run, Session};
+use pi_core::core::session::Run;
 use pi_core::core::{self, Core};
 use pi_core::driver::{Drivers, Origin, Said};
 use pi_core::input::commands::Choice;
@@ -94,6 +94,23 @@ fn land_handled(ui: &mut Ui, core: &Core, view: &mut View, rows: Listing) {
     ui.adopt_config(core, view);
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum RewindChoice {
+    Mode(pi_core::core::session::RewindMode),
+    Cancel,
+}
+
+#[derive(Debug, Clone)]
+pub(super) struct RewindPrompt {
+    pub session: u64,
+    pub entry: EntryId,
+    pub title: String,
+    pub details: Vec<String>,
+    pub options: Vec<(String, RewindChoice)>,
+    pub saved_editor: Option<String>,
+    pub saved_marked: std::collections::BTreeSet<usize>,
+}
+
 // What the screen does to the session itself, not the core. Admitted by
 // `admit` (which says whether a run allows them), then carried out here.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -105,6 +122,12 @@ pub(crate) enum Deed {
     External,
     // `/rewind` on the line, what the user said offered under it.
     Rewind,
+    // Execute a confirmed `/rewind` with the chosen file-restore mode.
+    RewindWith {
+        session: u64,
+        entry: EntryId,
+        mode: pi_core::core::session::RewindMode,
+    },
     // Stop the run: from esc, or from the phone's `/stop`.
     Interrupt,
     Background,
@@ -141,7 +164,7 @@ impl Deed {
     // care: the run in flight is writing it.
     fn fate(&self) -> Fate {
         match self {
-            Deed::Rewind => {
+            Deed::Rewind | Deed::RewindWith { .. } => {
                 Fate::Refused("rewinding needs the transcript this run is writing — esc first")
             }
             Deed::Nothing
@@ -864,6 +887,17 @@ impl Tui {
                 }
             }
             Deed::Rewind => self.open_rewind(),
+            Deed::RewindWith {
+                session,
+                entry,
+                mode,
+            } => {
+                if session != self.core.session().token() {
+                    self.ui.flash("session changed — rewind cancelled");
+                } else {
+                    self.finish_rewind(entry, mode, Vec::new());
+                }
+            }
             Deed::External => self.edit_externally().await,
             Deed::ReadCommand(id) => {
                 if let Some(execution) = self.ui.every_command.iter().find(|j| j.id == id)
@@ -1129,7 +1163,11 @@ impl Tui {
             if !self.ui.editor.text().starts_with(REWIND) {
                 self.ui.said.clear();
             } else if self.ui.said.is_empty() {
-                self.ui.said = said_of(self.core.session());
+                let (said, err) = said_of(&self.core);
+                self.ui.said = said;
+                if let Some(err) = err {
+                    self.ui.flash(err);
+                }
             }
             let open = self.ui.background_open.take();
             self.ui.background_open = open.and_then(|o| {
@@ -1340,18 +1378,179 @@ impl Tui {
         Some((next.origin, wake))
     }
 
-    // Cut the transcript at the prompt an Esc took back, and say what is left.
+    // Check whether rewinding to `id` would touch checkpointed files or
+    // warnings: if so, prompt the user before modifying disk or transcript.
     fn rewind_turn(&mut self, id: EntryId) {
-        let (outcome, saved) = self.core.rewind_to(id);
-        self.land_rewound(outcome, saved.err().map(|e| core::not_saved(&e)));
+        match self.core.rewind_preview(id) {
+            Ok(Some(preview)) if preview.plan.needs_prompt() => {
+                self.open_rewind_prompt(preview);
+            }
+            Ok(_) => self.finish_rewind(
+                id,
+                pi_core::core::session::RewindMode::TranscriptOnly,
+                Vec::new(),
+            ),
+            Err(error) => self.finish_rewind(
+                id,
+                pi_core::core::session::RewindMode::TranscriptOnly,
+                vec![format!("checkpoint preview failed: {error:#}")],
+            ),
+        }
+    }
+
+    fn open_rewind_prompt(&mut self, preview: pi_core::core::session::RewindPreview) {
+        use pi_core::core::session::RewindMode;
+        use pi_store::session::checkpoints::FileStatus;
+
+        let plan = &preview.plan;
+        let clean = plan.clean_count();
+        let conflicts = plan.conflict_count();
+        let title = if preview.unsent {
+            "rewind to before this message?".to_string()
+        } else if clean == 0 && conflicts == 0 {
+            "rewind transcript?".to_string()
+        } else {
+            "rewind transcript and files?".to_string()
+        };
+        let mut details = Vec::new();
+        let clean_paths: Vec<&str> = plan
+            .files
+            .iter()
+            .filter(|f| matches!(f.status, FileStatus::Clean))
+            .map(|f| f.display.as_str())
+            .collect();
+        if !clean_paths.is_empty() {
+            details.push(format!("files: {}", preview_list(&clean_paths)));
+        }
+        let conflict_paths: Vec<&str> = plan
+            .files
+            .iter()
+            .filter(|f| matches!(f.status, FileStatus::Conflict { .. }))
+            .map(|f| f.display.as_str())
+            .collect();
+        if !conflict_paths.is_empty() {
+            details.push(format!("conflicts: {}", preview_list(&conflict_paths)));
+        }
+        let unsafe_paths: Vec<&str> = plan
+            .files
+            .iter()
+            .filter(|f| matches!(f.status, FileStatus::Unsafe { .. }))
+            .map(|f| f.display.as_str())
+            .collect();
+        if !unsafe_paths.is_empty() {
+            details.push(format!("unsafe (skipped): {}", preview_list(&unsafe_paths)));
+        }
+        if !plan.untracked.is_empty() {
+            details.push(format!(
+                "{} also ran in those turns — check disk changes",
+                plan.untracked.join(", ")
+            ));
+        }
+        if !plan.skipped.is_empty() {
+            details.push(format!(
+                "{} {} had no snapshot",
+                plan.skipped.len(),
+                if plan.skipped.len() == 1 {
+                    "file"
+                } else {
+                    "files"
+                }
+            ));
+        }
+        if plan.evicted {
+            details.push("older checkpoint snapshots were evicted".into());
+        }
+
+        let file_word = |n: usize| if n == 1 { "file" } else { "files" };
+        let mut options = Vec::new();
+        if conflicts > 0 {
+            if clean > 0 {
+                options.push((
+                    format!(
+                        "Restore {clean} safe {}, skip {conflicts} {}",
+                        file_word(clean),
+                        if conflicts == 1 {
+                            "conflict"
+                        } else {
+                            "conflicts"
+                        }
+                    ),
+                    RewindChoice::Mode(RewindMode::RestoreSafe),
+                ));
+            }
+            options.push((
+                format!(
+                    "Restore all (overwrite {conflicts} {})",
+                    if conflicts == 1 {
+                        "conflict"
+                    } else {
+                        "conflicts"
+                    }
+                ),
+                RewindChoice::Mode(RewindMode::OverwriteConflicts),
+            ));
+        } else if clean > 0 {
+            options.push((
+                format!("Restore transcript and {clean} {}", file_word(clean)),
+                RewindChoice::Mode(RewindMode::RestoreSafe),
+            ));
+        }
+        options.push((
+            "Restore transcript only".into(),
+            RewindChoice::Mode(RewindMode::TranscriptOnly),
+        ));
+        options.push(("Cancel".into(), RewindChoice::Cancel));
+
+        let current_editor = self.ui.editor.text().to_string();
+        let saved_editor = (!current_editor.is_empty() && !current_editor.starts_with("/rewind"))
+            .then_some(current_editor);
+        let saved_marked = std::mem::take(&mut self.ui.list.marked);
+        self.ui.rewind_prompt = Some(RewindPrompt {
+            session: self.core.session().token(),
+            entry: preview.entry,
+            title,
+            details,
+            options,
+            saved_editor,
+            saved_marked,
+        });
+        self.ui.editor.clear();
+        self.ui.list.restart();
+    }
+
+    fn finish_rewind(
+        &mut self,
+        id: EntryId,
+        mode: pi_core::core::session::RewindMode,
+        mut extra_notes: Vec<String>,
+    ) {
+        let (outcome, mut notes, saved) = self.core.rewind_to(id, mode);
+        notes.append(&mut extra_notes);
+        if let Err(e) = saved {
+            notes.push(core::not_saved(&e));
+        }
+        self.land_rewound(outcome, notes);
     }
 
     // A save failure must remain visible beside the rewind confirmation.
-    fn land_rewound(&mut self, outcome: Rewound, unsaved: Option<String>) {
-        let mut notes: Vec<String> = unsaved.into_iter().collect();
+    fn land_rewound(&mut self, outcome: Rewound, mut notes: Vec<String>) {
         // Past a rewind the transcript is truth again: the whole view is
         // rebuilt from it, back to the node the conversation returned to.
+        let tail = || {
+            self.core
+                .session()
+                .session()
+                .and_then(|s| s.last_node())
+                .map(|n| pi_store::text::clip(n.show(), 60))
+                .filter(|t| !t.is_empty())
+                .map(|t| format!(" — the transcript now ends at {t}"))
+                .unwrap_or_default()
+        };
         let said = match outcome {
+            Rewound::Nothing if !notes.is_empty() => {
+                self.notice(input::notice(notes));
+                return;
+            }
             Rewound::Nothing => {
                 notes.push(NOTHING_TO_REWIND.to_string());
                 self.notice(input::notice(notes));
@@ -1368,18 +1567,8 @@ impl Tui {
                 self.notice(input::notice(notes));
                 return;
             }
-            Rewound::Kept => {
-                let at = self
-                    .core
-                    .session()
-                    .session()
-                    .and_then(|s| s.last_node())
-                    .map(|n| pi_store::text::clip(n.show(), 60))
-                    .filter(|t| !t.is_empty())
-                    .map(|t| format!(" — the transcript now ends at {t}"))
-                    .unwrap_or_default();
-                format!("rewound{at}")
-            }
+            Rewound::Kept => format!("rewound{}", tail()),
+            Rewound::Redone => format!("redone{}", tail()),
         };
         self.rebuild_front();
         self.team_view.reset();
@@ -1389,7 +1578,11 @@ impl Tui {
 
     // `/rewind ` on the line, what the user said completing it.
     fn open_rewind(&mut self) {
-        self.ui.said = said_of(self.core.session());
+        let (said, err) = said_of(&self.core);
+        self.ui.said = said;
+        if let Some(err) = err {
+            self.ui.flash(err);
+        }
         if self.ui.said.is_empty() {
             self.ui.flash(NOTHING_TO_REWIND);
             return;
@@ -1436,17 +1629,51 @@ impl Tui {
     }
 }
 
+fn preview_list(items: &[&str]) -> String {
+    if items.len() <= 4 {
+        items.join(", ")
+    } else {
+        format!("{} (+{} more)", items[..4].join(", "), items.len() - 4)
+    }
+}
+
 // What the user said, for `/rewind`: a rewind takes a prompt back, and an
 // answer is a place the conversation carries on from.
-fn said_of(session: &Session) -> Vec<Choice> {
-    session.session().map_or_else(Vec::new, |session| {
-        (session.rewind_nodes().into_iter())
-            .map(|node| Choice {
-                name: node.id().0.to_string(),
-                note: pi_store::text::clip(node.show(), 60),
+fn said_of(core: &Core) -> (Vec<Choice>, Option<String>) {
+    let mut badge_err = None;
+    let mut choices: Vec<Choice> = core.session().session().map_or_else(Vec::new, |session| {
+        let nodes = session.rewind_nodes();
+        let ids: Vec<u64> = nodes.iter().map(|node| node.id().0).collect();
+        let badges = match core.rewind_badges(&ids) {
+            Ok(badges) => badges,
+            Err(error) => {
+                badge_err = Some(format!("checkpoint status unavailable: {error:#}"));
+                Default::default()
+            }
+        };
+        nodes
+            .into_iter()
+            .map(|node| {
+                let id = node.id().0;
+                let mut note = pi_store::text::clip(node.show(), 52);
+                if let Some(badge) = badges.get(&id).and_then(|b| b.label()) {
+                    note = format!("{note}{}{badge}", pi_store::icons::PART_SEP);
+                }
+                Choice {
+                    name: id.to_string(),
+                    note,
+                }
             })
             .collect()
-    })
+    });
+    if core.has_redo() {
+        // `Values::Said` reverses the slice, so appending puts `redo` first.
+        choices.push(Choice {
+            name: "redo".into(),
+            note: "undo the last rewind".into(),
+        });
+    }
+    (choices, badge_err)
 }
 
 #[cfg(test)]

@@ -1,5 +1,6 @@
 //! Independent session files and per-session artifacts.
 
+pub mod checkpoints;
 mod file;
 mod moving;
 

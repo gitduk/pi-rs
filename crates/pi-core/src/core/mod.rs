@@ -549,12 +549,34 @@ impl Core {
     }
 
     fn rewind_step(&mut self, id: &str) -> Step {
+        if let Some(policy) = match id {
+            "redo" => Some(pi_store::session::checkpoints::RestorePolicy::SafeOnly),
+            "redo overwrite" => {
+                Some(pi_store::session::checkpoints::RestorePolicy::OverwriteConflicts)
+            }
+            _ => None,
+        } {
+            let (rewound, mut notes, saved) = self.rewind_redo(policy);
+            if let Err(e) = saved {
+                notes.push(not_saved(&e));
+            }
+            return Step::Rewound(rewound, notes);
+        }
         match id.parse() {
             Ok(id) => {
-                let (rewound, saved) = self.rewind_to(agent::session::EntryId(id));
-                Step::Rewound(rewound, saved.err().map(|e| not_saved(&e)))
+                // Non-interactive fallback: when called directly without a UI
+                // confirmation prompt, rewind transcript only so disk files are
+                // never overwritten without explicit user selection.
+                let (rewound, mut notes, saved) = self.rewind_to(
+                    agent::session::EntryId(id),
+                    crate::core::session::RewindMode::TranscriptOnly,
+                );
+                if let Err(e) = saved {
+                    notes.push(not_saved(&e));
+                }
+                Step::Rewound(rewound, notes)
             }
-            Err(_) => Step::Notice("/rewind takes the id of something you said".into()),
+            Err(_) => Step::Notice("/rewind takes the id of something you said, or `redo`".into()),
         }
     }
 

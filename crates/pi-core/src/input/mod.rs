@@ -387,8 +387,8 @@ fn rest(line: &str) -> String {
         .map_or(String::new(), |(_, r)| r.trim().to_string())
 }
 
-/// What a rewind did. Which one it is says whether the entry was unsent or
-/// kept, rather than leaving that to be read off whether a string was there.
+/// What a rewind did. Which one it is says whether the entry was unsent,
+/// kept, or restored from a redo snapshot.
 #[derive(Debug)]
 pub enum Rewound {
     // The id named nothing the transcript still holds.
@@ -397,6 +397,8 @@ pub enum Rewound {
     Kept,
     // The entry went too, and its text belongs back in the editor.
     Unsent(String),
+    // The last rewind was undone and its entries returned.
+    Redone,
 }
 
 #[derive(Debug)]
@@ -444,9 +446,9 @@ pub enum Step {
     // The session in front now works in another directory, the transcript kept:
     // whatever the surface keys on its root follows; with a notice.
     Moved(String),
-    // The transcript went back: the surface rebuilds its view from it. With
-    // a notice when it could not be written.
-    Rewound(Rewound, Option<String>),
+    // The transcript went back or redid: the surface rebuilds its view from it.
+    // Carries checkpoint/file notices and any archive error.
+    Rewound(Rewound, Vec<String>),
     // Dispatch a human `/tell` off the UI loop.
     Tell(crate::core::tell::TellPlan),
     // Route a `@mention` or `/tell` across local team sessions and/or external peers.

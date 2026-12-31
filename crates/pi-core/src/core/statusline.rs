@@ -40,6 +40,10 @@ impl Tool for Statusline {
         Tier::Write
     }
 
+    fn tracks_writes(&self) -> bool {
+        true
+    }
+
     fn schema(&self) -> Value {
         json!({ "type": "object", "properties": {
             "layout": {

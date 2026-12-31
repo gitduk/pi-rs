@@ -272,29 +272,43 @@ impl Team {
     }
 
     /// Withdraw user posts identified by `team:<id>:<seq>` rewind tags.
-    /// Returns true when any entry was removed from the timeline.
+    /// Returns the removed entries so redo can restore them.
     pub(in crate::core) fn withdraw<'a>(
         &mut self,
         sources: impl Iterator<Item = &'a String>,
-    ) -> bool {
+    ) -> Vec<Arc<TeamEntry>> {
         let prefix = format!("team:{}:", self.roster.id());
         let seqs: HashSet<u64> = sources
             .filter_map(|s| s.strip_prefix(&prefix)?.parse().ok())
             .collect();
         if seqs.is_empty() {
-            return false;
+            return Vec::new();
         }
         self.feed.mark_withdrawn(&seqs);
-        self.remove_withdrawn_entries()
+        self.take_withdrawn_entries()
     }
 
-    fn remove_withdrawn_entries(&mut self) -> bool {
-        if !self.feed.remove_withdrawn() {
+    /// Restore previously withdrawn entries back into the timeline in seq order.
+    pub(in crate::core) fn restore_withdrawn(&mut self, entries: Vec<Arc<TeamEntry>>) -> bool {
+        if !self.feed.restore_entries(entries) {
             return false;
         }
         self.bump_generation();
         self.schedule.invalidate();
         true
+    }
+
+    fn take_withdrawn_entries(&mut self) -> Vec<Arc<TeamEntry>> {
+        let removed = self.feed.take_withdrawn();
+        if !removed.is_empty() {
+            self.bump_generation();
+            self.schedule.invalidate();
+        }
+        removed
+    }
+
+    fn remove_withdrawn_entries(&mut self) -> bool {
+        !self.take_withdrawn_entries().is_empty()
     }
 
     #[cfg(test)]

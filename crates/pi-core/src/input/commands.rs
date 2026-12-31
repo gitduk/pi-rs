@@ -98,8 +98,8 @@ pub(crate) const BUILTIN: &[Command] = &[
     ),
     Command::builtin(
         "/rewind",
-        Args::required("said", Values::Said),
-        "go back to something you said",
+        Args::required("said|redo", Values::Said),
+        "go back to something you said (with file checkpoints), or redo the last rewind",
         |_, rest| Intent::Builtin(Builtin::Rewind(rest)),
     ),
     Command::builtin(

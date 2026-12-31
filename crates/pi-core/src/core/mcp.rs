@@ -244,6 +244,9 @@ impl tool::Tool for OwnedTool {
     fn tier(&self) -> tool::Tier {
         self.tool.tier()
     }
+    fn tracks_writes(&self) -> bool {
+        self.tool.tracks_writes()
+    }
     fn model_request(
         &self,
         args: &serde_json::Value,

@@ -150,6 +150,36 @@ pub(crate) async fn atomic_write(path: &Path, content: &[u8]) -> std::io::Result
     Ok(())
 }
 
+pub(crate) fn file_mode(path: &Path) -> Option<u32> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::symlink_metadata(path)
+            .ok()
+            .filter(|m| m.file_type().is_file())
+            .map(|m| m.permissions().mode() & 0o7777)
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = path;
+        None
+    }
+}
+
+fn missing_ancestors(path: &Path) -> Vec<PathBuf> {
+    let mut missing = Vec::new();
+    let mut dir = path.parent();
+    while let Some(current) = dir {
+        if current.as_os_str().is_empty() || current.exists() {
+            break;
+        }
+        missing.push(current.to_path_buf());
+        dir = current.parent();
+    }
+    missing.reverse();
+    missing
+}
+
 impl Write {
     pub const NAME: &'static str = "write";
 }
@@ -184,6 +214,10 @@ impl Tool for Write {
         Tier::Write
     }
 
+    fn tracks_writes(&self) -> bool {
+        true
+    }
+
     async fn execute(&self, args: Value, ctx: &Ctx) -> Result<ToolOutput, ToolError> {
         let args: Args = tool::parse_args(args)?;
         let path = ctx.workspace.resolve(&args.path, self.tier())?;
@@ -192,20 +226,37 @@ impl Tool for Write {
 
         let content = clean(&args.content, &rel);
 
-        let existed = tokio::fs::symlink_metadata(&path).await.is_ok();
-        let meta = tokio::fs::metadata(&path).await.ok();
+        let sym_result = tokio::fs::symlink_metadata(&path).await;
+        let existed = sym_result.is_ok();
+        let stat_err = match &sym_result {
+            Ok(_) => None,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+            Err(e) => Some(e.to_string()),
+        };
+        let is_regular = sym_result.as_ref().is_ok_and(|m| m.file_type().is_file());
+        let meta = if is_regular {
+            sym_result.as_ref().ok().cloned()
+        } else {
+            tokio::fs::metadata(&path).await.ok()
+        };
         if meta.as_ref().is_some_and(|m| m.is_dir()) {
             return Err(ToolError::Invalid(format!("{rel} is a directory")));
         }
-        // Only an overwrite is gated: a new file that fails to parse is just a
-        // stub with nothing to lose, but an overwrite that fails is usually content that ran short.
-        // Above the read limit the old text is not loaded to be compared: a
-        // file too big to read is one whose parse check would cost its size.
-        let fits = meta.as_ref().is_some_and(|m| m.len() <= MAX_BYTES);
-        let was = if fits {
-            tokio::fs::read(&path).await.ok()
+        // Only an overwrite of a regular file is gated: a new file that fails
+        // to parse is a stub with nothing to lose, and FIFOs/sockets must not
+        // block inside `read`. Above the read limit the old text is not loaded.
+        let (was, read_err, too_large) = if is_regular {
+            let len = meta.as_ref().map_or(0, std::fs::Metadata::len);
+            if len <= MAX_BYTES {
+                match tokio::fs::read(&path).await {
+                    Ok(bytes) => (Some(bytes), None, None),
+                    Err(e) => (None, Some(e.to_string()), None),
+                }
+            } else {
+                (None, None, Some(len))
+            }
         } else {
-            None
+            (None, None, None)
         };
         if let Some(old) = was.as_deref().and_then(|b| std::str::from_utf8(b).ok())
             && let Some((row, text)) = crate::parses::broke(&rel, Some(old), &content)
@@ -216,6 +267,40 @@ impl Tool for Write {
                  this — check that the end of what you sent is the end of the \
                  file. Nothing was written."
             )));
+        }
+        let created_dirs = if !existed && stat_err.is_none() {
+            missing_ancestors(&path)
+        } else {
+            Vec::new()
+        };
+        let mut checkpoint_notes = Vec::new();
+        if let Some(why) = stat_err {
+            checkpoint_notes.push(format!("stat failed before write: {why}"));
+        } else {
+            let state = if !existed {
+                tool::BeforeWrite::Absent {
+                    created_dirs: &created_dirs,
+                }
+            } else if !is_regular {
+                tool::BeforeWrite::NotRegular
+            } else if let Some(bytes) = was.as_deref() {
+                tool::BeforeWrite::Bytes {
+                    bytes,
+                    mode: file_mode(&path),
+                }
+            } else if let Some(len) = too_large {
+                tool::BeforeWrite::TooLarge { len }
+            } else if let Some(why) = read_err {
+                checkpoint_notes.push(format!("read failed before write: {why}"));
+                tool::BeforeWrite::NotRegular
+            } else {
+                tool::BeforeWrite::NotRegular
+            };
+            if checkpoint_notes.is_empty()
+                && let Err(why) = ctx.before_write(&path, state)
+            {
+                checkpoint_notes.push(why);
+            }
         }
         if let Some(parent) = path.parent() {
             tokio::fs::create_dir_all(parent).await?;
@@ -240,6 +325,9 @@ impl Tool for Write {
                 note = " · made executable";
             }
         }
+        if let Err(why) = ctx.after_write(&path, content.as_bytes(), file_mode(&path)) {
+            checkpoint_notes.push(why);
+        }
 
         let lines = content.lines().count();
         let unit = if lines == 1 { "line" } else { "lines" };
@@ -255,11 +343,19 @@ impl Tool for Write {
             usize::MAX,
         );
         screen.insert_str(screen.find('\n').unwrap_or(screen.len()), note);
-        Ok(ToolOutput::text(format!(
+        let mut summary = format!(
             "{} wrote {lines} {unit}, {} bytes{note}",
             crate::rows::header(&rel),
             content.len()
-        ))
-        .with_screen(screen))
+        );
+        let warned = !checkpoint_notes.is_empty();
+        for why in checkpoint_notes {
+            let line = format!("\ncheckpoint unavailable: {why}");
+            summary.push_str(&line);
+            screen.push_str(&line);
+        }
+        let mut out = ToolOutput::text(summary).with_screen(screen);
+        out.warned = warned;
+        Ok(out)
     }
 }

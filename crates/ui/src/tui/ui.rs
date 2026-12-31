@@ -58,6 +58,8 @@ pub(super) struct Ui {
     pub(super) questions: Vec<Question>,
     // What the front session's user said, by entry id, for `/rewind`.
     pub(super) said: Vec<Choice>,
+    // Local confirmation prompt shown before `/rewind` modifies or skips files.
+    pub(super) rewind_prompt: Option<super::RewindPrompt>,
     // The line just submitted, carried to its answer: echoed only once the
     // answer is known to land under it. The recall list hears of it too.
     pub(super) submitted: Option<String>,
@@ -270,6 +272,7 @@ impl Ui {
         self.list.seeded = None;
         self.list.restart();
         self.said.clear();
+        self.rewind_prompt = None;
     }
 
     pub(super) fn new(
@@ -306,6 +309,7 @@ impl Ui {
             list: List::default(),
             questions: Vec::new(),
             said: Vec::new(),
+            rewind_prompt: None,
             read: None,
             search: None,
             last_press: None,
