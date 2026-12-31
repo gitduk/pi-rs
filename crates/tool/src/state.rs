@@ -26,13 +26,31 @@ pub fn write_private(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
         options.mode(0o600);
     }
     let mut file = options.open(&tmp)?;
-    let written = std::io::Write::write_all(&mut file, bytes);
+    let written = std::io::Write::write_all(&mut file, bytes).and_then(|()| file.sync_all());
     drop(file);
-    let replaced = written.and_then(|()| std::fs::rename(&tmp, path));
+    let replaced = written.and_then(|()| {
+        std::fs::rename(&tmp, path)?;
+        sync_parent(path)
+    });
     if replaced.is_err() {
         let _ = std::fs::remove_file(&tmp);
     }
     replaced
+}
+
+/// Sync the directory containing `path` so a rename or removal is durable.
+pub fn sync_parent(path: &Path) -> std::io::Result<()> {
+    #[cfg(unix)]
+    {
+        let dir = path
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or_else(|| Path::new("."));
+        std::fs::File::open(dir)?.sync_all()?;
+    }
+    #[cfg(not(unix))]
+    let _ = path;
+    Ok(())
 }
 
 /// An id as a file or directory name, with everything that could leave the

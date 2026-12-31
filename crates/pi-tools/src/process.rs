@@ -73,7 +73,7 @@ pub(crate) fn launch(
 
     let mut child = spawn(&mut cmd)?;
     let group = child.id();
-    let guard = group.map(Group);
+    let guard = group.map(Group::new);
 
     if let Some(input) = stdin {
         let mut pipe = child.stdin.take().expect("stdin is piped");
@@ -102,7 +102,7 @@ pub(crate) async fn settle(launched: Launched, ends: Ends) -> Result<Exited, Too
         mut child,
         group,
         mut streams,
-        guard: _guard,
+        mut guard,
     } = launched;
     let deadline = ends.deadline.map(|d| d.min(MAX_RUN));
     let expires = deadline.map(|d| tokio::time::Instant::now() + d);
@@ -131,28 +131,41 @@ pub(crate) async fn settle(launched: Launched, ends: Ends) -> Result<Exited, Too
         status = child.wait() => status?,
         () = ends.stop.cancelled() => {
             put_down(&mut child, group).await;
+            Group::disarm(&mut guard);
             return Err(ToolError::Cancelled);
         }
         () = &mut over => {
             put_down(&mut child, group).await;
+            Group::disarm(&mut guard);
             return Err(timed_out(streams.printed().await));
         }
     };
+    enum PostExit {
+        Done(Result<(Captured, Captured), ToolError>),
+        Cancelled,
+        TimedOut,
+    }
     let ended = {
-        let both = streams.checked(group);
+        let both = streams.checked(group, &mut guard);
         tokio::pin!(both);
         tokio::select! {
-            both = &mut both => Some(both?),
-            () = ends.stop.cancelled() => {
-                reap(group).await;
-                return Err(ToolError::Cancelled);
-            }
-            () = &mut over => None,
+            both = &mut both => PostExit::Done(both),
+            () = ends.stop.cancelled() => PostExit::Cancelled,
+            () = &mut over => PostExit::TimedOut,
         }
     };
-    let Some((stdout, stderr)) = ended else {
-        reap(group).await;
-        return Err(timed_out(streams.printed().await));
+    let (stdout, stderr) = match ended {
+        PostExit::Done(both) => both?,
+        PostExit::Cancelled => {
+            reap(group).await;
+            Group::disarm(&mut guard);
+            return Err(ToolError::Cancelled);
+        }
+        PostExit::TimedOut => {
+            reap(group).await;
+            Group::disarm(&mut guard);
+            return Err(timed_out(streams.printed().await));
+        }
     };
     Ok(Exited {
         status,
@@ -244,8 +257,10 @@ async fn take_down(group: Option<u32>) {
     let Some(pid) = alive(group) else {
         return;
     };
+    // SAFETY: `pid` is a validated (> 1) process group id created for this command.
     unsafe { libc::killpg(pid, libc::SIGTERM) };
     tokio::time::sleep(GRACE).await;
+    // SAFETY: same process group; a group that already exited returns ESRCH.
     unsafe { libc::killpg(pid, libc::SIGKILL) };
 }
 
@@ -261,7 +276,7 @@ async fn emptied(group: Option<u32>) {
         return;
     };
     let until = tokio::time::Instant::now() + GONE;
-    // Signal 0 asks after the group without touching it: ESRCH is nothing left.
+    // SAFETY: signal 0 asks after the group without touching it: ESRCH is nothing left.
     while unsafe { libc::killpg(pid, 0) } == 0 {
         if tokio::time::Instant::now() >= until {
             tracing::warn!(target: "pi::bash", group = pid, "still there after the kill");
@@ -272,10 +287,12 @@ async fn emptied(group: Option<u32>) {
 }
 
 // A freshly spawned pid can never equal our own group's id, and this rejects
-// 0 — `killpg(0, …)` would signal the agent itself.
+// 0 and negative values — `killpg(0, …)` would signal the agent itself.
 #[cfg(unix)]
 fn alive(group: Option<u32>) -> Option<libc::pid_t> {
-    group.filter(|p| *p > 1).map(|p| p as libc::pid_t)
+    group
+        .and_then(|p| libc::pid_t::try_from(p).ok())
+        .filter(|p| *p > 1)
 }
 
 // Windows has no process group to signal: the direct child still dies with
@@ -309,16 +326,43 @@ pub(crate) async fn put_down(child: &mut tokio::process::Child, group: Option<u3
 const LINGER: Duration = Duration::from_secs(2);
 
 /// A command's process group, killed when the execution goes: stopped, removed with
-/// its checkout, or pi gone.
-#[cfg_attr(not(unix), allow(dead_code))]
-pub(crate) struct Group(pub(crate) u32);
+/// its checkout, or pi gone. Disarmed once reaped or confirmed empty so a reused
+/// PID is never signalled on drop.
+pub(crate) struct Group(#[cfg_attr(not(unix), allow(dead_code))] Option<u32>);
+
+impl Group {
+    pub(crate) fn new(pid: u32) -> Self {
+        Self(Some(pid))
+    }
+
+    pub(crate) fn disarm(guard: &mut Option<Self>) {
+        if let Some(group) = guard.as_mut() {
+            group.0 = None;
+        }
+    }
+
+    pub(crate) fn disarm_if_gone(guard: &mut Option<Self>) {
+        #[cfg(unix)]
+        if let Some(group) = guard.as_mut() {
+            match alive(group.0) {
+                // SAFETY: signal 0 only checks whether the group still exists.
+                Some(pid) if unsafe { libc::killpg(pid, 0) } != 0 => group.0 = None,
+                None => group.0 = None,
+                Some(_) => {}
+            }
+        }
+        #[cfg(not(unix))]
+        Self::disarm(guard);
+    }
+}
 
 impl Drop for Group {
     fn drop(&mut self) {
         #[cfg(unix)]
-        if self.0 > 1 {
-            // SAFETY: a signal to a group this execution made; a gone one is ESRCH.
-            unsafe { libc::killpg(self.0 as libc::pid_t, libc::SIGKILL) };
+        if let Some(pid) = alive(self.0) {
+            // SAFETY: a signal to a group this execution made and has not disarmed;
+            // a gone one is ESRCH.
+            unsafe { libc::killpg(pid, libc::SIGKILL) };
         }
     }
 }
@@ -479,13 +523,21 @@ impl Streams {
 
     /// Both captures, reclaiming descendants still holding the pipes past the
     /// exit grace period.
-    pub(crate) async fn after_exit(&mut self, group: Option<u32>) -> (Captured, Captured) {
+    pub(crate) async fn after_exit(
+        &mut self,
+        group: Option<u32>,
+        guard: &mut Option<Group>,
+    ) -> (Captured, Captured) {
         let both = self.captured();
         tokio::pin!(both);
         tokio::select! {
-            both = &mut both => both,
+            both = &mut both => {
+                Group::disarm_if_gone(guard);
+                both
+            }
             () = tokio::time::sleep(LINGER) => {
                 reap(group).await;
+                Group::disarm(guard);
                 both.await
             }
         }
@@ -506,8 +558,9 @@ impl Streams {
     pub(crate) async fn checked(
         &mut self,
         group: Option<u32>,
+        guard: &mut Option<Group>,
     ) -> Result<(Captured, Captured), ToolError> {
-        let both = self.after_exit(group).await;
+        let both = self.after_exit(group, guard).await;
         match self
             .failure
             .lock()

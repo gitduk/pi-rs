@@ -816,6 +816,12 @@ impl Tui {
             );
         }
         pi_core::core::saves::flush().await;
+        for session in self.core.sessions.all() {
+            if let Some(why) = session.unsaved() {
+                self.ui.screen.leave();
+                eprintln!("not saved ({}): {why}", session.id());
+            }
+        }
         if let Some(why) = self.core.team.unsaved() {
             self.ui.screen.leave();
             eprintln!("not saved: {why}");

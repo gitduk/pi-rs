@@ -253,7 +253,6 @@ impl Tui {
         ui.set_vim(&core.config().vim);
         ui.show_thinking = pi_store::state::show_thinking();
         ui.persist_thinking = true;
-        core.store.drop_stale_history();
         // Every session, not just the front: a restart carries them all over.
         let mut views = Views::new();
         for session in core.sessions.all() {

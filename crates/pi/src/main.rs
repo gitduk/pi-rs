@@ -268,7 +268,6 @@ async fn start(args: Arc<Args>, interactive: bool) -> Result<Start> {
     // Only the terminal answers its own words; a one-shot run has none.
     let words: &'static [_] = if interactive { tui::WORDS } else { &[] };
     let mcp = core::mcp::Live::default();
-    mcp.sync(&config, workspace.root());
     let mut resolved = resolve(
         &pinned,
         &workspace,
@@ -279,7 +278,9 @@ async fn start(args: Arc<Args>, interactive: bool) -> Result<Start> {
         &mcp,
         role.as_deref(),
     )?;
-    let workspace = workspace.with_fenced(!matches!(resolved.ceiling, tool::Tier::Exec));
+    let allow_exec = matches!(resolved.ceiling, tool::Tier::Exec);
+    mcp.sync_if(&config, workspace.root(), allow_exec);
+    let workspace = workspace.with_fenced(!allow_exec);
     resolved.notes.extend(replaced.clone());
     pi_core::core::warm_rtk();
     if interactive {

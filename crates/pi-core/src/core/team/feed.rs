@@ -297,31 +297,49 @@ impl Feed {
             .any(|entry| readable(entry, session_id))
     }
 
-    pub(super) fn load(path: &Path) -> Result<Self, String> {
+    pub(super) fn load(path: &Path) -> Result<(Self, Option<String>), String> {
         let file = match std::fs::File::open(path) {
             Ok(file) => file,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Self::default()),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                return Ok((Self::default(), None));
+            }
             Err(e) => return Err(format!("{}: {e}", path.display())),
         };
         let mut reader = std::io::BufReader::new(file);
-        let mut line = String::new();
+        let mut line = Vec::new();
         let mut entries = VecDeque::new();
         let mut previous = 0u64;
         let mut line_no = 0usize;
+        let mut offset = 0u64;
+        let mut recovered = None;
         loop {
             line.clear();
             let read = reader
-                .read_line(&mut line)
+                .read_until(b'\n', &mut line)
                 .map_err(|e| format!("{}: {e}", path.display()))?;
             if read == 0 {
                 break;
             }
             line_no += 1;
-            if line.trim().is_empty() {
+            let terminated = line.ends_with(b"\n");
+            let trimmed = line.trim_ascii();
+            if trimmed.is_empty() {
+                offset += read as u64;
                 continue;
             }
-            let entry: TeamEntry = serde_json::from_str(&line)
-                .map_err(|e| format!("{}:{line_no}: {e}", path.display()))?;
+            let entry: TeamEntry = match serde_json::from_slice(trimmed) {
+                Ok(entry) => entry,
+                Err(_) if !terminated => {
+                    let note = format!(
+                        "{}:{line_no}: ignored incomplete trailing team feed line at byte {offset}",
+                        path.display()
+                    );
+                    tracing::warn!(target: "pi::team", path = %path.display(), line = line_no, offset, "ignoring incomplete trailing team feed line");
+                    recovered = Some(note);
+                    break;
+                }
+                Err(e) => return Err(format!("{}:{line_no}: {e}", path.display())),
+            };
             if entry.seq <= previous || entry.seq >= u64::MAX - 1 {
                 return Err(format!(
                     "{}:{line_no}: invalid team message order",
@@ -329,21 +347,27 @@ impl Feed {
                 ));
             }
             previous = entry.seq;
+            offset += read as u64;
             // Check the entire log, retaining only the current history window.
             if entries.len() == TEAM_HISTORY_CAP {
                 entries.pop_front();
             }
             entries.push_back(Arc::new(entry));
         }
-        Ok(Self {
-            entries: Arc::new(entries.into()),
-        })
+        Ok((
+            Self {
+                entries: Arc::new(entries.into()),
+            },
+            recovered,
+        ))
     }
 
     pub(super) fn append(path: &Path, entries: &[Arc<TeamEntry>]) -> std::io::Result<()> {
-        let bytes = prepare_write(path, entries)?;
+        use std::io::{Seek, SeekFrom};
+
+        let mut bytes = prepare_write(path, entries)?;
         let mut options = std::fs::OpenOptions::new();
-        options.create(true).append(true);
+        options.read(true).write(true).create(true);
         #[cfg(unix)]
         {
             use std::os::unix::fs::OpenOptionsExt;
@@ -351,9 +375,15 @@ impl Feed {
         }
         let mut file = options.open(path)?;
         let prev_len = file.metadata()?.len();
-        if let Err(err) = file.write_all(&bytes) {
-            let _ = file.set_len(prev_len);
+        let write_at = prepare_tail(&mut file, path, prev_len, &mut bytes)?;
+        file.seek(SeekFrom::Start(write_at))?;
+        let wrote = file.write_all(&bytes).and_then(|()| file.sync_all());
+        if let Err(err) = wrote {
+            let _ = file.set_len(write_at);
             return Err(err);
+        }
+        if prev_len == 0 {
+            tool::state::sync_parent(path)?;
         }
         Ok(())
     }
@@ -361,6 +391,112 @@ impl Feed {
     pub(super) fn compact(path: &Path, entries: &[Arc<TeamEntry>]) -> std::io::Result<()> {
         tool::state::write_private(path, &prepare_write(path, entries)?)
     }
+}
+
+// Inspect the final line when it lacks a terminating newline so a crashed
+// append is truncated cleanly without dropping valid, ordered data.
+fn prepare_tail(
+    file: &mut std::fs::File,
+    path: &Path,
+    prev_len: u64,
+    bytes: &mut Vec<u8>,
+) -> std::io::Result<u64> {
+    use std::io::{Read, Seek, SeekFrom};
+
+    const MAX_TAIL_BYTES: u64 = 1 << 20;
+
+    if prev_len == 0 {
+        return Ok(0);
+    }
+    file.seek(SeekFrom::End(-1))?;
+    let mut last = [0u8; 1];
+    file.read_exact(&mut last)?;
+    if last[0] == b'\n' {
+        return Ok(prev_len);
+    }
+    let tail_start = scan_line_start(file, prev_len)?;
+    let tail_len = prev_len - tail_start;
+    if tail_len > MAX_TAIL_BYTES {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            format!(
+                "{}: unterminated trailing line exceeds {MAX_TAIL_BYTES} bytes",
+                path.display()
+            ),
+        ));
+    }
+    let mut tail = vec![0u8; tail_len as usize];
+    file.seek(SeekFrom::Start(tail_start))?;
+    file.read_exact(&mut tail)?;
+    let trimmed = tail.trim_ascii();
+    let valid = if trimmed.is_empty() {
+        false
+    } else if let Ok(entry) = serde_json::from_slice::<TeamEntry>(trimmed) {
+        let prev_seq = previous_seq(file, tail_start, MAX_TAIL_BYTES)?;
+        entry.seq > prev_seq && entry.seq < u64::MAX - 1
+    } else {
+        false
+    };
+    if !valid {
+        tracing::warn!(
+            target: "pi::team",
+            path = %path.display(),
+            from = tail_start,
+            to = prev_len,
+            "truncating incomplete trailing team feed line"
+        );
+        file.set_len(tail_start)?;
+        return Ok(tail_start);
+    }
+    bytes.insert(0, b'\n');
+    Ok(prev_len)
+}
+
+fn scan_line_start(file: &mut std::fs::File, end: u64) -> std::io::Result<u64> {
+    use std::io::{Read, Seek, SeekFrom};
+
+    let mut pos = end;
+    let mut buf = [0u8; 4096];
+    while pos > 0 {
+        let take = pos.min(buf.len() as u64) as usize;
+        pos -= take as u64;
+        file.seek(SeekFrom::Start(pos))?;
+        file.read_exact(&mut buf[..take])?;
+        if let Some(rel) = buf[..take].iter().rposition(|&b| b == b'\n') {
+            return Ok(pos + rel as u64 + 1);
+        }
+    }
+    Ok(0)
+}
+
+fn previous_seq(file: &mut std::fs::File, line_start: u64, max_len: u64) -> std::io::Result<u64> {
+    use std::io::{Read, Seek, SeekFrom};
+
+    let mut end = line_start;
+    while end > 0 {
+        let prev_end = end - 1;
+        let start = scan_line_start(file, prev_end)?;
+        let len = prev_end - start;
+        if len > max_len {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                format!("previous team feed line exceeds {max_len} bytes"),
+            ));
+        }
+        if len > 0 {
+            let mut buf = vec![0u8; len as usize];
+            file.seek(SeekFrom::Start(start))?;
+            file.read_exact(&mut buf)?;
+            let trimmed = buf.trim_ascii();
+            if !trimmed.is_empty() {
+                return serde_json::from_slice::<TeamEntry>(trimmed)
+                    .map(|e| e.seq)
+                    .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e));
+            }
+        }
+        end = start;
+    }
+    Ok(0)
 }
 
 fn prepare_write(path: &Path, entries: &[Arc<TeamEntry>]) -> std::io::Result<Vec<u8>> {

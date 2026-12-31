@@ -38,11 +38,12 @@ impl Environment {
         config: Config,
         settings: Option<Settings>,
         root: &std::path::Path,
+        allow_mcp: bool,
     ) {
         if let Some(settings) = settings {
             self.settings = settings;
         }
-        self.mcp.sync(&config, root);
+        self.mcp.sync_if(&config, root, allow_mcp);
         self.config = Arc::new(config);
         self.refused = None;
     }

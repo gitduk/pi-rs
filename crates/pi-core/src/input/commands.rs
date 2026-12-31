@@ -215,6 +215,26 @@ pub(crate) const BUILTIN: &[Command] = &[
         |_, rest| Intent::Builtin(Builtin::Mcp(rest)),
     ),
     Command::builtin(
+        "/trust",
+        Args::Subcommands {
+            commands: &[
+                Subcommand {
+                    word: "allow",
+                    help: "trust this project's current reaching settings and tools",
+                    args: Args::None,
+                },
+                Subcommand {
+                    word: "revoke",
+                    help: "remove saved trust for this project",
+                    args: Args::None,
+                },
+            ],
+            fallback: None,
+        },
+        "inspect, allow, or revoke trust for project settings and tool scripts",
+        |_, rest| Intent::Builtin(Builtin::Trust(rest)),
+    ),
+    Command::builtin(
         "/status",
         Args::None,
         "runtime configuration, spending, diagnostics and session paths",

@@ -13,6 +13,9 @@ use tool::{Ctx, Tier, Tool, ToolError, ToolOutput, output, spill};
 
 const DEFAULT_LIMIT: usize = 200;
 const PER_FILE_LIMIT: usize = 50;
+// Cap total full-file text retained for `ctx.note_view` so broad matches over
+// large files cannot exceed memory bounds.
+const VIEW_BUDGET: usize = 32 << 20;
 const BUDGET_NOTE: &str = "the search reached its size limit. Narrow the pattern";
 
 /// One search target or several: a directory is walked, a file is searched alone.
@@ -54,7 +57,7 @@ struct Args {
 
 struct Hit {
     path: String,
-    text: String,
+    text: Option<String>,
     lines: Vec<(u64, String)>,
     truncated: bool,
 }
@@ -120,8 +123,11 @@ impl Tool for Grep {
         let set = globs(&args.glob)?;
         let skip = excludes(&args.exclude)?;
         let limit = args.limit.unwrap_or(DEFAULT_LIMIT).max(1);
+        let files_only = args.files_only;
         let ws = ctx.workspace.clone();
+        let cancel = ctx.cancel.clone();
         let budget = output::Budget::new();
+        let view_bytes = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
 
         let matcher = RegexMatcherBuilder::new()
             .case_insensitive(args.insensitive)
@@ -131,18 +137,23 @@ impl Tool for Grep {
 
         // Reading and searching are blocking; the parallel walker needs its own
         // threads either way, so the whole sweep goes off the async runtime.
-        let (mut hits, skipped, clipped) = tokio::task::spawn_blocking(move || {
+        let (mut hits, skipped, clipped, cancelled) = tokio::task::spawn_blocking(move || {
             let (tx, rx) = std::sync::mpsc::channel::<Result<Hit, PathBuf>>();
             for root in &roots {
+                if cancel.is_cancelled() {
+                    break;
+                }
                 walker(&ws, root, skip.clone()).build_parallel().run(|| {
                     let tx = tx.clone();
                     let matcher = matcher.clone();
                     let set = set.clone();
                     let ws = ws.clone();
+                    let cancel = cancel.clone();
                     let budget = budget.clone();
+                    let view_bytes = view_bytes.clone();
                     Box::new(move |entry| {
-                        // Quit rather than search files the budget would throw away.
-                        if budget.spent() {
+                        // Quit rather than search files the budget or cancellation would throw away.
+                        if cancel.is_cancelled() || budget.spent() {
                             return ignore::WalkState::Quit;
                         }
                         let Ok(entry) = entry else {
@@ -179,6 +190,9 @@ impl Tool for Grep {
                             &matcher,
                             text.as_bytes(),
                             UTF8(|n, line| {
+                                if cancel.is_cancelled() {
+                                    return Ok(false);
+                                }
                                 if lines.len() >= PER_FILE_LIMIT {
                                     truncated = true;
                                     return Ok(false);
@@ -195,12 +209,34 @@ impl Tool for Grep {
                             }),
                         );
 
-                        if !lines.is_empty() {
+                        if !lines.is_empty() && !cancel.is_cancelled() {
                             // The view is the same bytes that were searched,
                             // so an edit anchored on it cannot be racing this read.
+                            // Skip keeping full text for `files_only` or past `VIEW_BUDGET`.
+                            let keep_text = !files_only && {
+                                use std::sync::atomic::Ordering;
+                                let len = text.len();
+                                let mut used = view_bytes.load(Ordering::Relaxed);
+                                loop {
+                                    let Some(next) =
+                                        used.checked_add(len).filter(|&n| n <= VIEW_BUDGET)
+                                    else {
+                                        break false;
+                                    };
+                                    match view_bytes.compare_exchange_weak(
+                                        used,
+                                        next,
+                                        Ordering::Relaxed,
+                                        Ordering::Relaxed,
+                                    ) {
+                                        Ok(_) => break true,
+                                        Err(actual) => used = actual,
+                                    }
+                                }
+                            };
                             let _ = tx.send(Ok(Hit {
                                 path: ws.display(entry.path()),
-                                text: text.into_owned(),
+                                text: keep_text.then(|| text.into_owned()),
                                 lines,
                                 truncated,
                             }));
@@ -222,10 +258,14 @@ impl Tool for Grep {
             // One file can sit over the limit under two covering roots; count it once.
             skipped.sort_unstable();
             skipped.dedup();
-            (hits, skipped.len(), budget.spent())
+            (hits, skipped.len(), budget.spent(), cancel.is_cancelled())
         })
         .await
         .map_err(|e| ToolError::Invalid(format!("search failed: {e}")))?;
+
+        if cancelled {
+            return Err(ToolError::Cancelled);
+        }
 
         // Parallel walking returns files in completion order; the transcript
         // should not change between identical searches.
@@ -303,7 +343,9 @@ impl Tool for Grep {
             if shown >= limit {
                 break;
             }
-            ctx.note_view(&ctx.workspace.root().join(&h.path), &h.text);
+            if let Some(text) = &h.text {
+                ctx.note_view(&ctx.workspace.root().join(&h.path), text);
+            }
             let mut section = format!("{}\n", crate::rows::header(&h.path));
             // Prints addresses without spans: a match is rarely a construct's
             // opening row, and parsing every hit file would cost more than it's worth.

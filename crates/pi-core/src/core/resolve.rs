@@ -250,7 +250,6 @@ pub fn fence(
         effort: pinned.effort,
         tier: pinned.tier,
     });
-    let workspace = workspace.with_write_roots(&config.writable())?;
     Ok(workspace.with_fenced(!matches!(tool::Tier::from(settled.tier), tool::Tier::Exec)))
 }
 
@@ -353,16 +352,17 @@ pub fn resolve(
     // Read live: a script written while pi runs is a tool from the next turn,
     // the checkout's directory too, though it is not there yet.
     let dirs = super::tools::dirs(root, "tools");
-    let script_dirs: Vec<(Arc<pi_tools::scripts::Dir>, bool)> = dirs
+    let script_dirs: Vec<(PathBuf, Arc<pi_tools::scripts::Dir>, bool)> = dirs
         .into_iter()
         .map(|(dir, project)| {
             notes.extend(pi_store::envfile::loose(&dir));
-            (Arc::new(pi_tools::scripts::Dir::new(dir)), project)
+            let scripts = Arc::new(pi_tools::scripts::Dir::new(dir.clone()));
+            (dir, scripts, project)
         })
         .collect();
     let mut project_scripts = Vec::new();
     let mut named = std::collections::BTreeSet::new();
-    for (scripts, project) in &script_dirs {
+    for (_, scripts, project) in &script_dirs {
         notes.extend(
             scripts
                 .skipped()
@@ -385,13 +385,43 @@ pub fn resolve(
             }
         }
     }
-    let scripts: Vec<_> = script_dirs.into_iter().map(|(dir, _)| dir).collect();
+    // Single trust decision from `Settings::load`; project script dirs are
+    // attached only when present and approved, guarded against mid-run tampering.
+    let project_tree = settings.project_tree().map(|(_, tree)| tree.clone());
+    let approved_digest = settings
+        .project_trusted()
+        .then(|| settings.trust_digest().map(str::to_owned))
+        .flatten();
+    let scripts: Vec<_> = script_dirs
+        .into_iter()
+        .filter_map(|(dir, scripts, project)| {
+            if !project {
+                return Some(scripts);
+            }
+            if !pi_store::trust::tools_or_env_present(&dir) {
+                return None;
+            }
+            let approved = approved_digest.clone()?;
+            let tree = project_tree.clone();
+            let check_dir = dir.clone();
+            let guarded = pi_tools::scripts::Dir::new(dir).with_guard(Arc::new(move || {
+                pi_store::trust::try_digest(tree.as_ref(), Some(&check_dir))
+                    .is_ok_and(|now| now == approved)
+            }));
+            Some(Arc::new(guarded))
+        })
+        .collect();
     for dir in &scripts {
         registry.read(dir.clone());
     }
-    // Read live like the scripts: a server's tools join once it has listed them.
-    if !config.mcp.is_empty() {
-        registry.read(Arc::new(mcp.clone()));
+    if let Some(err) = settings.trust_error() {
+        notes.push(format!(
+            "project trust check failed ({err}) — untrusted project settings/tools skipped"
+        ));
+    } else if !settings.project_trusted() {
+        notes.push(
+            "untrusted project settings/tools skipped — run /trust to review and allow".to_string(),
+        );
     }
 
     let settled = config.settle(config::Flags {
@@ -424,16 +454,16 @@ pub fn resolve(
     let tier = preset
         .and_then(|p| p.tier)
         .map_or(tier, |ceiling| tier.narrow(ceiling));
-    let workspace = if !matches!(tier, tool::Tier::Exec) && workspace.write_roots().is_empty() {
-        workspace
-            .clone()
-            .with_write_roots(&config.writable())?
-            .with_fenced(true)
-    } else {
-        workspace
-            .clone()
-            .with_fenced(!matches!(tier, tool::Tier::Exec))
-    };
+    let allow_exec = matches!(tier, tool::Tier::Exec);
+    // Read live like the scripts: a server's tools join once it has listed them.
+    if !config.mcp.is_empty() {
+        if allow_exec {
+            registry.read(Arc::new(mcp.clone()));
+        } else {
+            notes.push("mcp skipped — tier is below exec".to_string());
+        }
+    }
+    let workspace = workspace.clone().with_fenced(!allow_exec);
     let effort = if pinned.effort.is_some() {
         effort
     } else {
@@ -494,7 +524,14 @@ pub fn resolve(
         registry = registry.only(names);
     }
 
-    let hooks = crate::core::hooks::Declared::new(&config.hooks, &workspace);
+    let hooks = if allow_exec {
+        crate::core::hooks::Declared::new(&config.hooks, &workspace)
+    } else {
+        if !config.hooks.is_empty() {
+            notes.push("hooks skipped — tier is below exec".to_string());
+        }
+        crate::core::hooks::Declared::default()
+    };
     Ok(Resolved {
         retry: crate::core::retry(config),
         brief: std::sync::Arc::new(agent::Briefing {
@@ -655,11 +692,17 @@ pub fn watched(pinned: &Pinned, root: &Path) -> Vec<Stamp> {
             .or_else(config::global_path),
     );
     paths.extend(config::project_file(root));
-    paths.extend(
-        (super::tools::dirs(root, "tools"))
-            .into_iter()
-            .map(|(dir, _)| pi_store::envfile::path(&dir)),
-    );
+    for (dir, project) in super::tools::dirs(root, "tools") {
+        paths.push(pi_store::envfile::path(&dir));
+        if project {
+            paths.push(dir.clone());
+            if let Ok(entries) = std::fs::read_dir(&dir) {
+                let mut children: Vec<PathBuf> = entries.flatten().map(|e| e.path()).collect();
+                children.sort();
+                paths.extend(children);
+            }
+        }
+    }
     let mut stamps: Vec<Stamp> = paths.into_iter().filter_map(tool::stamp::of).collect();
     stamps.extend(super::agents::watched(root));
     let team_root = super::worktree::main_root(root);
@@ -875,7 +918,9 @@ fn builtin_of(path: &Path) -> Option<DefaultPrompt> {
 // said with the rest of what it sets.
 fn mcp_names(config: &config::Config, settings: &Settings) -> Vec<String> {
     let project = settings
-        .project_tree()
+        .project_trusted()
+        .then(|| settings.project_tree())
+        .flatten()
         .and_then(|(_, tree)| tree.get("mcp")?.as_table());
     config
         .mcp
@@ -957,8 +1002,15 @@ mod tests {
             )
             .unwrap();
             assert_eq!(
-                resolved.brief.registry.get("project_tool").is_some(),
+                resolved
+                    .project
+                    .iter()
+                    .any(|(key, value)| key == "tools" && value.contains("project_tool")),
                 create
+            );
+            assert!(
+                resolved.brief.registry.get("project_tool").is_none(),
+                "untrusted project tools must stay unregistered"
             );
             assert_eq!(dir.exists(), create);
         }

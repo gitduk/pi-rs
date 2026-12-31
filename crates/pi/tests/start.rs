@@ -263,15 +263,23 @@ api_key = "original-service-key"
 "#,
     )
     .unwrap();
-    std::fs::write(
-        pi.work.path().join(".pi/settings.toml"),
-        format!(
-            r#"
+    let project_toml = format!(
+        r#"
 [provider.local]
 base_url = "{url}"
 format = "chat"
 "#
-        ),
+    );
+    std::fs::write(pi.work.path().join(".pi/settings.toml"), &project_toml).unwrap();
+    let project = pi_store::config::load_project(pi.work.path())
+        .unwrap()
+        .expect("project settings written");
+    let trust_root = pi.work.path().canonicalize().unwrap();
+    let digest = pi_store::trust::digest(Some(&project.1), None);
+    let key = serde_json::to_string(&trust_root.to_string_lossy()).unwrap();
+    std::fs::write(
+        pi.home.path().join("trusted.toml"),
+        format!("[projects]\n{key} = \"{digest}\"\n"),
     )
     .unwrap();
     let out = pi.run_with_env(

@@ -30,7 +30,7 @@ use crate::{LlmError, Result};
 
 type Buckets = [Vec<usize>; 256];
 
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 pub struct Mask {
     key: [u8; 32],
     // In the order they were added; a bucket holds indices into this.
@@ -40,13 +40,30 @@ pub struct Mask {
     restorations: Option<Restorations>,
 }
 
-#[derive(Clone, Debug)]
+impl std::fmt::Debug for Mask {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Mask")
+            .field("entries", &self.entries.len())
+            .finish_non_exhaustive()
+    }
+}
+
+#[derive(Clone)]
 struct Entry {
     token: String,
     name: Option<String>,
     value: String,
     // A request can still be using an older snapshot of this entry.
     hits: Arc<AtomicU64>,
+}
+
+impl std::fmt::Debug for Entry {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Entry")
+            .field("token", &self.token)
+            .field("name", &self.name)
+            .finish_non_exhaustive()
+    }
 }
 
 /// A masked value's source, abbreviated display, and replacement count.
@@ -502,10 +519,17 @@ fn finish_rewrite(text: &str, out: Option<String>, copied: usize) -> Cow<'_, str
 
 /// What turns a stream of deltas back into prose: text that ends inside a
 /// token waits for the delta that completes it, kept apart by block index.
-#[derive(Debug)]
 pub struct Restorer {
     mask: Arc<Mask>,
     held: BTreeMap<usize, String>,
+}
+
+impl std::fmt::Debug for Restorer {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Restorer")
+            .field("held", &self.held.len())
+            .finish_non_exhaustive()
+    }
 }
 
 impl Restorer {
@@ -555,14 +579,27 @@ impl Restorer {
 
 /// Transports share the initial mask and look up discoveries by conversation.
 /// A reload can replace the transport without losing that conversation's set.
-#[derive(Debug, Default)]
+#[derive(Default)]
 pub struct Armed(RwLock<Option<Sessions>>);
 
-#[derive(Debug)]
+impl std::fmt::Debug for Armed {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Armed").finish_non_exhaustive()
+    }
+}
+
 struct Sessions {
     initial: Arc<Mask>,
     learned: HashMap<String, Arc<Mask>>,
     counts: HashMap<String, BTreeMap<String, Footprint>>,
+}
+
+impl std::fmt::Debug for Sessions {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Sessions")
+            .field("learned", &self.learned.len())
+            .finish_non_exhaustive()
+    }
 }
 
 impl Sessions {

@@ -7,6 +7,66 @@ session store or the tool script protocol changed shape.
 
 Releases before 3.0.0 are recorded in the commit history, not here.
 
+## Unreleased
+
+### Security
+
+- `--tier write` now allows writes only inside the workspace instead of
+  implicitly including `$PI_HOME` (`~/.pi`).
+- Project-level reaching settings (`mcp`, `hooks`, `keep_days`, `tier`,
+  `team_director`, and `provider.*`), `.pi/tools/`, and sibling `.pi/.env`
+  are now skipped until explicitly approved with `/trust allow`. Approval is
+  keyed by canonical project root and a SHA-256 fingerprint (covering resolved
+  symlink targets and mode bits) in `$PI_HOME/trusted.toml` under an exclusive
+  file lock. Use `/trust` to review exact commands, URLs, scripts, and
+  redacted headers/keys, and `/trust revoke` to remove approval.
+- `hooks` and `mcp` now run only under `--tier exec`.
+- Replaced derived `Debug` impls on `llm::mask` types (`Mask`, `Entry`,
+  `Restorer`, `Armed`, `Sessions`) so keys and secret values are never printed
+  in debug output.
+- Replaced predictable `.pi-tmp` temp files in `write`/`edit` with unique
+  `create_new` siblings (`.<nonce>.tmp`) to avoid symlink overwrites and
+  concurrent collisions.
+- Bounded `mcp::schema::inlined` with global node and recursion depth limits
+  and recursive `$ref` stripping inside truncated subtrees.
+
+### Fixed
+
+- `agent` compaction `repeated()` now matches tool results against the
+  immediately preceding `Answer`'s calls so reused call IDs across turns no
+  longer drop unrelated history, and interns call keys to avoid cloning large
+  arguments per result.
+- `agent` silent-truncation detection now preserves a provider-narrowed
+  `named_window` instead of shadowing it with the spec window, and tailors the
+  refit message when triggered by zero output tokens at `MaxTokens`.
+- `agent::event::channel` now recovers from poisoned mutexes instead of
+  panicking (including inside `Drop`).
+- `subagent::resolve_connection` returns an invalid-input error instead of
+  panicking on an empty candidate list.
+- `pi-tools` `process::Group` now disarms after reap/empty confirmation to
+  reduce PID-reuse `SIGKILL` risk, and `alive()` uses checked `try_from`.
+- `grep` now supports cancellation, skips retaining full file text in
+  `files_only` mode, and caps retained `note_view` text at 32 MiB.
+- `tool::state::write_private` now syncs file contents and parent directory;
+  team `feed.jsonl` syncs appends, tolerates/truncates corrupt unterminated
+  trailing lines with bounded reads and `seq` validation, and surfaces recovery
+  notices via team system events.
+- `background::take_over` now parses before removing `background.json`, moves
+  corrupt files aside to `.json.corrupt`, and syncs parent directories after
+  unlinks.
+- TUI exit (`settle_all`) now reports `session.unsaved()` for every open
+  session, not only the team archive.
+- Validated `SessionId` on `Store::filed`, `Store::relocate`,
+  `Store::resume_move` family members, and `/resume` (with trimming) to avoid
+  panics on blank or oversized identifiers.
+
+### Changed
+
+- Removed the expired `Store::drop_stale_history` migration helper.
+- Split `driver/background.rs`, `core/session.rs`, and
+  `ui/src/tui/statusline.rs` into focused submodules, and extracted phase
+  helpers from `Ui::flush` in `ui/src/tui/frame.rs`.
+
 ## 3.3.3 - 2026-12-31
 
 ### Changed

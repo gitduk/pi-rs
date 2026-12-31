@@ -147,7 +147,12 @@ pub fn resolve_connection(
             Err(error) => last_error = Some(error),
         }
     }
-    let error = last_error.expect("callers pass at least one model");
+    let Some(error) = last_error else {
+        return Err(ToolError::Invalid(match agent {
+            Some(agent) => format!("agent preset `{agent}` has no configured models"),
+            None => "no model candidates supplied".into(),
+        }));
+    };
     match agent {
         Some(agent) if candidates.len() > 1 => Err(ToolError::Invalid(format!(
             "agent preset `{agent}` could not resolve any model ({}): {error}",

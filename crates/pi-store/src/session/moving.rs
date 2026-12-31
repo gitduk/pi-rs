@@ -38,6 +38,9 @@ impl Store {
             unique.len() == intent.family.len(),
             "duplicate session move member"
         );
+        for member in &intent.family {
+            message::SessionId::new(member.clone()).context("invalid session move member")?;
+        }
         self.move_sessions(workspace, id, &intent, false)?;
         Ok(true)
     }

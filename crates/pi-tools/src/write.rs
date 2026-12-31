@@ -88,17 +88,53 @@ pub fn clean(content: &str, rel: &str) -> String {
 
 pub struct Write;
 
-/// Write `content` to `path` through a sibling `.pi-tmp`, then rename: a
-/// write interrupted halfway would otherwise leave a truncated file where a
-/// whole one used to be. A failed step removes the temp file before
+async fn open_temp(path: &Path) -> std::io::Result<(PathBuf, tokio::fs::File)> {
+    use std::hash::{BuildHasher, RandomState};
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    static WRITTEN: AtomicU64 = AtomicU64::new(0);
+    let pid = std::process::id();
+    for _ in 0..16 {
+        let nth = WRITTEN.fetch_add(1, Ordering::Relaxed);
+        let nonce = RandomState::new().hash_one((pid, nth));
+        // Appended to the whole file name, extension or none: `Makefile` becomes
+        // `Makefile.<nonce>.tmp`, not `Makefile..tmp`.
+        let mut candidate = path.as_os_str().to_os_string();
+        candidate.push(format!(".{nonce:012x}.tmp"));
+        let candidate = PathBuf::from(candidate);
+        match tokio::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&candidate)
+            .await
+        {
+            Ok(file) => return Ok((candidate, file)),
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(e),
+        }
+    }
+    Err(std::io::Error::new(
+        std::io::ErrorKind::AlreadyExists,
+        "could not allocate a unique temporary file",
+    ))
+}
+
+/// Write `content` to `path` through a unique sibling `.pi-tmp` created with
+/// `create_new`, then rename: a write interrupted halfway would otherwise leave
+/// a truncated file where a whole one used to be, and a fixed name could be
+/// pre-planted as a symlink. A failed step removes the temp file before
 /// returning, so no `.pi-tmp` is left behind.
 pub(crate) async fn atomic_write(path: &Path, content: &[u8]) -> std::io::Result<()> {
-    // Appended to the whole file name, extension or none: `Makefile` becomes
-    // `Makefile.pi-tmp`, not `Makefile..pi-tmp`.
-    let mut tmp = path.as_os_str().to_os_string();
-    tmp.push(".pi-tmp");
-    let tmp = PathBuf::from(tmp);
-    if let Err(e) = tokio::fs::write(&tmp, content).await {
+    use tokio::io::AsyncWriteExt;
+
+    let (tmp, mut file) = open_temp(path).await?;
+    let written = async {
+        file.write_all(content).await?;
+        file.flush().await
+    }
+    .await;
+    drop(file);
+    if let Err(e) = written {
         let _ = std::fs::remove_file(&tmp);
         return Err(e);
     }

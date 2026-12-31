@@ -357,18 +357,6 @@ impl Store {
         self.session_dir(workspace, id).join(HISTORY)
     }
 
-    /// Forget the recall a checkout once kept for all its sessions: recall is
-    /// filed per session now. Delete this once 2026-12 has passed.
-    pub fn drop_stale_history(&self) {
-        if let Some(old) = crate::dir().map(|dir| dir.join(HISTORY)) {
-            let _ = std::fs::remove_file(&old);
-            let _ = std::fs::remove_dir_all(&old);
-        }
-        for bucket in self.buckets() {
-            let _ = std::fs::remove_file(bucket.join(HISTORY));
-        }
-    }
-
     /// Where a session's background commands wait for the pi that opens it
     /// next, beside its transcript, so they go when the session does.
     pub fn background_path(&self, workspace: &Path, id: &str) -> PathBuf {
@@ -401,6 +389,10 @@ impl Store {
     }
 
     /// Address one session's append-only file.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `id` is not a valid [`message::SessionId`].
     pub fn path_of(&self, workspace: &Path, id: &str) -> Location {
         let path = self.session_dir(workspace, id).join(TRANSCRIPT);
         let session = message::SessionId::new(id.to_owned()).expect("session identifier");
@@ -422,7 +414,7 @@ impl Store {
     }
 
     pub fn filed(&self, workspace: &Path, id: &str) -> bool {
-        self.path_of(workspace, id).exists()
+        message::SessionId::new(id.to_owned()).is_ok() && self.path_of(workspace, id).exists()
     }
 
     pub fn claim(&self, workspace: &Path, id: &str) -> Result<Claim> {
@@ -435,6 +427,7 @@ impl Store {
     }
 
     pub fn relocate(&self, workspace: &Path, id: &str) -> Result<Claim> {
+        message::SessionId::new(id.to_owned()).context("invalid session id")?;
         let here = self.claim(workspace, id)?;
         let destination = self.path_of(workspace, id);
         if self.resume_move(workspace, id)? {

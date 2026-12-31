@@ -181,7 +181,8 @@ impl Core {
         // one `rearm`, so the copy a run in flight forces is taken once.
         let archive = self.archive(root.clone());
         let idle = retry.idle;
-        let workspace = workspace.with_fenced(!matches!(resolved.ceiling, tool::Tier::Exec));
+        let allow_mcp = matches!(resolved.ceiling, tool::Tier::Exec);
+        let workspace = workspace.with_fenced(!allow_mcp);
         self.sessions.at_mut(at).ctx_mut().workspace = workspace;
         let host = self.arm_host();
         self.sessions.at_mut(at).rearm_host(
@@ -199,7 +200,7 @@ impl Core {
         self.sessions
             .at_mut(at)
             .environment_mut()
-            .install(config, settings, &root);
+            .install(config, settings, &root, allow_mcp);
         self.in_force_at(at);
         tracing::info!(
             target: "pi::session",
@@ -232,6 +233,119 @@ impl Core {
         let prompt_files = self.sessions.at(at).resolved().prompt_files.clone();
         self.adopt_at(at, config, workspace, settings, Some(prompt_files))
     }
+    /// `/trust`: inspect, approve, or revoke trust for this project's reaching
+    /// settings and `.pi/tools/` scripts.
+    pub(super) fn trust_step(&mut self, arg: &str) -> Step {
+        let root = self.session().root().to_path_buf();
+        let project = match config::load_project(&root) {
+            Ok(project) => project,
+            Err(e) => return Step::Notice(refused("trust", e)),
+        };
+        let tools_dir = pi_store::trust::project_tools_dir(&root);
+        let status = pi_store::trust::check(
+            &root,
+            project.as_ref().map(|(p, _)| p.as_path()),
+            project.as_ref().map(|(_, tree)| tree),
+            tools_dir.as_deref(),
+        );
+        match arg.trim() {
+            "" => {
+                let mut lines = vec![format!("root: {}", status.root.display())];
+                let state = if let Some(err) = &status.error {
+                    format!("not trusted (error: {err})")
+                } else if !status.has_reaching {
+                    "nothing to trust (no reaching project settings or tools)".to_string()
+                } else if status.trusted {
+                    "trusted".to_string()
+                } else {
+                    "not trusted (skipped)".to_string()
+                };
+                lines.push(format!("status: {state}"));
+                if let Some((file, tree)) = &project {
+                    let keys = config::reaching(tree);
+                    if !keys.is_empty() {
+                        lines.push(format!("settings: {}", file.display()));
+                        for (k, v) in keys {
+                            lines.push(format!("  {k} = {v}"));
+                        }
+                    }
+                }
+                if let Some(dir) = &tools_dir
+                    && pi_store::trust::tools_or_env_present(dir)
+                {
+                    let env_path = pi_store::envfile::path(dir);
+                    if env_path.is_file() {
+                        lines.push(format!("env: {}", env_path.display()));
+                    }
+                    if let Ok(entries) = std::fs::read_dir(dir) {
+                        let mut names: Vec<String> = entries
+                            .flatten()
+                            .map(|entry| {
+                                let path = entry.path();
+                                let name = entry.file_name().to_string_lossy().into_owned();
+                                match std::fs::read_link(&path) {
+                                    Ok(target) => format!("  {name} -> {}", target.display()),
+                                    Err(_) => format!("  {name}"),
+                                }
+                            })
+                            .collect();
+                        names.sort();
+                        if !names.is_empty() {
+                            lines.push(format!("tools: {}", dir.display()));
+                            lines.extend(names);
+                        }
+                    }
+                }
+                if status.has_reaching && status.error.is_none() {
+                    lines.push(format!("digest: {}", status.digest));
+                    lines.push(
+                        if status.trusted {
+                            "Run /trust revoke to remove approval."
+                        } else {
+                            "Run /trust allow to approve this project at this digest."
+                        }
+                        .to_string(),
+                    );
+                }
+                Step::Handled(Listing::say(lines))
+            }
+            "allow" => {
+                if let Some(err) = status.error {
+                    return Step::Notice(format!("trust refused — {err}"));
+                }
+                if !status.has_reaching {
+                    return Step::Notice(
+                        "nothing to trust in this project (no reaching settings or tools)".into(),
+                    );
+                }
+                if let Err(e) = pi_store::trust::allow(&status.root, &status.digest) {
+                    return Step::Notice(refused("trust", e));
+                }
+                let mut lines = vec![format!(
+                    "trusted {} ({})",
+                    status.root.display(),
+                    &status.digest[..12]
+                )];
+                lines.extend(self.reload());
+                Step::Notice(lines.join("\n"))
+            }
+            "revoke" => {
+                let removed = match pi_store::trust::revoke(&status.root) {
+                    Ok(removed) => removed,
+                    Err(e) => return Step::Notice(refused("trust", e)),
+                };
+                let mut lines = vec![if removed {
+                    format!("revoked trust for {}", status.root.display())
+                } else {
+                    format!("no saved trust for {}", status.root.display())
+                }];
+                lines.extend(self.reload());
+                Step::Notice(lines.join("\n"))
+            }
+            _ => Step::Notice("usage: /trust [allow|revoke]".into()),
+        }
+    }
+
     /// `/edit`: bare, the files it offers; with a name, that file to open.
     pub(super) fn edit(&self, name: &str) -> Step {
         let files = resolve::editable(&self.pinned, self.session().root());

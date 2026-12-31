@@ -53,28 +53,69 @@ fn clear_replaced_credentials(base: &mut toml::Value, over: &toml::Value) {
 /// The config files as this run read them.
 #[derive(Clone)]
 pub struct Settings {
-    // The user's tree with the project's over it, as last read from disk.
+    // The user's tree with the effective (trusted, or stripped) project tree over it.
     file: toml::Value,
-    // The project's file and its own tree, to say which keys it set.
+    // The project's file and its raw tree, to say which keys it set.
     project: Option<(PathBuf, toml::Value)>,
+    // Whether the project's reaching keys and `.pi/tools/` tree were trusted at load.
+    project_trusted: bool,
+    // Approved digest when `project_trusted` came from a matching reaching project.
+    trust_digest: Option<String>,
+    // Why trust evaluation failed closed (e.g., corrupt `trusted.toml` or unreadable tool).
+    trust_error: Option<String>,
 }
 
 impl Settings {
     pub fn new(user: toml::Value, project: Option<(PathBuf, toml::Value)>) -> Self {
+        Self::build(user, project, true, None, None)
+    }
+
+    fn build(
+        user: toml::Value,
+        project: Option<(PathBuf, toml::Value)>,
+        project_trusted: bool,
+        trust_digest: Option<String>,
+        trust_error: Option<String>,
+    ) -> Self {
         let mut file = user;
         if let Some((_, tree)) = &project {
-            clear_replaced_credentials(&mut file, tree);
-            overlay(&mut file, tree);
+            if project_trusted {
+                clear_replaced_credentials(&mut file, tree);
+                overlay(&mut file, tree);
+            } else {
+                let safe = crate::config::strip_reaching(tree);
+                overlay(&mut file, &safe);
+            }
         }
-        Self { file, project }
+        Self {
+            file,
+            project,
+            project_trusted,
+            trust_digest,
+            trust_error,
+        }
     }
 
     /// The user's file (`at`, else the default) and the project file nearest
-    /// `root`.
+    /// `root`, stripping reaching project keys unless the project's trust
+    /// fingerprint matches `$PI_HOME/trusted.toml`.
     pub fn load(at: Option<&str>, root: &Path) -> Result<Self> {
-        Ok(Self::new(
-            crate::config::load_tree(at)?,
-            crate::config::load_project(root)?,
+        let user = crate::config::load_tree(at)?;
+        let project = crate::config::load_project(root)?;
+        let tools = crate::trust::project_tools_dir(root);
+        let status = crate::trust::check(
+            root,
+            project.as_ref().map(|(p, _)| p.as_path()),
+            project.as_ref().map(|(_, t)| t),
+            tools.as_deref(),
+        );
+        let trust_digest = (status.trusted && status.has_reaching).then_some(status.digest);
+        Ok(Self::build(
+            user,
+            project,
+            status.trusted,
+            trust_digest,
+            status.error,
         ))
     }
 
@@ -133,10 +174,29 @@ impl Settings {
         (!keys.is_empty()).then_some((file.as_path(), keys))
     }
 
-    /// The project file, when it is the one setting the top-level `key`.
+    /// The project file, when it is the one setting the top-level `key` in the
+    /// effective merged config.
     pub fn project_sets(&self, key: &str) -> Option<&Path> {
         let (file, tree) = self.project.as_ref()?;
+        if !self.project_trusted && (crate::config::REACHING.contains(&key) || key == "provider") {
+            return None;
+        }
         tree.get(key).map(|_| file.as_path())
+    }
+
+    /// Whether the project's reaching settings and tools were trusted when loaded.
+    pub fn project_trusted(&self) -> bool {
+        self.project_trusted
+    }
+
+    /// Approved digest when `project_trusted()` matched a reaching project.
+    pub fn trust_digest(&self) -> Option<&str> {
+        self.trust_digest.as_deref()
+    }
+
+    /// Why trust checking failed closed during load, if applicable.
+    pub fn trust_error(&self) -> Option<&str> {
+        self.trust_error.as_deref()
     }
 }
 
@@ -249,15 +309,17 @@ authorization = "Bearer original"
     fn provider_files_are_merged_before_required_fields_are_checked() {
         let dir = tempfile::tempdir().unwrap();
         std::fs::create_dir(dir.path().join(".git")).unwrap();
-        let user = dir.path().join("user.toml");
         std::fs::create_dir(dir.path().join(".pi")).unwrap();
-        std::fs::write(&user, "[provider.local]\nbase_url = \":3425/v1\"\nformat = \"chat\"\napi_key = \"user-key\"\n").unwrap();
-        std::fs::write(
-            dir.path().join(".pi/settings.toml"),
-            "[provider.local]\nmodels_path = \"models\"\n",
+        let project_path = dir.path().join(".pi/settings.toml");
+        let project_body = "[provider.local]\nmodels_path = \"models\"\n";
+        std::fs::write(&project_path, project_body).unwrap();
+        let user: toml::Value = toml::from_str(
+            "[provider.local]\nbase_url = \":3425/v1\"\nformat = \"chat\"\napi_key = \"user-key\"\n",
         )
         .unwrap();
-        let settings = Settings::load(Some(user.to_str().unwrap()), dir.path()).unwrap();
+        let project = crate::config::load_project(dir.path()).unwrap().unwrap();
+        // Trusted merge path (`Settings::load` strips `provider` while untrusted).
+        let settings = Settings::new(user, Some(project.clone()));
         let config = settings.config().unwrap();
         assert_eq!(
             config.provider["local"].base_url,
@@ -266,8 +328,7 @@ authorization = "Bearer original"
         assert_eq!(config.provider["local"].models_path, "models");
         assert_eq!(config.keys_for("local/m"), ["user-key"]);
 
-        std::fs::write(&user, "").unwrap();
-        let incomplete = Settings::load(Some(user.to_str().unwrap()), dir.path()).unwrap();
+        let incomplete = Settings::new(toml::Table::new().into(), Some(project));
         assert!(
             incomplete.config().is_err(),
             "the merged connection must still be complete"

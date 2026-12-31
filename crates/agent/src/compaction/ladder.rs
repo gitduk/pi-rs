@@ -301,24 +301,39 @@ pub fn plan(
 
 // A call made again with the same name and arguments: the later answer is the
 // one that stands, so every earlier one is dead weight wherever it sits.
-fn repeated<'a>(items: &mut [Item<'a>], _: &Frame<'_>, report: &mut Report) {
-    let calls: HashMap<&'a str, String> = items
-        .iter()
-        .flat_map(|it| {
-            let entry: &'a Entry = it.entry;
-            entry.tool_calls()
-        })
-        .map(|c| (c.id.as_str(), format!("{}\0{}", c.name, c.args)))
-        .collect();
-    let key = |it: &Item<'_>| it.result().and_then(|r| calls.get(r.call.as_str()));
-    let mut newest: HashMap<&String, usize> = HashMap::new();
-    for (n, it) in items.iter().enumerate() {
-        if let Some(k) = key(it) {
+fn repeated(items: &mut [Item<'_>], _: &Frame<'_>, report: &mut Report) {
+    // Match each tool result against the immediately preceding Answer's calls:
+    // some providers reuse call ids across turns. Intern keys so large call
+    // arguments are stored once instead of cloned per result.
+    let mut interned: HashMap<String, usize> = HashMap::new();
+    let mut current: HashMap<&str, usize> = HashMap::new();
+    let mut keys: Vec<Option<usize>> = Vec::with_capacity(items.len());
+    for it in items.iter() {
+        if matches!(it.entry, Entry::Answer { .. }) {
+            current.clear();
+            for c in it.entry.tool_calls() {
+                let raw = format!("{}\0{}", c.name, c.args);
+                let next = interned.len();
+                let id = *interned.entry(raw).or_insert(next);
+                current.insert(c.id.as_str(), id);
+            }
+            keys.push(None);
+        } else {
+            keys.push(
+                it.result()
+                    .and_then(|r| current.get(r.call.as_str()))
+                    .copied(),
+            );
+        }
+    }
+    let mut newest: HashMap<usize, usize> = HashMap::new();
+    for (n, key) in keys.iter().enumerate() {
+        if let Some(k) = *key {
             newest.insert(k, n);
         }
     }
     for (n, it) in items.iter_mut().enumerate() {
-        if key(it).is_some_and(|k| newest[k] != n) {
+        if keys[n].is_some_and(|k| newest[&k] != n) {
             it.omit(REPEATED.to_string());
             report.superseded += 1;
         }

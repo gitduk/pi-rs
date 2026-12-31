@@ -21,15 +21,15 @@ impl Team {
     /// the tail so new entries remain strictly monotonic.
     #[cfg(test)]
     pub(in crate::core) fn load(roster_path: &Path, feed_path: &Path) -> Result<Self, String> {
-        Self::load_with_legacy(roster_path, feed_path).map(|(team, _)| team)
+        Self::load_with_legacy(roster_path, feed_path).map(|(team, _, _)| team)
     }
 
     pub(super) fn load_with_legacy(
         roster_path: &Path,
         feed_path: &Path,
-    ) -> Result<(Self, Option<LegacyOpen>), String> {
+    ) -> Result<(Self, Option<LegacyOpen>, Option<String>), String> {
         let loaded = Roster::load(roster_path)?;
-        let feed = Feed::load(feed_path)?;
+        let (feed, recovered) = Feed::load(feed_path)?;
         if loaded.is_none() && feed.last().is_some() {
             return Err(format!(
                 "{} has messages but no team roster",
@@ -40,7 +40,7 @@ impl Team {
         if let Some(last) = feed.last() {
             roster.advance_next_seq(last.seq);
         }
-        Ok((Self::from_parts(roster, feed), legacy))
+        Ok((Self::from_parts(roster, feed), legacy, recovered))
     }
 }
 
@@ -152,7 +152,7 @@ fn finish_reset(roster: &Path, feed: &Path) -> Result<(), String> {
             Err(e) => return Err(format!("cannot clear {}: {e}", file.display())),
         }
     }
-    Ok(())
+    tool::state::sync_parent(roster).map_err(|e| format!("cannot sync {}: {e}", roster.display()))
 }
 
 impl Core {
@@ -174,23 +174,26 @@ impl Core {
             return;
         }
         let claim = self.team_store.acquire(&self.store, &self.team_root);
-        let legacy = match Team::load_with_legacy(&self.team_roster_path(), &self.team_feed_path())
-        {
-            Ok((team, legacy)) => {
-                self.team.replace_with(team);
-                legacy
-            }
-            Err(why) => {
-                let why = claim.err().map_or_else(
-                    || format!("cannot load team: {why}"),
-                    |err| format!("{err} — cannot load team: {why}"),
-                );
-                *self.team_store.access() = Access::Reader(why.clone());
-                self.team_event(Event::System(why.clone()));
-                self.team.report_save(Some(&why));
-                return;
-            }
-        };
+        let (legacy, recovered) =
+            match Team::load_with_legacy(&self.team_roster_path(), &self.team_feed_path()) {
+                Ok((team, legacy, recovered)) => {
+                    self.team.replace_with(team);
+                    (legacy, recovered)
+                }
+                Err(why) => {
+                    let why = claim.err().map_or_else(
+                        || format!("cannot load team: {why}"),
+                        |err| format!("{err} — cannot load team: {why}"),
+                    );
+                    *self.team_store.access() = Access::Reader(why.clone());
+                    self.team_event(Event::System(why.clone()));
+                    self.team.report_save(Some(&why));
+                    return;
+                }
+            };
+        if let Some(note) = recovered {
+            self.team_event(Event::System(note));
+        }
         if let Err(why) = claim {
             self.team.report_save(Some(&why));
             return;

@@ -511,14 +511,15 @@ impl Core {
             }
             Builtin::Effort(arg) => Step::Notice(notice(self.effort(&arg))),
             Builtin::Mcp(arg) => self.mcp().command(&arg),
+            Builtin::Trust(arg) => self.trust_step(&arg),
             Builtin::New => match self.new_session() {
                 Ok(said) => Step::Swap(said),
                 Err(why) => Step::Notice(why),
             },
-            Builtin::Resume(name) if name.is_empty() => {
+            Builtin::Resume(name) if name.trim().is_empty() => {
                 Step::Notice("/resume takes the id of a session".into())
             }
-            Builtin::Resume(name) => match self.resume(&name) {
+            Builtin::Resume(name) => match self.resume(name.trim()) {
                 Ok(said) => Step::Swap(notice(said)),
                 Err(why) => Step::Notice(why),
             },

@@ -83,44 +83,9 @@ impl Ui {
             Hit::Command { action, .. } => action,
             _ => None,
         };
-        let open = self.background_open.as_ref();
-        let (mut executions, mut command_rows) = if self.jobs_open {
-            // Lines past the terminal's height are cut later: don't build them.
-            let shown = if self.background_focus.is_none() {
-                let cap = self.screen.area().height as usize;
-                &self.executions[..self.executions.len().min(cap)]
-            } else {
-                &self.executions
-            };
-            call::background_lines(shown, hovered_command, open, &self.paint, width)
-        } else {
-            (Vec::new(), Vec::new())
-        };
-        // The row the keys act on wears the input's band.
-        for (line, row) in executions.iter_mut().zip(&command_rows) {
-            if matches!(row, call::CommandRow::BackgroundCommand { id, .. } if Some(*id) == self.background_focus)
-                && let Some(band) = self.band
-            {
-                *line = screen::banded(std::mem::take(line), band);
-            }
-        }
+        let (mut executions, mut command_rows) = self.prepare_executions(hovered_command, width);
         remember_first_ask(view, session);
-        let mut facts = Facts::of(
-            session,
-            view,
-            self.git.clone(),
-            self.sessions.clone(),
-            &self.every_command,
-            self.services.clone(),
-        );
-        if self.team_unsaved.is_some() {
-            facts.alerts.push("team not saved".into());
-        }
-        if let Some(cost) = self.team_cost
-            && let Some(s) = &mut facts.session
-        {
-            s.spent.cost = cost;
-        }
+        let facts = self.build_facts(session, view);
         let dir = self.lists.store.session_dir(session.root(), session.id());
         let (over_rows, bar_rows) = self.statusline_lines(&facts, width, &dir);
         let over_lines: Vec<_> = over_rows.iter().map(|row| row.line.clone()).collect();
@@ -172,35 +137,11 @@ impl Ui {
         }
         self.sync_search(view, width, &live, &text);
         asked.truncate(regions.asked.height as usize);
-        // A hidden selection must never receive destructive keys.
-        let focus_row = self.background_focus.and_then(|id| {
-            command_rows.iter().position(
-                |row| matches!(row, call::CommandRow::BackgroundCommand { id: row_id, .. } if *row_id == id),
-            )
-        });
-        let command_top = focus_row.map_or(0, |at| {
-            let id = self.background_focus.expect("a focused row");
-            let end = command_rows
-                .iter()
-                .enumerate()
-                .skip(at + 1)
-                .find(|(_, row)| {
-                    matches!(row, call::CommandRow::BackgroundCommand { id: other, .. } if *other != id)
-                })
-                .map_or(command_rows.len(), |(at, _)| at);
-            end.saturating_sub(regions.executions.height as usize)
-                .min(at)
-        });
-        executions.drain(..command_top.min(executions.len()));
-        command_rows.drain(..command_top.min(command_rows.len()));
-        executions.truncate(regions.executions.height as usize);
-        command_rows.truncate(regions.executions.height as usize);
-        let focus_shown = focus_row
-            .is_some_and(|at| at.saturating_sub(command_top) < regions.executions.height as usize);
-        self.command_rows = command_rows;
-        if self.background_focus.is_some() && !focus_shown {
-            self.leave_background();
-        }
+        let focus_shown = self.clamp_executions(
+            &mut executions,
+            &mut command_rows,
+            regions.executions.height as usize,
+        );
         bar.truncate(regions.statusline.height as usize);
         // A paste taller than the terminal keeps the caret's row in view.
         let editor_h = regions.editor.height as usize;
@@ -328,26 +269,7 @@ impl Ui {
         }
         self.search_settle();
         // The query marked on the rows a search reads, a page's own.
-        let look = self.rat_style(&self.paint.theme.matched);
-        let here = self.rat_style(&self.paint.theme.match_current);
-        let rows = match self.search_query() {
-            Some((query, at)) => {
-                let places = self.row_targets.iter().zip(&self.row_of);
-                rows.into_iter()
-                    .zip(places)
-                    .map(|(row, (target, &r))| {
-                        if paged && !matches!(target, Target::Text(_)) {
-                            return row;
-                        }
-                        let current = at
-                            .filter(|h| Spot::of(*target) == Some(h.at.spot) && r == h.at.row)
-                            .map(|h| h.k);
-                        search::marked(row, query, current, look, here)
-                    })
-                    .collect()
-            }
-            None => rows,
-        };
+        let rows = self.mark_search_rows(rows, paged);
         // Each readable stretch's rows are selected under the one above, at
         // its full height; the order is `readable`'s.
         let stretches = regions.readable();
@@ -470,34 +392,15 @@ impl Ui {
                 frame.render_widget(gap, regions.gap);
             }
             frame.render_widget(Rows(&executions), regions.executions);
-            // The row over the input line and the one under it wear the same
-            // paint; the lines always, then the parts over them. A part clears
-            // its cells before painting them, so over a selection it is left
-            // out: the row's own line already carries its text.
-            let parts = |frame: &mut ratatui::Frame,
-                         area: Rect,
-                         rows: &[super::statusline::StatuslineRow]| {
-                for (row_area, row) in area.rows().zip(rows) {
-                    for (part, line) in &row.parts {
-                        let part = Rect {
-                            x: row_area.x + part.x,
-                            y: row_area.y,
-                            ..*part
-                        };
-                        frame.render_widget(ratatui::widgets::Clear, part);
-                        frame.render_widget(line, part);
-                    }
-                }
-            };
             if !over_rows.is_empty() {
                 frame.render_widget(Rows(&over_lines), regions.statusline_top);
             }
             frame.render_widget(Rows(&bar), regions.statusline);
             if self.selection.is_none() {
                 if !over_rows.is_empty() {
-                    parts(frame, regions.statusline_top, &over_rows);
+                    draw_statusline_parts(frame, regions.statusline_top, &over_rows);
                 }
-                parts(frame, regions.statusline, &bar_rows);
+                draw_statusline_parts(frame, regions.statusline, &bar_rows);
             }
             // Drawn last of the pinned rows: the list may cover the gap
             // row and the row over the input line.
@@ -562,6 +465,113 @@ impl Ui {
         // A frame drawn blank leaves the screen empty until the next one: lay
         // it out again now, not on the next event, which may be a person's key.
         self.redraw |= redraw;
+    }
+
+    fn prepare_executions(
+        &self,
+        hovered_command: Option<call::CommandRow>,
+        width: usize,
+    ) -> (Vec<Line<'static>>, Vec<call::CommandRow>) {
+        let open = self.background_open.as_ref();
+        let (mut executions, command_rows) = if self.jobs_open {
+            // Lines past the terminal's height are cut later: don't build them.
+            let shown = if self.background_focus.is_none() {
+                let cap = self.screen.area().height as usize;
+                &self.executions[..self.executions.len().min(cap)]
+            } else {
+                &self.executions
+            };
+            call::background_lines(shown, hovered_command, open, &self.paint, width)
+        } else {
+            (Vec::new(), Vec::new())
+        };
+        // The row the keys act on wears the input's band.
+        for (line, row) in executions.iter_mut().zip(&command_rows) {
+            if matches!(row, call::CommandRow::BackgroundCommand { id, .. } if Some(*id) == self.background_focus)
+                && let Some(band) = self.band
+            {
+                *line = screen::banded(std::mem::take(line), band);
+            }
+        }
+        (executions, command_rows)
+    }
+
+    fn build_facts(&self, session: &Session, view: &View) -> Facts {
+        let mut facts = Facts::of(
+            session,
+            view,
+            self.git.clone(),
+            self.sessions.clone(),
+            &self.every_command,
+            self.services.clone(),
+        );
+        if self.team_unsaved.is_some() {
+            facts.alerts.push("team not saved".into());
+        }
+        if let Some(cost) = self.team_cost
+            && let Some(s) = &mut facts.session
+        {
+            s.spent.cost = cost;
+        }
+        facts
+    }
+
+    // Clamp the executions drawer to `height`, keeping the focused row visible
+    // and clearing focus if it scrolls out of view.
+    fn clamp_executions(
+        &mut self,
+        executions: &mut Vec<Line<'static>>,
+        command_rows: &mut Vec<call::CommandRow>,
+        height: usize,
+    ) -> bool {
+        let focus_row = self.background_focus.and_then(|id| {
+            command_rows.iter().position(
+                |row| matches!(row, call::CommandRow::BackgroundCommand { id: row_id, .. } if *row_id == id),
+            )
+        });
+        let command_top = focus_row.map_or(0, |at| {
+            let id = self.background_focus.expect("a focused row");
+            let end = command_rows
+                .iter()
+                .enumerate()
+                .skip(at + 1)
+                .find(|(_, row)| {
+                    matches!(row, call::CommandRow::BackgroundCommand { id: other, .. } if *other != id)
+                })
+                .map_or(command_rows.len(), |(at, _)| at);
+            end.saturating_sub(height).min(at)
+        });
+        executions.drain(..command_top.min(executions.len()));
+        command_rows.drain(..command_top.min(command_rows.len()));
+        executions.truncate(height);
+        command_rows.truncate(height);
+        let focus_shown = focus_row.is_some_and(|at| at.saturating_sub(command_top) < height);
+        self.command_rows = std::mem::take(command_rows);
+        if self.background_focus.is_some() && !focus_shown {
+            self.leave_background();
+        }
+        focus_shown
+    }
+
+    fn mark_search_rows(&self, rows: Vec<Line<'static>>, paged: bool) -> Vec<Line<'static>> {
+        let Some((query, at)) = self.search_query() else {
+            return rows;
+        };
+        let look = self.rat_style(&self.paint.theme.matched);
+        let here = self.rat_style(&self.paint.theme.match_current);
+        let places = self.row_targets.iter().zip(&self.row_of);
+        rows.into_iter()
+            .zip(places)
+            .map(|(row, (target, &r))| {
+                if paged && !matches!(target, Target::Text(_)) {
+                    return row;
+                }
+                let current = at
+                    .filter(|h| Spot::of(*target) == Some(h.at.spot) && r == h.at.row)
+                    .map(|h| h.k);
+                search::marked(row, query, current, look, here)
+            })
+            .collect()
     }
 
     // Where a hint for more is drawn, and where a click opens a background
@@ -1105,6 +1115,26 @@ impl LiveRows {
     fn push(&mut self, line: Line<'static>, id: Option<String>) {
         self.rows.push(line);
         self.ids.push(id);
+    }
+}
+
+// The row over the input line and the one under it wear the same paint; a part
+// clears its cells before painting them, so over a selection it is omitted.
+fn draw_statusline_parts(
+    frame: &mut ratatui::Frame,
+    area: Rect,
+    rows: &[super::statusline::StatuslineRow],
+) {
+    for (row_area, row) in area.rows().zip(rows) {
+        for (part, line) in &row.parts {
+            let part = Rect {
+                x: row_area.x + part.x,
+                y: row_area.y,
+                ..*part
+            };
+            frame.render_widget(ratatui::widgets::Clear, part);
+            frame.render_widget(line, part);
+        }
     }
 }
 

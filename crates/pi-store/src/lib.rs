@@ -25,6 +25,7 @@ pub mod status;
 pub mod statusline;
 pub mod text;
 pub mod theme;
+pub mod trust;
 
 /// How pi names itself to whatever it talks to over HTTP: a proxy's log reads
 /// this, so it is one value rather than a `name/version` written per client.

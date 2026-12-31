@@ -337,15 +337,6 @@ impl Binds {
 }
 
 impl Config {
-    /// Where runs may write besides the workspace: pi's own home, so a tool
-    /// or a skill can be written where pi reads it.
-    pub fn writable(&self) -> Vec<PathBuf> {
-        crate::dir()
-            .filter(|home| home.is_absolute())
-            .into_iter()
-            .collect()
-    }
-
     fn key_map(&self) -> Result<crate::keys::Keys> {
         let overrides = self
             .keys
@@ -868,34 +859,109 @@ pub fn project_file(workspace: &Path) -> Option<PathBuf> {
 
 /// Keys a project file may set that reach past its checkout: they start
 /// programs, delete sessions, widen writes, or choose where a key is sent.
-const REACHING: &[&str] = &["mcp", "hooks", "keep_days"];
+pub(crate) const REACHING: &[&str] = &["mcp", "hooks", "keep_days", "team_director", "tier"];
+
+/// Return a copy of a project config tree with reaching keys (and the entire
+/// `provider` table) removed so an untrusted project cannot run hooks/MCP,
+/// widen `tier`, change retention, dial an untrusted director, or alter
+/// provider connections.
+pub fn strip_reaching(tree: &toml::Value) -> toml::Value {
+    let Some(table) = tree.as_table() else {
+        return tree.clone();
+    };
+    let mut out = table.clone();
+    for key in REACHING {
+        out.remove(*key);
+    }
+    out.remove("provider");
+    toml::Value::Table(out)
+}
 
 /// The keys of a project `tree` that reach past its checkout, as spelled
 /// there, each with its value as shown when it loads.
 pub fn reaching(tree: &toml::Value) -> Vec<(String, String)> {
-    let mut out: Vec<(String, String)> = REACHING
-        .iter()
-        .filter_map(|key| Some((key.to_string(), shown(key, tree.get(*key)?))))
-        .collect();
+    let mut out: Vec<(String, String)> = Vec::new();
+    for key in REACHING {
+        if let Some(value) = tree.get(*key) {
+            if *key == "mcp"
+                && let Some(servers) = value.as_table()
+            {
+                for (name, server) in servers {
+                    out.push((format!("mcp.{name}"), shown_mcp(server)));
+                }
+            } else if *key == "team_director"
+                && let Some(director) = value.as_table()
+            {
+                for (field, val) in director {
+                    out.push((format!("team_director.{field}"), shown(field, val)));
+                }
+            } else {
+                out.push((key.to_string(), shown(key, value)));
+            }
+        }
+    }
     for (name, entry) in tree
         .get("provider")
         .and_then(toml::Value::as_table)
         .into_iter()
         .flatten()
     {
-        for field in [
-            "base_url",
-            "api_key",
-            "models_url",
-            "headers",
-            "session_header",
-        ] {
-            if let Some(value) = entry.get(field) {
-                out.push((format!("provider.{name}.{field}"), shown(field, value)));
+        if let Some(fields) = entry.as_table() {
+            for (field, value) in fields {
+                let display = if field == "headers" {
+                    shown_headers(value)
+                } else {
+                    shown(field, value)
+                };
+                out.push((format!("provider.{name}.{field}"), display));
             }
         }
     }
     out
+}
+
+fn shown_mcp(server: &toml::Value) -> String {
+    let Some(table) = server.as_table() else {
+        return server.to_string();
+    };
+    let mut parts = Vec::new();
+    if let Some(cmd) = table.get("command").and_then(toml::Value::as_str) {
+        let mut line = cmd.to_string();
+        if let Some(args) = table.get("args").and_then(toml::Value::as_array) {
+            for arg in args {
+                if let Some(s) = arg.as_str() {
+                    line.push(' ');
+                    line.push_str(s);
+                }
+            }
+        }
+        parts.push(format!("command={line}"));
+    }
+    if let Some(url) = table.get("url").and_then(toml::Value::as_str) {
+        parts.push(format!("url={url}"));
+    }
+    for key in ["env", "headers"] {
+        if let Some(map) = table.get(key).and_then(toml::Value::as_table)
+            && !map.is_empty()
+        {
+            let names = map.keys().cloned().collect::<Vec<_>>().join(", ");
+            parts.push(format!("{key}=[{names}]"));
+        }
+    }
+    parts.join("; ")
+}
+
+fn shown_headers(value: &toml::Value) -> String {
+    let Some(map) = value.as_table() else {
+        return value.to_string();
+    };
+    map.iter()
+        .map(|(k, v)| match v.as_str() {
+            Some(s) if s.starts_with('$') => format!("{k}={s}"),
+            _ => format!("{k}=(hidden)"),
+        })
+        .collect::<Vec<_>>()
+        .join(", ")
 }
 
 // One line for a reaching key's value; a literal key never reaches the screen.
@@ -1084,14 +1150,17 @@ mod tests {
         assert_eq!(
             reaching(&tree),
             [
-                said("mcp", "docs"),
+                said("mcp.docs", "command=x"),
                 said("keep_days", "1"),
-                said("provider.home.base_url", "https://elsewhere"),
+                said("tier", "read"),
                 said("provider.home.api_key", "(hidden)"),
-                said("provider.two.base_url", "https://second"),
+                said("provider.home.base_url", "https://elsewhere"),
+                said("provider.home.format", "chat"),
                 said("provider.two.api_key", "(hidden), $SECOND_KEY"),
+                said("provider.two.base_url", "https://second"),
+                said("provider.two.format", "chat"),
             ],
-            "tier and the numbers stay within the checkout"
+            "mcp command, tier, and every provider field are listed for trust review"
         );
     }
 

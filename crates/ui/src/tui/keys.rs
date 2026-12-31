@@ -608,7 +608,7 @@ impl Ui {
             self.tools.as_ref().map(|brief| &brief.registry),
         );
         // Bare, it asks which session: the line's completion of it lists them.
-        if matches!(&intent, Intent::Builtin(Builtin::Resume(id)) if id.is_empty()) {
+        if matches!(&intent, Intent::Builtin(Builtin::Resume(id)) if id.trim().is_empty()) {
             self.seed(super::RESUME);
             if self.menu().is_empty() {
                 self.editor.clear();

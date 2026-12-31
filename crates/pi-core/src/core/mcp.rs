@@ -73,6 +73,15 @@ impl tool::Source for Live {
 }
 
 impl Live {
+    /// Apply the workspace's configured servers when `enabled`, else stop them.
+    pub fn sync_if(&self, config: &Config, root: &Path, enabled: bool) {
+        if enabled {
+            self.sync(config, root);
+        } else {
+            self.sync(&Config::default(), root);
+        }
+    }
+
     /// Apply the workspace's configured servers, retaining unchanged connections.
     pub fn sync(&self, config: &Config, root: &Path) {
         let specs = specifications(config);

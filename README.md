@@ -71,11 +71,9 @@ from providers, and `/model` to see the locally known list.
 It runs `bash -c` anywhere, and pi never asks before a call.
 Under `exec`, `write` and `edit` can also change files anywhere.
 They do not refuse changes that `bash` could make.
-Under `write`, they can change files only inside the workspace and pi's home, after resolving symlinks.
+Under `write`, they can change files only inside the workspace, after resolving symlinks.
 
-The home is writable so the model can create tools and skills.
-This also lets it edit `~/.pi/settings.toml`.
-An edit there takes effect within a second.
+`hooks` and `mcp` only run under `exec`.
 
 A run has no turn limit.
 It ends when the model stops calling tools or you press Esc.
@@ -105,10 +103,14 @@ provider's `base_url` or `models_url`, it must also set `api_key`, `headers` and
 inherited.
 
 At startup, pi lists keys that affect resources outside the checkout under the
-banner. These include `mcp`, `hooks`, `keep_days`, and each provider's
-`base_url`, `models_url`, `api_key`, `headers` and `session_header`.
-pi also lists the checkout's script tools.
-Inspect both lists before you run pi in a checkout you did not write.
+banner. These include `mcp`, `hooks`, `keep_days`, `tier`, `team_director`,
+and every field under `provider.<name>`.
+pi also lists the checkout's script tools (and `.pi/.env` beside them).
+Until you approve the checkout with `/trust allow`, pi skips those project
+keys, `.pi/.env`, and scripts; approval is tied to a SHA-256 fingerprint (covering
+resolved symlink targets and mode bits) stored in `~/.pi/trusted.toml` and is
+invalidated if any of them changes.
+Use `/trust` to inspect them and `/trust revoke` to remove approval.
 
 You do not need to restart pi after a settings change.
 If the file does not parse, pi reports it once and keeps the old configuration.

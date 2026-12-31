@@ -113,7 +113,7 @@ fn start(
     let mut child = spawn(&mut cmd)?;
     // Ours alone from here, or its end never reads EOF.
     drop(theirs);
-    let guard = child.id().map(Group);
+    let guard = child.id().map(Group::new);
 
     let mut stdin = child.stdin.take().expect("stdin is piped");
     // Fed from a detached task: EOF must reach the child when the write
@@ -158,14 +158,18 @@ pub async fn foreground(
         told: _told,
         out,
         holding: _holding,
-        guard: _guard,
+        mut guard,
     } = start(cmd, input, ctx, None)?;
     let group = child.id();
     let limit = timeout.min(MAX_RUN);
     let deadline = tokio::time::sleep(limit);
     tokio::pin!(deadline);
     let mut waiting: Option<(Id, Answer)> = None;
-    let mut exit = Box::pin(async { (child.wait().await, streams.checked(group).await) });
+    let mut exit = Box::pin(async {
+        let status = child.wait().await;
+        let captures = streams.checked(group, &mut guard).await;
+        (status, captures)
+    });
     let late = loop {
         tokio::select! {biased;
             ()=ctx.cancel.cancelled()=>break false,
@@ -191,6 +195,7 @@ pub async fn foreground(
     };
     drop(exit);
     put_down(&mut child, group).await;
+    Group::disarm(&mut guard);
     if !late {
         return Err(ToolError::Cancelled);
     }
@@ -307,18 +312,19 @@ pub(crate) fn background(
     execution.watch(streams.peek());
     execution.channel().listen(told);
     tokio::spawn(async move {
-        let _guard = guard;
+        let mut guard = guard;
         let group = child.id();
         let mut spoke = false;
         let limit = timeout.map(|d| d.min(MAX_RUN));
         let expires = limit.map(|d| tokio::time::Instant::now() + d);
         let status = loop {
             tokio::select! {biased;
-                ()=stop.cancelled()=>{put_down(&mut child,group).await;return;}
+                ()=stop.cancelled()=>{put_down(&mut child,group).await;Group::disarm(&mut guard);return;}
                 _=past(expires)=>{
                     // A command that exited at the deadline keeps its own verdict.
                     if let Ok(Some(status))=child.try_wait(){break Ok(status);}
                     put_down(&mut child,group).await;
+                    Group::disarm(&mut guard);
                     let ms=limit.expect("a deadline arm has one").as_millis() as u64;
                     let why=format!("{} (the command did not exit on its own)",
                         ToolError::Timeout{ms,printed:streams.printed().await});
@@ -333,9 +339,18 @@ pub(crate) fn background(
                 status=child.wait()=>break status,
             }
         };
-        let captures = tokio::select! {biased;
-            ()=stop.cancelled()=>{reap(group).await;return;}
-            captures=streams.checked(group)=>captures,
+        let captures = {
+            let checked = streams.checked(group, &mut guard);
+            tokio::pin!(checked);
+            tokio::select! {biased;
+                ()=stop.cancelled()=>None,
+                captures=&mut checked=>Some(captures),
+            }
+        };
+        let Some(captures) = captures else {
+            reap(group).await;
+            Group::disarm(&mut guard);
+            return;
         };
         let code = match &status {
             Ok(status) => status.code().unwrap_or(-1),

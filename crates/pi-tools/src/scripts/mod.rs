@@ -47,8 +47,10 @@ pub struct Dir {
     seen: Stamped<Seen>,
     shell: Option<Arc<Bash>>,
     asks: Arc<dyn Ask>,
+    guard: Option<Arc<dyn Fn() -> bool + Send + Sync>>,
 }
 
+#[derive(Default)]
 struct Seen {
     tools: Vec<Arc<dyn Tool>>,
     services: Vec<Service>,
@@ -91,7 +93,15 @@ impl Dir {
             seen: Stamped::default(),
             shell: None,
             asks: Arc::new(NoOne),
+            guard: None,
         }
+    }
+
+    /// Gate live script exposure behind `guard` so untrusted or tampered
+    /// directories return no tools or services.
+    pub fn with_guard(mut self, guard: Arc<dyn Fn() -> bool + Send + Sync>) -> Self {
+        self.guard = Some(guard);
+        self
     }
 
     /// Arm script wrappers with the same shell and question service as their caller.
@@ -101,6 +111,7 @@ impl Dir {
             seen: Stamped::default(),
             shell: Some(shell),
             asks,
+            guard: self.guard.clone(),
         }
     }
 
@@ -115,6 +126,9 @@ impl Dir {
     }
 
     fn fresh<T>(&self, read: impl FnOnce(&Seen) -> T) -> T {
+        if self.guard.as_ref().is_some_and(|guard| !guard()) {
+            return read(&Seen::default());
+        }
         self.seen.read(stamps(&self.dir), || self.build(), read)
     }
 

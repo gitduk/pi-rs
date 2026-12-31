@@ -469,17 +469,26 @@ impl Agent {
 
             // Two providers accept an oversized request instead of refusing:
             // one silently, one by truncating — both look like success.
-            let window = self.model.spec.context_window as usize;
             let silently_truncated = prompt > window
                 || (done.stop == llm::StopReason::MaxTokens && done.usage.output == 0);
             if silently_truncated && scale > SQUEEZE.powi(MAX_SQUEEZE as i32) {
                 scale *= SQUEEZE;
-                reporter
-                    .report(Event::Refit(format!(
+                let why = if prompt > window {
+                    format!(
                         "the provider took {prompt} input tokens against a {window}-token window \
-                     and answered from a truncated prompt; tightening the budget"
-                    )))
-                    .await;
+                         and answered from a truncated prompt; tightening the budget"
+                    )
+                } else if prompt > 0 {
+                    format!(
+                        "the provider stopped at the output limit with 0 output tokens after \
+                         {prompt} input tokens; tightening the budget"
+                    )
+                } else {
+                    "the provider stopped at the output limit with 0 output tokens; \
+                     tightening the budget"
+                        .to_string()
+                };
+                reporter.report(Event::Refit(why)).await;
             }
 
             // Sizes beside the stop: a reply that ends after two words reads

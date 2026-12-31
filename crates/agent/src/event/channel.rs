@@ -73,16 +73,24 @@ pub fn channel() -> (Sender, Receiver) {
     (Sender(shared.clone()), Receiver(shared))
 }
 
+impl Shared {
+    fn state(&self) -> std::sync::MutexGuard<'_, State> {
+        self.state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+}
+
 impl Clone for Sender {
     fn clone(&self) -> Self {
-        self.0.state.lock().expect("event channel poisoned").senders += 1;
+        self.0.state().senders += 1;
         Self(self.0.clone())
     }
 }
 
 impl Drop for Sender {
     fn drop(&mut self) {
-        self.0.state.lock().expect("event channel poisoned").senders -= 1;
+        self.0.state().senders -= 1;
         self.0.readable.wake();
     }
 }
@@ -109,12 +117,7 @@ impl Sender {
     }
 
     fn enqueue(&self, event: Event, bytes: usize) -> Result<(), TrySendError<Event>> {
-        let result = self
-            .0
-            .state
-            .lock()
-            .expect("event channel poisoned")
-            .enqueue(event, bytes);
+        let result = self.0.state().enqueue(event, bytes);
         if result.is_ok() {
             self.0.readable.wake();
         }
@@ -123,7 +126,7 @@ impl Sender {
 
     pub(super) fn latest(&self, event: Event) {
         let bytes = event.retained_bytes();
-        let mut state = self.0.state.lock().expect("event channel poisoned");
+        let mut state = self.0.state();
         if let Some(at) = state.queue.iter().position(|(old, _)| event.replaces(old)) {
             let (_, old_bytes) = state.queue.remove(at).expect("located progress");
             state.bytes -= old_bytes;
@@ -139,7 +142,7 @@ impl Sender {
 
 impl Receiver {
     pub fn try_recv(&mut self) -> Result<Event, TryRecvError> {
-        let mut state = self.0.state.lock().expect("event channel poisoned");
+        let mut state = self.0.state();
         if let Some((event, bytes)) = state.queue.pop_front() {
             state.bytes -= bytes;
             drop(state);
@@ -168,7 +171,7 @@ impl Receiver {
 
 impl Drop for Receiver {
     fn drop(&mut self) {
-        let mut state = self.0.state.lock().expect("event channel poisoned");
+        let mut state = self.0.state();
         state.closed = true;
         state.queue.clear();
         state.bytes = 0;
