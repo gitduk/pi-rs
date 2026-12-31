@@ -15,11 +15,11 @@ Releases before 3.0.0 are recorded in the commit history, not here.
   implicitly including `$PI_HOME` (`~/.pi`).
 - Project-level reaching settings (`mcp`, `hooks`, `keep_days`, `tier`,
   `team_director`, and `provider.*`), `.pi/tools/`, and sibling `.pi/.env`
-  are now skipped until explicitly approved with `/trust allow`. Approval is
+  are now skipped until explicitly approved with `/trust`. Approval is
   keyed by canonical project root and a SHA-256 fingerprint (covering resolved
   symlink targets and mode bits) in `$PI_HOME/trusted.toml` under an exclusive
-  file lock. Use `/trust` to review exact commands, URLs, scripts, and
-  redacted headers/keys, and `/trust revoke` to remove approval.
+  file lock. `/status` shows the trust state and exact commands, URLs, scripts,
+  and redacted headers/keys; `/untrust` removes approval.
 - `hooks` and `mcp` now run only under `--tier exec`.
 - Replaced derived `Debug` impls on `llm::mask` types (`Mask`, `Entry`,
   `Restorer`, `Armed`, `Sessions`) so keys and secret values are never printed

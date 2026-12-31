@@ -70,8 +70,10 @@ pub enum Builtin {
     Edit(String),
     // Bare, the MCP servers and their tools; `restart [name]` reconnects.
     Mcp(String),
-    // Review, allow, or revoke trust for this project's reaching settings and tools.
+    // Trust this project's current reaching settings, `.pi/.env`, and `.pi/tools/`.
     Trust(String),
+    // Remove saved trust for this project.
+    Untrust(String),
     // `/new` and whatever else the surface asks it by are one variant: a fresh
     // session on a fresh team, old one kept on disk, screen rebuilt empty.
     New,
@@ -122,14 +124,18 @@ impl Intent {
             // A restart drops only the servers' connections, never the run's.
             Intent::Builtin(Builtin::Mcp(_)) => Fate::Now,
             // Bare, these only list what there is.
-            Intent::Builtin(Builtin::Resume(name) | Builtin::Mv(name) | Builtin::Trust(name))
+            Intent::Builtin(Builtin::Resume(name) | Builtin::Mv(name))
                 if name.trim().is_empty() =>
             {
                 Fate::Now
             }
-            Intent::Builtin(Builtin::Trust(_)) => {
-                Fate::Refused("/trust changes project permissions — stop the run first")
+            Intent::Builtin(Builtin::Trust(arg)) if arg.trim().is_empty() => {
+                Fate::Refused("/trust changes project trust — stop the run first")
             }
+            Intent::Builtin(Builtin::Untrust(arg)) if arg.trim().is_empty() => {
+                Fate::Refused("/untrust changes project trust — stop the run first")
+            }
+            Intent::Builtin(Builtin::Trust(_) | Builtin::Untrust(_)) => Fate::Now,
             Intent::Builtin(Builtin::Resume(_)) => Fate::Refused(
                 "/resume would replace the transcript this run is writing — stop the run first",
             ),

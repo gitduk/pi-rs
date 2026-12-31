@@ -420,7 +420,8 @@ pub fn resolve(
         ));
     } else if !settings.project_trusted() {
         notes.push(
-            "untrusted project settings/tools skipped — run /trust to review and allow".to_string(),
+            "untrusted project settings/tools skipped — check /status, run /trust to enable"
+                .to_string(),
         );
     }
 

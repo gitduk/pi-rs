@@ -216,23 +216,15 @@ pub(crate) const BUILTIN: &[Command] = &[
     ),
     Command::builtin(
         "/trust",
-        Args::Subcommands {
-            commands: &[
-                Subcommand {
-                    word: "allow",
-                    help: "trust this project's current reaching settings and tools",
-                    args: Args::None,
-                },
-                Subcommand {
-                    word: "revoke",
-                    help: "remove saved trust for this project",
-                    args: Args::None,
-                },
-            ],
-            fallback: None,
-        },
-        "inspect, allow, or revoke trust for project settings and tool scripts",
+        Args::None,
+        "trust this project's current settings, .pi/.env, and tool scripts",
         |_, rest| Intent::Builtin(Builtin::Trust(rest)),
+    ),
+    Command::builtin(
+        "/untrust",
+        Args::None,
+        "remove saved trust for this project",
+        |_, rest| Intent::Builtin(Builtin::Untrust(rest)),
     ),
     Command::builtin(
         "/status",

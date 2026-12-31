@@ -512,6 +512,7 @@ impl Core {
             Builtin::Effort(arg) => Step::Notice(notice(self.effort(&arg))),
             Builtin::Mcp(arg) => self.mcp().command(&arg),
             Builtin::Trust(arg) => self.trust_step(&arg),
+            Builtin::Untrust(arg) => self.untrust_step(&arg),
             Builtin::New => match self.new_session() {
                 Ok(said) => Step::Swap(said),
                 Err(why) => Step::Notice(why),

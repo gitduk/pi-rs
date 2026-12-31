@@ -78,6 +78,25 @@ impl Core {
         let tier = format!("{:?}", resolved.ceiling).to_lowercase();
         rows.push(Row::new(["tier", &tier]));
         rows.push(Row::new(["workspace".into(), home_relative(root)]));
+        match super::settings::project_trust(root) {
+            Ok((project, tools_dir, trust)) if trust.has_reaching || trust.error.is_some() => {
+                let state = if let Some(err) = &trust.error {
+                    format!("error: {err}")
+                } else if trust.trusted {
+                    format!("trusted ({})", &trust.digest[..12])
+                } else {
+                    "not trusted — run /trust to enable".to_string()
+                };
+                rows.push(Row::new(["trust".into(), state]));
+                for line in super::settings::trust_details(project.as_ref(), tools_dir.as_deref()) {
+                    rows.push(Row::new([String::new(), line]));
+                }
+            }
+            Ok(_) => {}
+            Err(why) => {
+                rows.push(Row::new(["trust".into(), why]));
+            }
+        }
         let extra = session.workspace().write_roots();
         if tool::Tier::Write.under(resolved.ceiling)
             && session.workspace().fenced()

@@ -106,11 +106,11 @@ At startup, pi lists keys that affect resources outside the checkout under the
 banner. These include `mcp`, `hooks`, `keep_days`, `tier`, `team_director`,
 and every field under `provider.<name>`.
 pi also lists the checkout's script tools (and `.pi/.env` beside them).
-Until you approve the checkout with `/trust allow`, pi skips those project
-keys, `.pi/.env`, and scripts; approval is tied to a SHA-256 fingerprint (covering
-resolved symlink targets and mode bits) stored in `~/.pi/trusted.toml` and is
-invalidated if any of them changes.
-Use `/trust` to inspect them and `/trust revoke` to remove approval.
+Until you run `/trust`, pi skips those project keys, `.pi/.env`, and scripts;
+approval is tied to a SHA-256 fingerprint (covering resolved symlink targets
+and mode bits) stored in `~/.pi/trusted.toml` and is invalidated if any of them
+changes. `/status` shows the trust state and details; `/untrust` removes
+approval.
 
 You do not need to restart pi after a settings change.
 If the file does not parse, pi reports it once and keeps the old configuration.
