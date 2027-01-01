@@ -7,7 +7,7 @@ session store or the tool script protocol changed shape.
 
 Releases before 3.0.0 are recorded in the commit history, not here.
 
-## Unreleased
+## 3.3.4 - 2027-01-01
 
 ### Added
 
