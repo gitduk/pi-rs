@@ -63,6 +63,15 @@ impl Tui {
                 );
                 return false;
             }
+            (Origin::Input(_), Intent::Builtin(command)) if command.requires_local_input() => {
+                self.drivers.started(request, false);
+                self.complete(
+                    request,
+                    Output::Notice(String::new()),
+                    Outcome::Failed("this command requires local input".into()),
+                );
+                return false;
+            }
             (_, intent) => execution::dispatch(&mut self.core, intent),
         };
         self.reconcile(was);

@@ -424,6 +424,12 @@ impl Ctx {
         self
     }
 
+    pub fn reanchor_recorder(&mut self, anchor: u64) {
+        if let Some(next) = self.recorder.as_ref().and_then(|r| r.reanchor(anchor)) {
+            self.recorder = Some(next);
+        }
+    }
+
     /// Detach any write-ahead recorder so later work cannot log against the
     /// caller's turn.
     pub fn without_recorder(mut self) -> Self {

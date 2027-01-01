@@ -93,7 +93,11 @@ impl Core {
 
     pub(super) fn try_reload_at(&mut self, at: usize) -> Result<Vec<String>, String> {
         let root = self.sessions.at(at).root().to_path_buf();
-        // Held apart until adopted: a reload refused leaves the files in force.
+        // A failed reload must not leave revoked services accepting requests.
+        let env = self.sessions[at].environment();
+        if env.settings.approval_revoked() {
+            env.mcp.sync_if(&env.config, &root, false);
+        }
         let settings = Settings::load(self.pinned.config.as_deref(), &root)
             .map_err(|e| format!("nothing reloaded — {}", refused("reload", e)))?;
         let before = self.sessions.at(at).resolved().endpoint.clone();
@@ -166,11 +170,12 @@ impl Core {
             resolved.watched = self.sessions.at(at).resolved().watched.clone();
         }
         resolved.catalog_generation = self.catalog.generation();
-        // The model stays; its entry is re-read via the same `dial` path.
-        // A failed dial keeps the old transport rather than refusing the file.
-        let running = self.sessions.at(at).agent().spec().clone();
-        let (replacement, notes) = super::dial::replacement(&self.pinned, &config, &running.model);
-        let retarget = replacement.map(|dialled| (dialled.transport, dialled.spec));
+        let session = &self.sessions[at];
+        let approval_lost = settings
+            .as_ref()
+            .is_some_and(|next| session.environment().settings.loses_approval_to(next));
+        let (replacement, notes) =
+            super::dial::replacement(&self.pinned, &config, session.agent().spec(), approval_lost);
         // The compactor holds the summarizer's connection, so it's rebuilt
         // here or `summarize_model`/`idle_timeout` never follow a reload.
         let retry = crate::core::retry(&config);
@@ -192,8 +197,8 @@ impl Core {
             host,
             |ag| {
                 ag.compactor = std::sync::Arc::new(agent::Summarizing::new(writer, idle));
-                if let Some((transport, spec)) = retarget {
-                    ag.retarget(transport, spec);
+                if let Some(dialled) = replacement {
+                    ag.retarget(dialled.transport, dialled.spec);
                 }
             },
         );
@@ -285,7 +290,22 @@ impl Core {
             format!("{} was not trusted", trust_root.display())
         }];
         lines.extend(self.reload());
+        for at in 0..self.sessions.all().len() {
+            if at != self.sessions.front()
+                && let Err(why) = self.check_approval(at)
+            {
+                lines.push(why);
+            }
+        }
         Step::Notice(lines.join("\n"))
+    }
+
+    pub(crate) fn check_approval(&mut self, at: usize) -> Result<(), String> {
+        if self.sessions[at].environment().settings.approval_revoked() {
+            self.try_reload_at(at)
+                .map_err(|why| format!("project approval revoked — {why}"))?;
+        }
+        Ok(())
     }
 
     /// `/edit`: bare, the files it offers; with a name, that file to open.

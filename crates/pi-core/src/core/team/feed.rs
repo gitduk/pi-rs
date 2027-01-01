@@ -260,18 +260,9 @@ impl Feed {
         if !self.entries.iter().any(|e| e.withdrawn()) {
             return Vec::new();
         }
-        let entries = Arc::make_mut(&mut self.entries);
-        let mut removed = Vec::new();
-        let mut kept = Vec::with_capacity(entries.len());
-        for entry in entries.drain(..) {
-            if entry.withdrawn() {
-                removed.push(entry);
-            } else {
-                kept.push(entry);
-            }
-        }
-        *entries = kept;
-        removed
+        Arc::make_mut(&mut self.entries)
+            .extract_if(.., |entry| entry.withdrawn())
+            .collect()
     }
 
     pub(super) fn restore_entries(&mut self, restored: Vec<Arc<TeamEntry>>) -> bool {

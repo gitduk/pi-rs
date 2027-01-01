@@ -521,7 +521,7 @@ impl Session {
                     Arc::new(crate::core::mcp::McpHost::new(
                         ask,
                         self.root().to_path_buf(),
-                        self.checkout.agent.clone(),
+                        &self.checkout.agent,
                         retry.idle,
                         self.id().to_owned(),
                     ))

@@ -76,7 +76,8 @@ impl Drop for LoginGuard {
 pub(crate) struct McpHost {
     ask: Arc<dyn ::execution::channel::Ask>,
     root: PathBuf,
-    agent: Arc<agent::Agent>,
+    model: Arc<agent::Model>,
+    meter: Arc<llm::meter::Meter>,
     idle: std::time::Duration,
     session_id: String,
     sampling_permits: Arc<tokio::sync::Semaphore>,
@@ -86,14 +87,15 @@ impl McpHost {
     pub(crate) fn new(
         ask: Arc<dyn ::execution::channel::Ask>,
         root: PathBuf,
-        agent: Arc<agent::Agent>,
+        agent: &agent::Agent,
         idle: std::time::Duration,
         session_id: String,
     ) -> Self {
         Self {
             ask,
             root,
-            agent,
+            model: agent.model.clone(),
+            meter: agent.meter.clone(),
             idle,
             session_id,
             sampling_permits: Arc::new(tokio::sync::Semaphore::new(MAX_CONCURRENT_SAMPLING)),
@@ -273,88 +275,54 @@ impl mcp::Host for McpHost {
                     if let Some(def) = default_hint(&field.kind) {
                         prompt.push_str(&format!(" (default: {def})"));
                     }
-                    let (options, skip_token) = match &field.kind {
-                        mcp::ElicitFieldKind::Choice { options, .. } => {
-                            let mut opts = options.clone();
-                            let skip = if !field.required
-                                && opts.len() < crate::core::question::MAX_OPTIONS
-                            {
-                                let token = skip_label(&opts);
-                                opts.push(token.clone());
-                                Some(token)
-                            } else {
-                                None
-                            };
-                            (opts, skip)
-                        }
-                        mcp::ElicitFieldKind::Boolean { .. } => {
-                            let mut opts = vec!["true".into(), "false".into()];
-                            let skip = if !field.required {
-                                let token = skip_label(&opts);
-                                opts.push(token.clone());
-                                Some(token)
-                            } else {
-                                None
-                            };
-                            (opts, skip)
-                        }
+                    let mut options = match &field.kind {
+                        mcp::ElicitFieldKind::Choice { options, .. } => options.clone(),
+                        mcp::ElicitFieldKind::Boolean { .. } => vec!["true".into(), "false".into()],
                         mcp::ElicitFieldKind::Text { .. } | mcp::ElicitFieldKind::Number { .. } => {
-                            if field.required {
-                                (Vec::new(), None)
-                            } else {
-                                let token = "(skip)".to_string();
-                                (vec![token.clone()], Some(token))
-                            }
+                            Vec::new()
                         }
                     };
+                    let skip_token = (!field.required
+                        && options.len() < crate::core::question::MAX_OPTIONS)
+                        .then(|| {
+                            let token = skip_label(&options);
+                            options.push(token.clone());
+                            token
+                        });
 
-                    let mut current_prompt = prompt.clone();
-                    let value = {
-                        let mut parsed = None;
-                        for attempt in 0..2 {
-                            let reply = match self
-                                .prompt_user(server, current_prompt.clone(), options.clone())
-                                .await
-                            {
-                                Ok(Some(r)) => r,
-                                Ok(None) => return mcp::ElicitOutcome::Cancel,
-                                Err(why) => {
-                                    tracing::warn!(target: "pi::mcp", server, field = %field.name, error = %why, "elicitation prompt failed");
-                                    return mcp::ElicitOutcome::Cancel;
-                                }
-                            };
-                            let reply = reply.trim();
-                            if !field.required
-                                && (reply.is_empty()
-                                    || skip_token.as_deref().is_some_and(|s| s == reply))
-                            {
-                                break;
+                    for attempt in 0..2 {
+                        let reply = match self
+                            .prompt_user(server, prompt.clone(), options.clone())
+                            .await
+                        {
+                            Ok(Some(r)) => r,
+                            Ok(None) => return mcp::ElicitOutcome::Cancel,
+                            Err(why) => {
+                                tracing::warn!(target: "pi::mcp", server, field = %field.name, error = %why, "elicitation prompt failed");
+                                return mcp::ElicitOutcome::Cancel;
                             }
-                            if field.required && reply.is_empty() {
-                                if attempt == 0 {
-                                    current_prompt = format!("{prompt}\n(value is required)");
-                                    continue;
-                                }
-                                return mcp::ElicitOutcome::Decline;
-                            }
+                        };
+                        let reply = reply.trim();
+                        if !field.required
+                            && (reply.is_empty() || skip_token.as_deref() == Some(reply))
+                        {
+                            break;
+                        }
+                        let error = if reply.is_empty() {
+                            "value is required".to_string()
+                        } else {
                             match parse_elicit_value(&field.kind, reply) {
-                                Ok(v) => {
-                                    parsed = Some(v);
+                                Ok(value) => {
+                                    answers.insert(field.name, value);
                                     break;
                                 }
-                                Err(reason) => {
-                                    if attempt == 0 {
-                                        current_prompt = format!("{prompt}\n(invalid: {reason})");
-                                        continue;
-                                    }
-                                    return mcp::ElicitOutcome::Decline;
-                                }
+                                Err(reason) => format!("invalid: {reason}"),
                             }
+                        };
+                        if attempt == 1 {
+                            return mcp::ElicitOutcome::Decline;
                         }
-                        parsed
-                    };
-                    if let Some(v) = value {
-                        answers.insert(field.name, v);
+                        prompt.push_str(&format!("\n({error})"));
                     }
                 }
                 mcp::ElicitOutcome::Accept(Some(serde_json::Value::Object(answers)))
@@ -373,7 +341,7 @@ impl mcp::Host for McpHost {
             .await
             .map_err(|_| "sampling host closed".to_string())?;
         let max_tokens = request.max_tokens.clamp(1, 4096);
-        let (wire, spec) = (self.agent.wire(), self.agent.spec());
+        let (wire, spec) = (self.model.wire(&self.meter), &self.model.spec);
         let model = spec.wire_model().to_string();
         let msg_count = request.messages.len();
         let input_bytes: usize = request.messages.iter().map(|m| m.text.len()).sum::<usize>()
@@ -690,6 +658,9 @@ impl Live {
             },
             ["logout", server] => {
                 let result = servers.oauth_target(server).and_then(|(url, _, dir, _)| {
+                    let _guard = self
+                        .try_begin_login(server)
+                        .ok_or_else(|| format!("OAuth login in progress for `{server}`"))?;
                     let removed = mcp::oauth::logout(&dir, server, &url)?;
                     if removed {
                         servers.restart(Some(server))?;

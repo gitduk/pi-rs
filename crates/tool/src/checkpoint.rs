@@ -21,6 +21,11 @@ pub enum BeforeWrite<'a> {
 
 /// Observes file writes and untracked mutations performed during a run.
 pub trait Recorder: Send + Sync {
+    /// Start a separate recording scope for subsequent calls, if supported.
+    fn reanchor(&self, _anchor: u64) -> Option<std::sync::Arc<dyn Recorder>> {
+        None
+    }
+
     /// Record `path`'s pre-write state while the file lock is held.
     ///
     /// Returning `Err` tells the caller the snapshot could not be persisted;

@@ -324,8 +324,15 @@ impl Core {
         let mut ag = (**agent).clone();
         // Before `arm`, which hands the meter on to the subagent it builds.
         ag.meter = Arc::default();
-        let (replacement, notes) =
-            crate::core::dial::replacement(&self.pinned, &config, &ag.spec().model);
+        let (replacement, notes) = crate::core::dial::replacement(
+            &self.pinned,
+            &config,
+            ag.spec(),
+            self.sessions[like]
+                .environment()
+                .settings
+                .loses_approval_to(&settings),
+        );
         resolved.notes.extend(notes);
         if let Some(dialled) = replacement {
             ag.retarget(dialled.transport, dialled.spec);
@@ -375,7 +382,7 @@ impl Core {
                     crate::core::mcp::McpHost::new(
                         ask,
                         session.root().to_path_buf(),
-                        session.checkout.agent.clone(),
+                        &session.checkout.agent,
                         retry.idle,
                         session.id().to_owned(),
                     ),

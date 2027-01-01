@@ -1,4 +1,6 @@
 use super::*;
+use anyhow::Context;
+use llm::figures::count;
 
 pub(super) struct Written {
     save: Save,
@@ -277,7 +279,7 @@ impl Core {
         &self,
         entry: agent::session::EntryId,
     ) -> anyhow::Result<Option<RewindPreview>> {
-        let Some(session) = self.sessions.ahead().state.transcript.home() else {
+        let Some(session) = self.sessions.ahead().session() else {
             return Ok(None);
         };
         if !session.entries().iter().any(|e| e.id() == entry) {
@@ -289,6 +291,10 @@ impl Core {
         let fenced = self.session().ctx().workspace.fenced();
         let plan = self.checkpoints().plan(cut, root, fenced)?;
         Ok(Some(RewindPreview {
+            session: self.session().id().to_owned(),
+            root: root.to_owned(),
+            entries: session.entries().len(),
+            next: session.next_id(),
             entry,
             unsent,
             plan,
@@ -302,7 +308,38 @@ impl Core {
         entry: agent::session::EntryId,
         mode: RewindMode,
     ) -> (Rewound, Vec<String>, anyhow::Result<()>) {
-        let Some(session) = self.sessions.ahead_mut().state.transcript.home_mut() else {
+        self.rewind_checked(entry, mode, None)
+    }
+
+    pub fn rewind_confirmed(
+        &mut self,
+        preview: RewindPreview,
+        mode: RewindMode,
+    ) -> (Rewound, Vec<String>, anyhow::Result<()>) {
+        match self.rewind_preview(preview.entry) {
+            Ok(Some(now)) if now == preview => {
+                self.rewind_checked(preview.entry, mode, Some(preview.plan))
+            }
+            Ok(_) => (
+                Rewound::Nothing,
+                vec!["conversation or files changed — review the rewind again".into()],
+                Ok(()),
+            ),
+            Err(e) => (
+                Rewound::Nothing,
+                Vec::new(),
+                Err(e.context("rewind cancelled during recheck")),
+            ),
+        }
+    }
+
+    fn rewind_checked(
+        &mut self,
+        entry: agent::session::EntryId,
+        mode: RewindMode,
+        confirmed: Option<session::checkpoints::RestorePlan>,
+    ) -> (Rewound, Vec<String>, anyhow::Result<()>) {
+        let Some(session) = self.sessions.ahead().session() else {
             return (Rewound::Nothing, Vec::new(), Ok(()));
         };
         let Some(pos) = session.entries().iter().position(|e| e.id() == entry) else {
@@ -314,64 +351,59 @@ impl Core {
         let removed_entries = session.entries()[cut_at..].to_vec();
         let prev_next_id = session.next_id();
         let prev_interrupted = session.stopped().cloned();
-        let sources: Vec<_> = session.entries()[pos..]
-            .iter()
-            .filter_map(|e| e.prompt())
-            .flat_map(|p| &p.context)
-            .cloned()
-            .collect();
-
         let cp = self.checkpoints();
-        let root = self.session().root().to_path_buf();
-        let fenced = self.session().ctx().workspace.fenced();
         let mut notes = Vec::new();
         let mut redo_files = Vec::new();
         let mut removed_records = Vec::new();
-        let mut files_rewound = false;
-        let mut cp_err: Option<anyhow::Error> = None;
+        let policy = mode.policy();
+        // Even if updating the log fails, save redo for files already restored.
+        let mut checkpoint = policy.map_or(Ok(()), |policy| {
+            let root = self.session().root();
+            let ctx = self.session().ctx();
+            let fenced = ctx.workspace.fenced();
+            let plan = match confirmed {
+                Some(plan) => plan,
+                None => cp
+                    .plan(cut, root, fenced)
+                    .context("checkpoint plan failed")?,
+            };
+            let report = cp
+                .apply(&plan, policy, root, fenced)
+                .context("checkpoint restore failed")?;
+            refresh_viewed(ctx, &report.touched);
+            notes = describe_files(&report);
+            plan.append_warnings(&mut notes);
+            redo_files = report.redo_files;
+            removed_records = cp
+                .take_cut(cut, &report.kept_paths)
+                .context("checkpoint log update failed")?;
+            Ok(())
+        });
 
-        if let Some(policy) = mode.policy() {
-            files_rewound = true;
-            match cp.plan(cut, &root, fenced) {
-                Ok(plan) => match cp.apply(&plan, policy, &root, fenced) {
-                    Ok(report) => {
-                        refresh_viewed(self.session().ctx(), &report.touched);
-                        notes.extend(describe_apply(&report, &plan));
-                        redo_files = report.redo_files;
-                        match cp.take_cut(cut, &report.kept_paths) {
-                            Ok(removed) => removed_records = removed,
-                            Err(e) => cp_err = Some(e.context("checkpoint log update failed")),
-                        }
-                    }
-                    Err(e) => cp_err = Some(e.context("checkpoint restore failed")),
-                },
-                Err(e) => cp_err = Some(e.context("checkpoint plan failed")),
-            }
-        }
-
-        let withdrawn_entries = self.team.withdraw(sources.iter());
+        let sources = session.entries()[pos..]
+            .iter()
+            .filter_map(|e| e.prompt())
+            .flat_map(|p| &p.context);
+        let withdrawn_entries = self.team.withdraw(sources);
         let withdrawn = !withdrawn_entries.is_empty();
         let mut withdrawn_team = Vec::new();
         for entry in &withdrawn_entries {
             match serde_json::to_value(entry.as_ref()) {
                 Ok(value) => withdrawn_team.push(value),
                 Err(e) => {
-                    cp_err = Some(match cp_err {
-                        Some(prev) => anyhow::anyhow!("{prev:#} / team redo serialize: {e}"),
-                        None => anyhow::anyhow!("team redo serialize: {e}"),
-                    });
+                    checkpoint = merge_err(checkpoint, anyhow::anyhow!("team redo serialize: {e}"));
                 }
             }
         }
         let Some(session) = self.sessions.ahead_mut().state.transcript.home_mut() else {
-            return (Rewound::Nothing, notes, cp_err.map_or(Ok(()), Err));
+            return (Rewound::Nothing, notes, checkpoint);
         };
         let removed = match unsent {
             Some(_) => session.rollback_before(entry),
             None => session.rollback_to(entry),
         };
         if removed == 0 {
-            return (Rewound::Nothing, notes, cp_err.map_or(Ok(()), Err));
+            return (Rewound::Nothing, notes, checkpoint);
         }
         let post_entries_len = session.entries().len();
         let post_next_id = session.next_id();
@@ -386,7 +418,7 @@ impl Core {
         let redo_saved = cp.save_redo(&session::checkpoints::RedoState {
             files: redo_files,
             removed_records,
-            files_rewound,
+            files_rewound: policy.is_some(),
             removed_entries,
             withdrawn_team,
             prev_next_id,
@@ -404,7 +436,7 @@ impl Core {
                 saved = merge_err(saved, e.context("redo snapshot not saved"));
             }
         }
-        if let Some(e) = cp_err {
+        if let Err(e) = checkpoint {
             saved = merge_err(saved, e);
         }
 
@@ -426,11 +458,17 @@ impl Core {
             Ok(None) => return (Rewound::Nothing, vec!["nothing to redo".into()], Ok(())),
             Err(e) => return (Rewound::Nothing, Vec::new(), Err(e)),
         };
-        let Some(session) = self.sessions.ahead().state.transcript.home() else {
+        let Some(session) = self.sessions.ahead().session() else {
             return (Rewound::Nothing, Vec::new(), Ok(()));
         };
-        if session.entries().len() != redo.post_entries_len
-            || session.next_id() != redo.post_next_id
+        let new_entries_len = redo.post_entries_len + redo.removed_entries.len();
+        // A failed save may leave the restored transcript in memory or on disk.
+        let already_restored = session.entries().len() == new_entries_len
+            && session.next_id() == redo.prev_next_id
+            && session.entries().ends_with(&redo.removed_entries);
+        if !already_restored
+            && (session.entries().len() != redo.post_entries_len
+                || session.next_id() != redo.post_next_id)
         {
             return (
                 Rewound::Nothing,
@@ -439,85 +477,72 @@ impl Core {
             );
         }
 
-        let root = self.session().root().to_path_buf();
-        let fenced = self.session().ctx().workspace.fenced();
         let mut notes = Vec::new();
-        let mut cp_err: Option<anyhow::Error> = None;
+        let mut checkpoint = Ok(());
         let mut remaining_files = Vec::new();
 
         if redo.files_rewound && !redo.files.is_empty() {
-            match cp.restore_redo(&redo, policy, &root, fenced) {
-                Ok(report) => {
-                    refresh_viewed(self.session().ctx(), &report.touched);
-                    let touched = report.restored.len() + report.removed.len();
-                    let unfinished = !report.skipped.is_empty() || !report.failed.is_empty();
-                    if touched == 0 && unfinished {
-                        notes.extend(describe_files(&report));
-                        let err = if report.failed.is_empty() {
-                            Ok(())
-                        } else {
-                            Err(anyhow::anyhow!("redo file restore failed"))
-                        };
-                        return (Rewound::Nothing, notes, err);
-                    }
-                    notes.extend(describe_files(&report));
-                    if !report.failed.is_empty() {
-                        cp_err = Some(anyhow::anyhow!("some redo files failed to restore"));
-                    }
-                    if unfinished {
-                        remaining_files = redo
-                            .files
-                            .iter()
-                            .filter(|f| report.kept_paths.contains(&f.path))
-                            .cloned()
-                            .collect();
-                    }
-                }
+            let root = self.session().root();
+            let fenced = self.session().ctx().workspace.fenced();
+            let report = match cp.restore_redo(&redo, policy, root, fenced) {
+                Ok(report) => report,
                 Err(e) => {
                     return (
                         Rewound::Nothing,
-                        Vec::new(),
+                        notes,
                         Err(e.context("redo file restore failed")),
                     );
                 }
+            };
+            refresh_viewed(self.session().ctx(), &report.touched);
+            notes = describe_files(&report);
+            if !report.skipped.is_empty() || !report.failed.is_empty() {
+                if report.kept_paths.len() == redo.files.len() {
+                    let err = if report.failed.is_empty() {
+                        Ok(())
+                    } else {
+                        Err(anyhow::anyhow!("redo file restore failed"))
+                    };
+                    return (Rewound::Nothing, notes, err);
+                }
+                if !report.failed.is_empty() {
+                    checkpoint = Err(anyhow::anyhow!("some redo files failed to restore"));
+                }
+                remaining_files = redo
+                    .files
+                    .into_iter()
+                    .filter(|f| report.kept_paths.contains(&f.path))
+                    .collect();
             }
         }
 
         let transcript_changed = !redo.removed_entries.is_empty()
             || !redo.removed_records.is_empty()
             || !redo.withdrawn_team.is_empty();
-        let mut entries = session.entries().to_vec();
-        entries.extend(redo.removed_entries);
-        let restored_chat =
-            Chat::from_parts(entries, redo.prev_next_id, redo.prev_interrupted.clone());
-        let new_entries_len = restored_chat.entries().len();
-        let new_next_id = restored_chat.next_id();
-        if transcript_changed
+        if !already_restored
+            && transcript_changed
             && let Some(slot) = self.sessions.ahead_mut().state.transcript.home_mut()
         {
-            *slot = restored_chat;
+            let mut entries = slot.entries().to_vec();
+            entries.extend(redo.removed_entries);
+            *slot = Chat::from_parts(entries, redo.prev_next_id, redo.prev_interrupted.clone());
         }
-        let mut restored_team = false;
-        if !redo.withdrawn_team.is_empty() {
+        let restored_team = !redo.withdrawn_team.is_empty();
+        if restored_team {
             let mut decoded = Vec::new();
             for value in redo.withdrawn_team {
                 match serde_json::from_value::<crate::core::team::TeamEntry>(value) {
                     Ok(entry) => decoded.push(Arc::new(entry)),
                     Err(e) => {
-                        cp_err = Some(match cp_err {
-                            Some(prev) => anyhow::anyhow!("{prev:#} / team redo restore: {e}"),
-                            None => anyhow::anyhow!("team redo restore: {e}"),
-                        });
+                        checkpoint =
+                            merge_err(checkpoint, anyhow::anyhow!("team redo restore: {e}"));
                     }
                 }
             }
-            restored_team = self.team.restore_withdrawn(decoded);
+            self.team.restore_withdrawn(decoded);
         }
         if let Err(e) = cp.restore_records(redo.removed_records) {
-            cp_err = Some(match cp_err {
-                Some(prev) => anyhow::anyhow!("{prev:#} / checkpoint log restore failed: {e:#}"),
-                None => e.context("checkpoint log restore failed"),
-            });
+            checkpoint = merge_err(checkpoint, e.context("checkpoint log restore failed"));
         }
         let mut saved = if transcript_changed {
             self.save()
@@ -530,6 +555,13 @@ impl Core {
         {
             saved = merge_err(saved, anyhow::anyhow!("{why}"));
         }
+        if let Err(e) = checkpoint {
+            saved = merge_err(saved, e);
+        }
+        if saved.is_err() {
+            notes.push("redo snapshot retained — retry after resolving the save error".into());
+            return (Rewound::Redone, notes, saved);
+        }
         if remaining_files.is_empty() {
             if let Err(e) = cp.clear_redo() {
                 saved = merge_err(saved, e.context("redo snapshot cleanup failed"));
@@ -540,19 +572,15 @@ impl Core {
             files_rewound: true,
             removed_entries: Vec::new(),
             withdrawn_team: Vec::new(),
-            prev_next_id: new_next_id,
+            prev_next_id: redo.prev_next_id,
             prev_interrupted: redo.prev_interrupted,
             post_entries_len: new_entries_len,
-            post_next_id: new_next_id,
+            post_next_id: redo.prev_next_id,
         }) {
             saved = merge_err(saved, e.context("redo snapshot update failed"));
         }
-        if let Some(e) = cp_err {
-            saved = merge_err(saved, e);
-        }
         (Rewound::Redone, notes, saved)
     }
-    // Replace the conversation and spill namespace together.
 }
 
 /// How `/rewind` treats checkpointed files on disk.
@@ -576,8 +604,12 @@ impl RewindMode {
 }
 
 /// Dry-run preview of a rewind target.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RewindPreview {
+    session: String,
+    root: std::path::PathBuf,
+    entries: usize,
+    next: u64,
     pub entry: agent::session::EntryId,
     pub unsent: bool,
     pub plan: session::checkpoints::RestorePlan,
@@ -603,10 +635,6 @@ fn refresh_viewed(ctx: &tool::Ctx, touched: &[std::path::PathBuf]) {
             None => ctx.forget_view(path),
         }
     }
-}
-
-fn count_label(count: usize, one: &str, many: &str) -> String {
-    format!("{count} {}", if count == 1 { one } else { many })
 }
 
 fn format_skipped(skipped: &[(String, String)]) -> String {
@@ -635,16 +663,10 @@ fn describe_files(report: &session::checkpoints::ApplyReport) -> Vec<String> {
     let mut notes = Vec::new();
     let mut done = Vec::new();
     if !report.restored.is_empty() {
-        done.push(format!(
-            "restored {}",
-            count_label(report.restored.len(), "file", "files")
-        ));
+        done.push(format!("restored {}", count(report.restored.len(), "file")));
     }
     if !report.removed.is_empty() {
-        done.push(format!(
-            "removed {}",
-            count_label(report.removed.len(), "file", "files")
-        ));
+        done.push(format!("removed {}", count(report.removed.len(), "file")));
     }
     if !done.is_empty() {
         notes.push(done.join(", "));
@@ -660,29 +682,6 @@ fn describe_files(report: &session::checkpoints::ApplyReport) -> Vec<String> {
             .map(|(path, why)| format!("{path} ({why})"))
             .collect();
         notes.push(format!("failed: {}", items.join(", ")));
-    }
-    notes
-}
-
-fn describe_apply(
-    report: &session::checkpoints::ApplyReport,
-    plan: &session::checkpoints::RestorePlan,
-) -> Vec<String> {
-    let mut notes = describe_files(report);
-    if !plan.untracked.is_empty() {
-        notes.push(format!(
-            "{} also ran in those turns — check disk changes",
-            plan.untracked.join(", ")
-        ));
-    }
-    if !plan.skipped.is_empty() {
-        notes.push(format!(
-            "{} had no snapshot",
-            count_label(plan.skipped.len(), "file", "files")
-        ));
-    }
-    if plan.evicted {
-        notes.push("older checkpoint snapshots were evicted".into());
     }
     notes
 }

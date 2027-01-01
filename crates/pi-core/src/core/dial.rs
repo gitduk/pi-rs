@@ -187,16 +187,54 @@ pub(super) fn subagent_models(
     })
 }
 
-/// Resolve a replacement connection while retaining a usable previous connection on failure.
+/// A revoked connection must never be used as a fallback.
+struct Disconnected;
+
+#[async_trait::async_trait]
+impl Transport for Disconnected {
+    async fn stream(
+        &self,
+        _: &ModelSpec,
+        _: &llm::request::Request,
+    ) -> llm::error::Result<
+        futures::stream::BoxStream<'static, llm::error::Result<llm::stream::StreamEvent>>,
+    > {
+        Err(llm::error::LlmError::Config(
+            "project approval changed — select an available model".into(),
+        ))
+    }
+}
+
+/// A failed dial can keep the prior connection only while its approval still holds.
 pub(super) fn replacement(
     pinned: &Pinned,
     config: &config::Config,
-    model: &str,
+    running: &ModelSpec,
+    approval_lost: bool,
 ) -> (Option<Dialled>, Vec<String>) {
+    let model = &running.model;
     match dial(pinned, config, model, config::ModelOrigin::Command) {
         Ok(mut dialled) => {
             let warning = std::mem::take(&mut dialled.warning);
             (Some(dialled), warning.into_iter().collect())
+        }
+        Err(error) if approval_lost => {
+            let mut spec = running.clone();
+            spec.base_url.clear();
+            spec.headers.clear();
+            spec.session_header = None;
+            let disabled = Dialled {
+                transport: Arc::new(Disconnected),
+                spec,
+                assumed: None,
+                warning: None,
+            };
+            (
+                Some(disabled),
+                vec![format!(
+                    "`{model}` disconnected — {error}. Select an available model."
+                )],
+            )
         }
         Err(error) => (None, vec![format!("`{model}` not re-dialled — {error}")]),
     }

@@ -466,6 +466,13 @@ impl Core {
     /// answers for itself are named rather than swept up, so a new intent has
     /// to say which side of that line it falls on.
     pub fn dispatch(&mut self, intent: Intent) -> Step {
+        if !matches!(
+            intent,
+            Intent::Builtin(Builtin::Quit | Builtin::Trust(_) | Builtin::Untrust(_))
+        ) && let Err(why) = self.check_approval(self.sessions.front())
+        {
+            return Step::Notice(why);
+        }
         match intent {
             Intent::Bash(command) => Step::Bash(command),
             // The shell already runs commands beside the turn, reports them
@@ -549,35 +556,28 @@ impl Core {
     }
 
     fn rewind_step(&mut self, id: &str) -> Step {
-        if let Some(policy) = match id {
-            "redo" => Some(pi_store::session::checkpoints::RestorePolicy::SafeOnly),
-            "redo overwrite" => {
-                Some(pi_store::session::checkpoints::RestorePolicy::OverwriteConflicts)
-            }
-            _ => None,
-        } {
-            let (rewound, mut notes, saved) = self.rewind_redo(policy);
-            if let Err(e) = saved {
-                notes.push(not_saved(&e));
-            }
-            return Step::Rewound(rewound, notes);
-        }
-        match id.parse() {
-            Ok(id) => {
-                // Non-interactive fallback: when called directly without a UI
-                // confirmation prompt, rewind transcript only so disk files are
-                // never overwritten without explicit user selection.
-                let (rewound, mut notes, saved) = self.rewind_to(
+        use pi_store::session::checkpoints::RestorePolicy;
+
+        let (rewound, mut notes, saved) = match id {
+            "redo" => self.rewind_redo(RestorePolicy::SafeOnly),
+            "redo overwrite" => self.rewind_redo(RestorePolicy::OverwriteConflicts),
+            _ => {
+                let Ok(id) = id.parse() else {
+                    return Step::Notice(
+                        "/rewind takes the id of something you said, or `redo`".into(),
+                    );
+                };
+                // Without an explicit restore choice, only rewind the transcript.
+                self.rewind_to(
                     agent::session::EntryId(id),
-                    crate::core::session::RewindMode::TranscriptOnly,
-                );
-                if let Err(e) = saved {
-                    notes.push(not_saved(&e));
-                }
-                Step::Rewound(rewound, notes)
+                    session::RewindMode::TranscriptOnly,
+                )
             }
-            Err(_) => Step::Notice("/rewind takes the id of something you said, or `redo`".into()),
+        };
+        if let Err(e) = saved {
+            notes.push(not_saved(&e));
         }
+        Step::Rewound(rewound, notes)
     }
 
     fn title_step(&mut self, title: String) -> Step {

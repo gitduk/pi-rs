@@ -24,10 +24,10 @@ use rmcp::model::{
     CallToolRequest, CallToolRequestParams, CancelledNotificationParam, ClientCapabilities,
     ClientConfig, ClientRequest, CreateMessageRequestMethod, ElicitRequestParams, ElicitResult,
     ElicitationAction, ElicitationCapability, ErrorData as McpError, FormElicitationCapability,
-    GetPromptRequestParams, Implementation, NumberOrString, PaginatedRequestParams,
-    ProgressNotificationParam, ProgressToken, ProtocolVersion, ReadResourceRequest,
-    ReadResourceRequestParams, RequestParamsMeta, ResourceContents, RootsCapabilities,
-    SamplingCapability, ServerResult, UrlElicitationCapability,
+    GetPromptRequestParams, Implementation, PaginatedRequestParams, ProgressNotificationParam,
+    ProgressToken, ProtocolVersion, ReadResourceRequest, ReadResourceRequestParams,
+    ResourceContents, RootsCapabilities, SamplingCapability, ServerResult,
+    UrlElicitationCapability,
 };
 #[expect(
     deprecated,
@@ -83,9 +83,8 @@ struct Server {
     auth_challenge: Mutex<Option<String>>,
     // `(elicitation, sampling)` flags advertised on the current connection handshake.
     advertised_caps: Mutex<(bool, bool)>,
-    // Active per-call progress callbacks keyed by numeric progress token string.
-    progress: Mutex<HashMap<String, tool::Progress>>,
-    next_progress: AtomicU64,
+    // Active per-call progress callbacks keyed by the peer-assigned token.
+    progress: Mutex<HashMap<ProgressToken, tool::Progress>>,
     // Monotonic sequence preventing slower earlier `list()` calls from overwriting newer ones.
     list_seq: AtomicU64,
     // Which connection may write `state`: a restart moves it on, so the one
@@ -227,7 +226,6 @@ impl Servers {
                     auth_challenge: Mutex::new(None),
                     advertised_caps: Mutex::new(initial_caps),
                     progress: Mutex::new(HashMap::new()),
-                    next_progress: AtomicU64::new(1),
                     list_seq: AtomicU64::new(0),
                     epoch: AtomicU64::new(0),
                     task: Mutex::new(None),
@@ -758,6 +756,9 @@ where
 async fn list(server: &Arc<Server>, epoch: u64, peer: &Peer<RoleClient>) {
     let seq = server.list_seq.fetch_add(1, Ordering::SeqCst) + 1;
     let info = peer.peer_info();
+    let offers_tools = info
+        .as_ref()
+        .is_some_and(|info| info.capabilities.tools.is_some());
     let offers_prompts = info
         .as_ref()
         .is_some_and(|info| info.capabilities.prompts.is_some());
@@ -804,7 +805,13 @@ async fn list(server: &Arc<Server>, epoch: u64, peer: &Peer<RoleClient>) {
                 Ok(Vec::new())
             }
         },
-        tokio::time::timeout(LIST_TIMEOUT, peer.list_all_tools())
+        async {
+            if offers_tools {
+                tokio::time::timeout(LIST_TIMEOUT, peer.list_all_tools()).await
+            } else {
+                Ok(Ok(Vec::new()))
+            }
+        }
     );
     let (prev_prompts, prev_resources, prev_templates) = match &*lock(&server.state) {
         State::Up {
@@ -812,8 +819,10 @@ async fn list(server: &Arc<Server>, epoch: u64, peer: &Peer<RoleClient>) {
             resources,
             templates,
             ..
-        } => (prompts.clone(), resources.clone(), templates.clone()),
-        _ => (Vec::new(), Vec::new(), Vec::new()),
+        } if prompts_res.is_err() || resources_res.is_err() || templates_res.is_err() => {
+            (prompts.clone(), resources.clone(), templates.clone())
+        }
+        _ => Default::default(),
     };
     let prompts: Vec<Prompt> = match prompts_res {
         Ok(list) => list
@@ -877,12 +886,16 @@ async fn list(server: &Arc<Server>, epoch: u64, peer: &Peer<RoleClient>) {
             if server.list_seq.load(Ordering::SeqCst) != seq {
                 return;
             }
-            let mut raw_names: Vec<String> = listed.iter().map(|t| t.name.to_string()).collect();
-            if offers_resources {
-                raw_names.push("list_resources".into());
-                raw_names.push("read_resource".into());
-            }
-            let names = tool_names(&server.name, raw_names.iter().map(String::as_str));
+            let extra: &[&str] = if offers_resources {
+                &["list_resources", "read_resource"]
+            } else {
+                &[]
+            };
+            let raw_names = listed
+                .iter()
+                .map(|t| t.name.as_ref())
+                .chain(extra.iter().copied());
+            let names = tool_names(&server.name, raw_names);
             let mut tools: Vec<Arc<dyn Tool>> = listed
                 .into_iter()
                 .zip(names.iter())
@@ -892,7 +905,7 @@ async fn list(server: &Arc<Server>, epoch: u64, peer: &Peer<RoleClient>) {
                     )));
                     Arc::new(Remote {
                         name: name.clone(),
-                        remote: t.name.to_string(),
+                        remote: t.name.into_owned(),
                         description: format!(
                             "[{}] {}",
                             server.name,
@@ -1414,11 +1427,7 @@ impl rmcp::ClientHandler for Handler {
         let Some(server) = self.server.upgrade() else {
             return;
         };
-        let key = match params.progress_token.0 {
-            NumberOrString::Number(n) => n.to_string(),
-            NumberOrString::String(s) => s.to_string(),
-        };
-        let cb = lock(&server.progress).get(&key).cloned();
+        let cb = lock(&server.progress).get(&params.progress_token).cloned();
         if let Some(cb) = cb {
             let line = match (params.total, params.message) {
                 (Some(total), Some(msg)) => format!("{msg} ({}/{total})", params.progress),
@@ -1535,18 +1544,6 @@ impl Tool for Remote {
             }
             params = params.with_arguments(map);
         }
-        let progress_guard = self.server.upgrade().map(|server| {
-            let n = server.next_progress.fetch_add(1, Ordering::Relaxed);
-            let key = n.to_string();
-            let call_ctx = ctx.clone();
-            let cb: tool::Progress = Arc::new(move |line| call_ctx.progress(line));
-            lock(&server.progress).insert(key.clone(), cb);
-            params
-                .meta_mut()
-                .get_or_insert_with(Default::default)
-                .set_progress_token(ProgressToken(NumberOrString::String(key.clone().into())));
-            ProgressGuard { server, key }
-        });
         let handle = self
             .peer
             .send_cancellable_request(
@@ -1555,6 +1552,13 @@ impl Tool for Remote {
             )
             .await
             .map_err(|e| ToolError::Invalid(format!("{}: {e}", self.name)))?;
+        let progress_guard = self.server.upgrade().map(|server| {
+            let key = handle.progress_token.clone();
+            let call_ctx = ctx.clone();
+            let cb: tool::Progress = Arc::new(move |line| call_ctx.progress(line));
+            lock(&server.progress).insert(key.clone(), cb);
+            ProgressGuard { server, key }
+        });
         let request_id = handle.id.clone();
         // As long as any call may run: past that, a server is wedged, not busy.
         const WAIT: std::time::Duration = tool::limit::MAX_CALL;
@@ -1806,7 +1810,7 @@ impl Tool for ReadResourceTool {
 // Removes a call's progress callback on every exit path, including cancel.
 struct ProgressGuard {
     server: Arc<Server>,
-    key: String,
+    key: ProgressToken,
 }
 
 impl Drop for ProgressGuard {
@@ -1989,7 +1993,6 @@ mod tests {
             auth_challenge: Mutex::new(None),
             advertised_caps: Mutex::new((false, false)),
             progress: Mutex::new(HashMap::new()),
-            next_progress: AtomicU64::new(1),
             list_seq: AtomicU64::new(0),
             epoch: AtomicU64::new(0),
             task: Mutex::new(None),

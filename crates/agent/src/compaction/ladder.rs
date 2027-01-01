@@ -307,8 +307,8 @@ fn repeated(items: &mut [Item<'_>], _: &Frame<'_>, report: &mut Report) {
     // arguments are stored once instead of cloned per result.
     let mut interned: HashMap<String, usize> = HashMap::new();
     let mut current: HashMap<&str, usize> = HashMap::new();
-    let mut keys: Vec<Option<usize>> = Vec::with_capacity(items.len());
-    for it in items.iter() {
+    let mut newest = HashMap::new();
+    for it in items {
         if matches!(it.entry, Entry::Answer { .. }) {
             current.clear();
             for c in it.entry.tool_calls() {
@@ -317,24 +317,11 @@ fn repeated(items: &mut [Item<'_>], _: &Frame<'_>, report: &mut Report) {
                 let id = *interned.entry(raw).or_insert(next);
                 current.insert(c.id.as_str(), id);
             }
-            keys.push(None);
-        } else {
-            keys.push(
-                it.result()
-                    .and_then(|r| current.get(r.call.as_str()))
-                    .copied(),
-            );
-        }
-    }
-    let mut newest: HashMap<usize, usize> = HashMap::new();
-    for (n, key) in keys.iter().enumerate() {
-        if let Some(k) = *key {
-            newest.insert(k, n);
-        }
-    }
-    for (n, it) in items.iter_mut().enumerate() {
-        if keys[n].is_some_and(|k| newest[&k] != n) {
-            it.omit(REPEATED.to_string());
+        } else if let Some(result) = it.result()
+            && let Some(&key) = current.get(result.call.as_str())
+            && let Some(previous) = newest.insert(key, it)
+        {
+            previous.omit(REPEATED.to_string());
             report.superseded += 1;
         }
     }

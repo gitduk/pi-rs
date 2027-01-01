@@ -182,7 +182,7 @@ pub enum FileStatus {
 }
 
 /// One file's planned rollback.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PlannedFile {
     pub path: TargetPath,
     pub display: String,
@@ -190,10 +190,11 @@ pub struct PlannedFile {
     pub expected: Option<Snapshot>,
     pub created_dirs: Vec<TargetPath>,
     pub status: FileStatus,
+    observed: Option<Snapshot>,
 }
 
 /// Dry-run plan produced before touching disk or transcript.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RestorePlan {
     pub cut: Cut,
     pub files: Vec<PlannedFile>,
@@ -229,11 +230,31 @@ impl RestorePlan {
     }
 
     pub fn needs_prompt(&self) -> bool {
-        self.actionable_count() > 0
-            || self.unsafe_count() > 0
+        self.files
+            .iter()
+            .any(|file| !matches!(file.status, FileStatus::NoChange))
             || !self.untracked.is_empty()
             || !self.skipped.is_empty()
             || self.evicted
+    }
+
+    /// Report any gaps in file coverage, both before and after a restore.
+    pub fn append_warnings(&self, notes: &mut Vec<String>) {
+        if !self.untracked.is_empty() {
+            notes.push(format!(
+                "{} also ran in those turns — check disk changes",
+                self.untracked.join(", ")
+            ));
+        }
+        if !self.skipped.is_empty() {
+            notes.push(format!(
+                "{} had no snapshot",
+                llm::figures::count(self.skipped.len(), "file")
+            ));
+        }
+        if self.evicted {
+            notes.push("older checkpoint snapshots were evicted".into());
+        }
     }
 }
 
@@ -257,8 +278,7 @@ impl TurnBadge {
     pub fn label(&self) -> Option<String> {
         let mut parts = Vec::new();
         if self.files > 0 {
-            let word = if self.files == 1 { "file" } else { "files" };
-            parts.push(format!("{} {word}", self.files));
+            parts.push(llm::figures::count(self.files, "file"));
         }
         if !self.untracked.is_empty() {
             let shown = if self.untracked.len() <= 2 {
@@ -331,6 +351,10 @@ pub struct TurnRecorder {
 }
 
 impl tool::Recorder for TurnRecorder {
+    fn reanchor(&self, anchor: u64) -> Option<std::sync::Arc<dyn tool::Recorder>> {
+        Some(std::sync::Arc::new(self.store.bind(anchor)))
+    }
+
     fn before_write(&self, path: &Path, state: tool::BeforeWrite<'_>) -> Result<(), String> {
         self.store.record_before(self.anchor, path, state)
     }
@@ -432,8 +456,10 @@ impl Checkpoints {
     fn append_locked(&self, record: &Record) -> Result<()> {
         let path = self.log_path();
         let existed = path.exists();
+        let mut needs_separator = false;
         if existed {
-            let (_, valid_end) = self.load_records_with_offset()?;
+            let (_, valid_end, unterminated) = self.load_records_with_offset()?;
+            needs_separator = unterminated;
             let file_len = fs::metadata(&path)
                 .with_context(|| format!("stat {}", path.display()))?
                 .len();
@@ -458,6 +484,9 @@ impl Checkpoints {
         let mut file = options
             .open(&path)
             .with_context(|| format!("open {}", path.display()))?;
+        if needs_separator {
+            file.write_all(b"\n")?;
+        }
         file.write_all(line.as_bytes())?;
         file.sync_all()?;
         if !existed {
@@ -637,17 +666,20 @@ impl Checkpoints {
         })
     }
 
-    fn load_records_with_offset(&self) -> Result<(Vec<Record>, u64)> {
+    fn load_records_with_offset(&self) -> Result<(Vec<Record>, u64, bool)> {
         let path = self.log_path();
         let file = match File::open(&path) {
             Ok(file) => file,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok((Vec::new(), 0)),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                return Ok((Vec::new(), 0, false));
+            }
             Err(e) => return Err(e).with_context(|| format!("read {}", path.display())),
         };
         let mut out = Vec::new();
         let mut reader = BufReader::new(file);
         let mut buf = Vec::new();
         let mut valid_end = 0u64;
+        let mut unterminated = false;
         loop {
             buf.clear();
             let read = reader
@@ -657,25 +689,20 @@ impl Checkpoints {
                 break;
             }
             let ends_with_newline = buf.last() == Some(&b'\n');
-            let line = buf
-                .strip_suffix(b"\n")
-                .unwrap_or(&buf)
-                .strip_suffix(b"\r")
-                .unwrap_or_else(|| buf.strip_suffix(b"\n").unwrap_or(&buf));
-            if line.iter().all(u8::is_ascii_whitespace) {
+            if buf.iter().all(u8::is_ascii_whitespace) {
                 if ends_with_newline {
                     valid_end = valid_end.saturating_add(read as u64);
                 }
                 continue;
             }
-            match serde_json::from_slice::<Record>(line) {
+            match serde_json::from_slice::<Record>(&buf) {
                 Ok(record) => {
+                    unterminated = !ends_with_newline;
                     out.push(record);
                     valid_end = valid_end.saturating_add(read as u64);
                 }
                 Err(error) => {
-                    let trailing = !ends_with_newline || reader.fill_buf()?.is_empty();
-                    if trailing {
+                    if !ends_with_newline && error.is_eof() {
                         tracing::warn!(target: "pi::session", path = %path.display(), %error, "ignoring incomplete checkpoint tail line");
                         break;
                     }
@@ -684,11 +711,11 @@ impl Checkpoints {
                 }
             }
         }
-        Ok((out, valid_end))
+        Ok((out, valid_end, unterminated))
     }
 
     fn load_records_locked(&self) -> Result<Vec<Record>> {
-        self.load_records_with_offset().map(|(records, _)| records)
+        self.load_records_with_offset().map(|(records, ..)| records)
     }
 
     fn write_records_locked(&self, records: &[Record]) -> Result<()> {
@@ -756,7 +783,7 @@ impl Checkpoints {
                     skipped,
                     evicted,
                 };
-                if badge.label().is_some() {
+                if badge != TurnBadge::default() {
                     out.insert(anchor, badge);
                 }
             }
@@ -807,7 +834,7 @@ impl Checkpoints {
             let mut files = Vec::with_capacity(merged.len());
             for (path, entry) in merged {
                 let display = path.display();
-                let status = inspect_status(
+                let (status, observed) = inspect_status(
                     &path,
                     &entry.target,
                     entry.expected.as_ref(),
@@ -822,6 +849,7 @@ impl Checkpoints {
                     expected: entry.expected,
                     created_dirs: entry.created_dirs,
                     status,
+                    observed,
                 });
             }
 
@@ -856,6 +884,7 @@ impl Checkpoints {
                     path: &file.path,
                     display: &file.display,
                     target: &file.target,
+                    observed: file.observed.as_ref(),
                     created_dirs: &file.created_dirs,
                 };
                 if let Some(redo) = self.apply_item(item, &file.status, target_ctx, &mut report) {
@@ -914,12 +943,18 @@ impl Checkpoints {
         let disk = item.path.resolve(root)?;
         ensure_safe_target(item.path, &disk, root, fenced)?;
         let before_disk = read_disk_snapshot(&disk, capture)?;
-        if let DiskSnapshot::Unsafe(why) = before_disk {
-            return Err(why);
-        }
         if &before_disk == item.target {
             return Ok(None);
         }
+        let recheck = || -> Result<(), String> {
+            ensure_safe_target(item.path, &disk, root, fenced)?;
+            if let Some(seen) = item.observed
+                && read_disk_snapshot(&disk, capture)? != *seen
+            {
+                return Err("file changed since inspection — restore skipped".into());
+            }
+            Ok(())
+        };
         let redo_file = match capture {
             CaptureRedo::Skip => None,
             CaptureRedo::Save => {
@@ -943,8 +978,10 @@ impl Checkpoints {
                             "current file is {len} bytes, over redo snapshot limit"
                         ));
                     }
-                    DiskSnapshot::Unsafe(why) => return Err(why),
                 };
+                if item.observed != Some(&restore_to) {
+                    return Err("file changed since inspection — restore skipped".into());
+                }
                 Some(RedoFile {
                     path: item.path.clone(),
                     display: item.display.to_string(),
@@ -956,6 +993,7 @@ impl Checkpoints {
         };
         match item.target {
             Snapshot::Absent => {
+                recheck()?;
                 fs::remove_file(&disk).map_err(|e| format!("remove failed: {e}"))?;
                 let _ = tool::state::sync_parent(&disk);
                 // Remove empty directories created by this turn, deepest first,
@@ -976,8 +1014,7 @@ impl Checkpoints {
                 if let Some(parent) = disk.parent() {
                     create_dirs_checked(item.path, parent, root, fenced)?;
                 }
-                ensure_safe_target(item.path, &disk, root, fenced)?;
-                write_restored(&disk, &bytes, *mode)?;
+                write_restored(&disk, &bytes, *mode, recheck)?;
             }
         }
         Ok(Some((disk, redo_file)))
@@ -987,21 +1024,16 @@ impl Checkpoints {
     /// and return the removed records so redo can put them back.
     pub fn take_cut(&self, cut: Cut, keep_paths: &HashSet<TargetPath>) -> Result<Vec<Record>> {
         self.with_lock(false, || {
-            let records = self.load_records_locked()?;
+            let mut records = self.load_records_locked()?;
             if records.is_empty() {
                 return Ok(Vec::new());
             }
-            let mut kept = Vec::new();
-            let mut removed = Vec::new();
-            for record in records {
-                let keep_failed = record.path().is_some_and(|p| keep_paths.contains(p));
-                if record.matches(cut) && !keep_failed {
-                    removed.push(record);
-                } else {
-                    kept.push(record);
-                }
-            }
-            self.write_records_locked(&kept)?;
+            let removed = records
+                .extract_if(.., |record| {
+                    record.matches(cut) && !record.path().is_some_and(|p| keep_paths.contains(p))
+                })
+                .collect();
+            self.write_records_locked(&records)?;
             Ok(removed)
         })
     }
@@ -1012,6 +1044,9 @@ impl Checkpoints {
         }
         self.with_lock(true, || {
             let mut current = self.load_records_locked()?;
+            // A previous redo may have committed the log before another save failed.
+            let paths: HashSet<_> = restored.iter().map(|r| (r.anchor(), r.path())).collect();
+            current.retain(|r| !paths.contains(&(r.anchor(), r.path())));
             current.extend(restored);
             // Stable sort preserves intra-anchor order (Before before After).
             current.sort_by_key(Record::anchor);
@@ -1077,7 +1112,7 @@ impl Checkpoints {
                 capture: CaptureRedo::Skip,
             };
             for file in &redo.files {
-                let status = inspect_status(
+                let (status, observed) = inspect_status(
                     &file.path,
                     &file.restore_to,
                     Some(&file.expected_now),
@@ -1089,6 +1124,7 @@ impl Checkpoints {
                     path: &file.path,
                     display: &file.display,
                     target: &file.restore_to,
+                    observed: observed.as_ref(),
                     created_dirs: &file.created_dirs,
                 };
                 self.apply_item(item, &status, target_ctx, &mut report);
@@ -1219,6 +1255,7 @@ struct RestoreItem<'a> {
     path: &'a TargetPath,
     display: &'a str,
     target: &'a Snapshot,
+    observed: Option<&'a Snapshot>,
     created_dirs: &'a [TargetPath],
 }
 
@@ -1240,7 +1277,6 @@ enum DiskSnapshot {
     Absent,
     File { bytes: Vec<u8>, mode: Option<u32> },
     TooLarge { len: u64 },
-    Unsafe(String),
 }
 
 impl PartialEq<Snapshot> for DiskSnapshot {
@@ -1266,33 +1302,36 @@ fn inspect_status(
     root: &Path,
     fenced: bool,
     capture: CaptureRedo,
-) -> FileStatus {
-    let disk = match target_path.resolve(root) {
-        Ok(path) => path,
-        Err(reason) => return FileStatus::Unsafe { reason },
+) -> (FileStatus, Option<Snapshot>) {
+    let inspect = || {
+        let path = target_path.resolve(root)?;
+        ensure_safe_target(target_path, &path, root, fenced)?;
+        read_disk_snapshot(&path, capture)
     };
-    if let Err(reason) = ensure_safe_target(target_path, &disk, root, fenced) {
-        return FileStatus::Unsafe { reason };
-    }
-    let current = match read_disk_snapshot(&disk, capture) {
-        Ok(snapshot) => snapshot,
-        Err(reason) => return FileStatus::Unsafe { reason },
+    let observed = match inspect() {
+        Ok(DiskSnapshot::Absent) => Some(Snapshot::Absent),
+        Ok(DiskSnapshot::File { bytes, mode }) => Some(Snapshot::File {
+            blob: sha256_hex(&bytes),
+            mode,
+        }),
+        Ok(DiskSnapshot::TooLarge { .. }) => None,
+        Err(reason) => return (FileStatus::Unsafe { reason }, None),
     };
-    if let DiskSnapshot::Unsafe(reason) = current {
-        return FileStatus::Unsafe { reason };
-    }
-    if current == *target {
-        return FileStatus::NoChange;
-    }
-    match expected {
-        Some(expected) if current == *expected => FileStatus::Clean,
-        Some(_) => FileStatus::Conflict {
-            reason: "modified since last tracked write".into(),
-        },
-        None => FileStatus::Conflict {
-            reason: "previous write did not finish cleanly".into(),
-        },
-    }
+    let status = if observed.as_ref() == Some(target) {
+        FileStatus::NoChange
+    } else if expected.is_some() && observed.as_ref() == expected {
+        FileStatus::Clean
+    } else {
+        FileStatus::Conflict {
+            reason: if expected.is_some() {
+                "modified since last tracked write"
+            } else {
+                "previous write did not finish cleanly"
+            }
+            .into(),
+        }
+    };
+    (status, observed)
 }
 
 fn read_disk_snapshot(path: &Path, capture: CaptureRedo) -> Result<DiskSnapshot, String> {
@@ -1302,19 +1341,19 @@ fn read_disk_snapshot(path: &Path, capture: CaptureRedo) -> Result<DiskSnapshot,
         Err(e) => return Err(format!("stat failed: {e}")),
     };
     if meta.file_type().is_symlink() {
-        return Ok(DiskSnapshot::Unsafe("target is now a symlink".into()));
+        return Err("target is now a symlink".into());
     }
     if !meta.file_type().is_file() {
-        return Ok(DiskSnapshot::Unsafe("target is not a regular file".into()));
+        return Err("target is not a regular file".into());
     }
     if meta.len() > MAX_FILE_BYTES {
-        return Ok(match capture {
-            CaptureRedo::Save => DiskSnapshot::Unsafe(format!(
+        return match capture {
+            CaptureRedo::Save => Err(format!(
                 "target is {} bytes, over checkpoint limit",
                 meta.len()
             )),
-            CaptureRedo::Skip => DiskSnapshot::TooLarge { len: meta.len() },
-        });
+            CaptureRedo::Skip => Ok(DiskSnapshot::TooLarge { len: meta.len() }),
+        };
     }
     let bytes = fs::read(path).map_err(|e| format!("read failed: {e}"))?;
     #[cfg(unix)]
@@ -1417,16 +1456,19 @@ fn create_dirs_checked(
 }
 
 fn is_strict_ancestor(dir: &Path, file: &Path) -> bool {
-    let dir_parts: Vec<_> = dir.components().collect();
-    let file_parts: Vec<_> = file.components().collect();
-    dir_parts.len() < file_parts.len() && file_parts.starts_with(&dir_parts)
+    dir != file && file.starts_with(dir)
 }
 
 fn is_temp_file(name: &std::ffi::OsStr) -> bool {
     name.to_str().is_some_and(|s| s.ends_with(".tmp"))
 }
 
-fn write_restored(path: &Path, bytes: &[u8], mode: Option<u32>) -> Result<(), String> {
+fn write_restored(
+    path: &Path,
+    bytes: &[u8],
+    mode: Option<u32>,
+    recheck: impl FnOnce() -> Result<(), String>,
+) -> Result<(), String> {
     use std::hash::{BuildHasher, RandomState};
     use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -1461,6 +1503,7 @@ fn write_restored(path: &Path, bytes: &[u8], mode: Option<u32>) -> Result<(), St
     })();
     drop(file);
     let replaced = written.and_then(|()| {
+        recheck().map_err(std::io::Error::other)?;
         fs::rename(&tmp, path)?;
         tool::state::sync_parent(path)
     });

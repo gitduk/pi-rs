@@ -468,7 +468,7 @@ async fn background_results_remain_model_input_while_remote_commands_are_admitte
 }
 
 #[tokio::test]
-async fn a_script_line_cannot_run_shell_commands() {
+async fn a_script_line_cannot_run_local_commands() {
     let dir = tempfile::tempdir().unwrap();
     let mut tui = surface(dir.path());
     tui.core
@@ -488,6 +488,25 @@ async fn a_script_line_cannot_run_shell_commands() {
         }
     );
     assert!(rx.try_recv().is_err());
+    for line in [
+        "/trust",
+        "/untrust",
+        "/mcp logout example",
+        "/rewind redo overwrite",
+    ] {
+        submit(&mut tui, execution.as_ref(), line).await;
+        assert_eq!(response(&mut rx).1, Response::Started);
+        assert!(
+            matches!(
+                response(&mut rx).1,
+                Response::Finished {
+                    outcome: Outcome::Failed(_),
+                    ..
+                }
+            ),
+            "{line}"
+        );
+    }
 }
 
 #[tokio::test]

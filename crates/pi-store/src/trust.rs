@@ -72,11 +72,7 @@ fn same_dir(a: &Path, b: &Path) -> bool {
 
 /// Whether `dir` exists and contains at least one entry, or its sibling `.env` exists.
 pub fn tools_or_env_present(dir: &Path) -> bool {
-    std::fs::read_dir(dir)
-        .ok()
-        .and_then(|mut it| it.next())
-        .is_some()
-        || crate::envfile::path(dir).is_file()
+    dir_has_entries(dir) || crate::envfile::path(dir).is_file()
 }
 
 /// Whether `dir` exists and contains at least one entry.
@@ -85,6 +81,14 @@ pub fn dir_has_entries(dir: &Path) -> bool {
         .ok()
         .and_then(|mut it| it.next())
         .is_some()
+}
+
+/// Whether a previously loaded approval still exists.
+pub fn approved(root: &Path, digest: &str) -> Result<bool> {
+    Ok(read_file()?
+        .projects
+        .get(&key(root))
+        .is_some_and(|saved| saved == digest))
 }
 
 /// Compute the trust status for `workspace` against the on-disk trust store.
@@ -108,14 +112,8 @@ pub fn check(
     } else if !has_reaching {
         (true, None)
     } else {
-        match read_file() {
-            Ok(file) => {
-                let matched = file
-                    .projects
-                    .get(&key(&root))
-                    .is_some_and(|saved| saved == &digest);
-                (matched, None)
-            }
+        match approved(&root, &digest) {
+            Ok(matched) => (matched, None),
             Err(why) => {
                 tracing::warn!(target: "pi::trust", error = %why, "trust store unreadable; failing closed");
                 (false, Some(format!("{why:#}")))

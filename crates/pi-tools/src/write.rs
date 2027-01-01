@@ -4,7 +4,7 @@ use serde_json::{Value, json};
 use std::path::{Path, PathBuf};
 
 use tool::limit::MAX_BYTES;
-use tool::{Ctx, Tier, Tool, ToolError, ToolOutput};
+use tool::{BeforeWrite, Ctx, Tier, Tool, ToolError, ToolOutput};
 
 /// Drop the `[rel]` header if the content opens with the one `rel`'s views print.
 pub fn undecorate<'a>(content: &'a str, rel: &str) -> &'a str {
@@ -180,6 +180,23 @@ fn missing_ancestors(path: &Path) -> Vec<PathBuf> {
     missing
 }
 
+pub(crate) fn write_output(
+    mut summary: String,
+    mut screen: String,
+    before: Result<(), String>,
+    after: Result<(), String>,
+) -> ToolOutput {
+    let warned = before.is_err() || after.is_err();
+    for why in [before, after].into_iter().filter_map(Result::err) {
+        let line = format!("\ncheckpoint unavailable: {why}");
+        summary.push_str(&line);
+        screen.push_str(&line);
+    }
+    let mut out = ToolOutput::text(summary).with_screen(screen);
+    out.warned = warned;
+    out
+}
+
 impl Write {
     pub const NAME: &'static str = "write";
 }
@@ -228,80 +245,51 @@ impl Tool for Write {
 
         let sym_result = tokio::fs::symlink_metadata(&path).await;
         let existed = sym_result.is_ok();
-        let stat_err = match &sym_result {
-            Ok(_) => None,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
-            Err(e) => Some(e.to_string()),
-        };
-        let is_regular = sym_result.as_ref().is_ok_and(|m| m.file_type().is_file());
-        let meta = if is_regular {
-            sym_result.as_ref().ok().cloned()
-        } else {
-            tokio::fs::metadata(&path).await.ok()
-        };
-        if meta.as_ref().is_some_and(|m| m.is_dir()) {
+        // Follow links only for the directory check. Reading a FIFO or socket
+        // as prior content could block the write.
+        if !sym_result.as_ref().is_ok_and(|m| m.is_file())
+            && tokio::fs::metadata(&path).await.is_ok_and(|m| m.is_dir())
+        {
             return Err(ToolError::Invalid(format!("{rel} is a directory")));
         }
-        // Only an overwrite of a regular file is gated: a new file that fails
-        // to parse is a stub with nothing to lose, and FIFOs/sockets must not
-        // block inside `read`. Above the read limit the old text is not loaded.
-        let (was, read_err, too_large) = if is_regular {
-            let len = meta.as_ref().map_or(0, std::fs::Metadata::len);
-            if len <= MAX_BYTES {
-                match tokio::fs::read(&path).await {
-                    Ok(bytes) => (Some(bytes), None, None),
-                    Err(e) => (None, Some(e.to_string()), None),
-                }
-            } else {
-                (None, None, Some(len))
+
+        let mut was = Vec::new();
+        let before = match sym_result {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => ctx.before_write(
+                &path,
+                BeforeWrite::Absent {
+                    created_dirs: &missing_ancestors(&path),
+                },
+            ),
+            Err(e) => Err(format!("stat failed before write: {e}")),
+            Ok(meta) if !meta.is_file() => ctx.before_write(&path, BeforeWrite::NotRegular),
+            Ok(meta) if meta.len() > MAX_BYTES => {
+                ctx.before_write(&path, BeforeWrite::TooLarge { len: meta.len() })
             }
-        } else {
-            (None, None, None)
-        };
-        if let Some(old) = was.as_deref().and_then(|b| std::str::from_utf8(b).ok())
-            && let Some((row, text)) = crate::parses::broke(&rel, Some(old), &content)
-        {
-            return Err(ToolError::Invalid(format!(
-                "{rel} would not parse: line {row} is `{text}`, and it did \
-                 parse before this write. Content that ran short does exactly \
-                 this — check that the end of what you sent is the end of the \
-                 file. Nothing was written."
-            )));
-        }
-        let created_dirs = if !existed && stat_err.is_none() {
-            missing_ancestors(&path)
-        } else {
-            Vec::new()
-        };
-        let mut checkpoint_notes = Vec::new();
-        if let Some(why) = stat_err {
-            checkpoint_notes.push(format!("stat failed before write: {why}"));
-        } else {
-            let state = if !existed {
-                tool::BeforeWrite::Absent {
-                    created_dirs: &created_dirs,
+            Ok(_) => match tokio::fs::read(&path).await {
+                Err(e) => Err(format!("read failed before write: {e}")),
+                Ok(bytes) => {
+                    if let Ok(old) = std::str::from_utf8(&bytes)
+                        && let Some((row, text)) = crate::parses::broke(&rel, Some(old), &content)
+                    {
+                        return Err(ToolError::Invalid(format!(
+                            "{rel} would not parse: line {row} is `{text}`, and it did \
+                             parse before this write. Content that ran short does exactly \
+                             this — check that the end of what you sent is the end of the \
+                             file. Nothing was written."
+                        )));
+                    }
+                    was = bytes;
+                    ctx.before_write(
+                        &path,
+                        BeforeWrite::Bytes {
+                            bytes: &was,
+                            mode: file_mode(&path),
+                        },
+                    )
                 }
-            } else if !is_regular {
-                tool::BeforeWrite::NotRegular
-            } else if let Some(bytes) = was.as_deref() {
-                tool::BeforeWrite::Bytes {
-                    bytes,
-                    mode: file_mode(&path),
-                }
-            } else if let Some(len) = too_large {
-                tool::BeforeWrite::TooLarge { len }
-            } else if let Some(why) = read_err {
-                checkpoint_notes.push(format!("read failed before write: {why}"));
-                tool::BeforeWrite::NotRegular
-            } else {
-                tool::BeforeWrite::NotRegular
-            };
-            if checkpoint_notes.is_empty()
-                && let Err(why) = ctx.before_write(&path, state)
-            {
-                checkpoint_notes.push(why);
-            }
-        }
+            },
+        };
         if let Some(parent) = path.parent() {
             tokio::fs::create_dir_all(parent).await?;
         }
@@ -325,9 +313,7 @@ impl Tool for Write {
                 note = " · made executable";
             }
         }
-        if let Err(why) = ctx.after_write(&path, content.as_bytes(), file_mode(&path)) {
-            checkpoint_notes.push(why);
-        }
+        let after = ctx.after_write(&path, content.as_bytes(), file_mode(&path));
 
         let lines = content.lines().count();
         let unit = if lines == 1 { "line" } else { "lines" };
@@ -336,26 +322,14 @@ impl Tool for Write {
         // Same split as read: the model's line names the version an edit matches
         // against; the log keeps the hash too, for when an edit goes wrong.
         tracing::info!(target: "pi::write", path = %rel, hash = %hash, "wrote");
-        let mut screen = crate::edit::rewrite_sketch(
-            &rel,
-            &String::from_utf8_lossy(&was.unwrap_or_default()),
-            &content,
-            usize::MAX,
-        );
+        let mut screen =
+            crate::edit::rewrite_sketch(&rel, &String::from_utf8_lossy(&was), &content, usize::MAX);
         screen.insert_str(screen.find('\n').unwrap_or(screen.len()), note);
-        let mut summary = format!(
+        let summary = format!(
             "{} wrote {lines} {unit}, {} bytes{note}",
             crate::rows::header(&rel),
             content.len()
         );
-        let warned = !checkpoint_notes.is_empty();
-        for why in checkpoint_notes {
-            let line = format!("\ncheckpoint unavailable: {why}");
-            summary.push_str(&line);
-            screen.push_str(&line);
-        }
-        let mut out = ToolOutput::text(summary).with_screen(screen);
-        out.warned = warned;
-        Ok(out)
+        Ok(write_output(summary, screen, before, after))
     }
 }

@@ -97,6 +97,12 @@ pub struct Model {
     pub spec: ModelSpec,
 }
 
+impl Model {
+    pub fn wire<'a>(&'a self, meter: &'a Arc<Meter>) -> Metered<'a> {
+        Metered::new(&*self.transport, meter)
+    }
+}
+
 /// What a run is allowed to do and what it is told. Rebuilt whole by whoever
 /// sets the run up; a child run derives its own from its caller's.
 #[derive(Clone)]
@@ -144,7 +150,7 @@ impl Agent {
 
     /// The wire every call goes out on, counted on this agent's meter.
     pub fn wire(&self) -> Metered<'_> {
-        Metered::new(&*self.model.transport, &self.meter)
+        self.model.wire(&self.meter)
     }
 
     /// The model this agent runs: the wire and the facts about it.
@@ -218,7 +224,9 @@ impl Agent {
         if let Some(note) = self.brief.hooks.ahead(&prompt, ctx).await {
             report_note(session, &reporter, note).await;
         }
-        let mut out = self.turns(session, ctx, &reporter, retry, input).await;
+        let mut out = self
+            .turns(session, &mut ctx.clone(), &reporter, retry, input)
+            .await;
         let closing = match &out {
             Ok(_) => message::Status::Failed(message::Failure {
                 code: "MISSING_TOOL_RESULT".into(),
@@ -251,7 +259,7 @@ impl Agent {
     async fn turns(
         &self,
         session: &mut Session,
-        ctx: &Ctx,
+        ctx: &mut Ctx,
         reporter: &Reporter,
         retry: &Retry,
         input: &dyn seams::Input,
@@ -747,7 +755,7 @@ async fn report_note(session: &mut Session, reporter: &Reporter, note: String) {
 
 async fn receive(
     session: &mut Session,
-    ctx: &Ctx,
+    ctx: &mut Ctx,
     reporter: &Reporter,
     input: &dyn seams::Input,
 ) -> bool {
@@ -756,7 +764,8 @@ async fn receive(
         let Some(ask) = input.take() else { break };
         ids.push(session.send(ask));
     }
-    if !ids.is_empty() {
+    if let Some(last) = ids.last() {
+        ctx.reanchor_recorder(last.0);
         report_committed(session, reporter, &ids).await;
     }
     !ids.is_empty()

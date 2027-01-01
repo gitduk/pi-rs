@@ -103,7 +103,7 @@ pub(super) enum RewindChoice {
 #[derive(Debug, Clone)]
 pub(super) struct RewindPrompt {
     pub session: u64,
-    pub entry: EntryId,
+    pub preview: Box<pi_core::core::session::RewindPreview>,
     pub title: String,
     pub details: Vec<String>,
     pub options: Vec<(String, RewindChoice)>,
@@ -125,7 +125,7 @@ pub(crate) enum Deed {
     // Execute a confirmed `/rewind` with the chosen file-restore mode.
     RewindWith {
         session: u64,
-        entry: EntryId,
+        preview: Box<pi_core::core::session::RewindPreview>,
         mode: pi_core::core::session::RewindMode,
     },
     // Stop the run: from esc, or from the phone's `/stop`.
@@ -889,13 +889,17 @@ impl Tui {
             Deed::Rewind => self.open_rewind(),
             Deed::RewindWith {
                 session,
-                entry,
+                preview,
                 mode,
             } => {
                 if session != self.core.session().token() {
                     self.ui.flash("session changed — rewind cancelled");
                 } else {
-                    self.finish_rewind(entry, mode, Vec::new());
+                    let (outcome, mut notes, saved) = self.core.rewind_confirmed(*preview, mode);
+                    if let Err(e) = saved {
+                        notes.push(core::not_saved(&e));
+                    }
+                    self.land_rewound(outcome, notes);
                 }
             }
             Deed::External => self.edit_externally().await,
@@ -1163,11 +1167,7 @@ impl Tui {
             if !self.ui.editor.text().starts_with(REWIND) {
                 self.ui.said.clear();
             } else if self.ui.said.is_empty() {
-                let (said, err) = said_of(&self.core);
-                self.ui.said = said;
-                if let Some(err) = err {
-                    self.ui.flash(err);
-                }
+                self.ui.refresh_rewind_choices(&self.core);
             }
             let open = self.ui.background_open.take();
             self.ui.background_open = open.and_then(|o| {
@@ -1410,99 +1410,61 @@ impl Tui {
     }
 
     fn open_rewind_prompt(&mut self, preview: pi_core::core::session::RewindPreview) {
+        use llm::figures::count;
         use pi_core::core::session::RewindMode;
         use pi_store::session::checkpoints::FileStatus;
 
         let plan = &preview.plan;
-        let clean = plan.clean_count();
-        let conflicts = plan.conflict_count();
+        let mut clean = Vec::new();
+        let mut conflicts = Vec::new();
+        let mut unsafe_paths = Vec::new();
+        for file in &plan.files {
+            let paths = match file.status {
+                FileStatus::Clean => &mut clean,
+                FileStatus::Conflict { .. } => &mut conflicts,
+                FileStatus::Unsafe { .. } => &mut unsafe_paths,
+                FileStatus::NoChange => continue,
+            };
+            paths.push(file.display.as_str());
+        }
         let title = if preview.unsent {
             "rewind to before this message?".to_string()
-        } else if clean == 0 && conflicts == 0 {
+        } else if clean.is_empty() && conflicts.is_empty() {
             "rewind transcript?".to_string()
         } else {
             "rewind transcript and files?".to_string()
         };
         let mut details = Vec::new();
-        let clean_paths: Vec<&str> = plan
-            .files
-            .iter()
-            .filter(|f| matches!(f.status, FileStatus::Clean))
-            .map(|f| f.display.as_str())
-            .collect();
-        if !clean_paths.is_empty() {
-            details.push(format!("files: {}", preview_list(&clean_paths)));
+        for (label, paths) in [
+            ("files", &clean),
+            ("conflicts", &conflicts),
+            ("unsafe (skipped)", &unsafe_paths),
+        ] {
+            if !paths.is_empty() {
+                details.push(format!("{label}: {}", preview_list(paths)));
+            }
         }
-        let conflict_paths: Vec<&str> = plan
-            .files
-            .iter()
-            .filter(|f| matches!(f.status, FileStatus::Conflict { .. }))
-            .map(|f| f.display.as_str())
-            .collect();
-        if !conflict_paths.is_empty() {
-            details.push(format!("conflicts: {}", preview_list(&conflict_paths)));
-        }
-        let unsafe_paths: Vec<&str> = plan
-            .files
-            .iter()
-            .filter(|f| matches!(f.status, FileStatus::Unsafe { .. }))
-            .map(|f| f.display.as_str())
-            .collect();
-        if !unsafe_paths.is_empty() {
-            details.push(format!("unsafe (skipped): {}", preview_list(&unsafe_paths)));
-        }
-        if !plan.untracked.is_empty() {
-            details.push(format!(
-                "{} also ran in those turns — check disk changes",
-                plan.untracked.join(", ")
-            ));
-        }
-        if !plan.skipped.is_empty() {
-            details.push(format!(
-                "{} {} had no snapshot",
-                plan.skipped.len(),
-                if plan.skipped.len() == 1 {
-                    "file"
-                } else {
-                    "files"
-                }
-            ));
-        }
-        if plan.evicted {
-            details.push("older checkpoint snapshots were evicted".into());
-        }
+        plan.append_warnings(&mut details);
 
-        let file_word = |n: usize| if n == 1 { "file" } else { "files" };
         let mut options = Vec::new();
-        if conflicts > 0 {
-            if clean > 0 {
+        if !conflicts.is_empty() {
+            let conflicts = count(conflicts.len(), "conflict");
+            if !clean.is_empty() {
                 options.push((
                     format!(
-                        "Restore {clean} safe {}, skip {conflicts} {}",
-                        file_word(clean),
-                        if conflicts == 1 {
-                            "conflict"
-                        } else {
-                            "conflicts"
-                        }
+                        "Restore {}, skip {conflicts}",
+                        count(clean.len(), "safe file")
                     ),
                     RewindChoice::Mode(RewindMode::RestoreSafe),
                 ));
             }
             options.push((
-                format!(
-                    "Restore all (overwrite {conflicts} {})",
-                    if conflicts == 1 {
-                        "conflict"
-                    } else {
-                        "conflicts"
-                    }
-                ),
+                format!("Restore all (overwrite {conflicts})"),
                 RewindChoice::Mode(RewindMode::OverwriteConflicts),
             ));
-        } else if clean > 0 {
+        } else if !clean.is_empty() {
             options.push((
-                format!("Restore transcript and {clean} {}", file_word(clean)),
+                format!("Restore transcript and {}", count(clean.len(), "file")),
                 RewindChoice::Mode(RewindMode::RestoreSafe),
             ));
         }
@@ -1518,7 +1480,7 @@ impl Tui {
         let saved_marked = std::mem::take(&mut self.ui.list.marked);
         self.ui.rewind_prompt = Some(RewindPrompt {
             session: self.core.session().token(),
-            entry: preview.entry,
+            preview: Box::new(preview),
             title,
             details,
             options,
@@ -1547,53 +1509,34 @@ impl Tui {
     fn land_rewound(&mut self, outcome: Rewound, mut notes: Vec<String>) {
         // Past a rewind the transcript is truth again: the whole view is
         // rebuilt from it, back to the node the conversation returned to.
-        let tail = || {
-            self.core
-                .session()
-                .session()
-                .and_then(|s| s.last_node())
-                .map(|n| pi_store::text::clip(n.show(), 60))
-                .filter(|t| !t.is_empty())
-                .map(|t| format!(" — the transcript now ends at {t}"))
-                .unwrap_or_default()
-        };
-        let said = match outcome {
-            Rewound::Nothing if !notes.is_empty() => {
-                self.notice(input::notice(notes));
-                return;
-            }
-            Rewound::Nothing => {
-                notes.push(NOTHING_TO_REWIND.to_string());
-                self.notice(input::notice(notes));
-                return;
-            }
+        let message = match outcome {
             Rewound::Unsent(_) if !self.ui.editor.is_empty() => {
-                "unsent — the line you were typing stands; Up recalls it".to_string()
+                notes.insert(
+                    0,
+                    "unsent — the line you were typing stands; Up recalls it".into(),
+                );
+                input::notice(notes)
             }
-            // Unsent is half-typed, not gone: the text goes back to
-            // the editor, and the cursor on it says what happened.
             Rewound::Unsent(text) => {
                 self.rebuild_front();
                 self.ui.editor.set_line(&text);
                 self.notice(input::notice(notes));
                 return;
             }
-            Rewound::Kept => format!("rewound{}", tail()),
-            Rewound::Redone => format!("redone{}", tail()),
+            Rewound::Nothing | Rewound::Kept | Rewound::Redone => {
+                pi_core::execution::rewind_output(&self.core, &outcome, notes)
+            }
         };
-        self.rebuild_front();
-        self.team_view.reset();
-        notes.insert(0, said);
-        self.notice(input::notice(notes));
+        if !matches!(outcome, Rewound::Nothing) {
+            self.rebuild_front();
+            self.team_view.reset();
+        }
+        self.notice(message);
     }
 
     // `/rewind ` on the line, what the user said completing it.
     fn open_rewind(&mut self) {
-        let (said, err) = said_of(&self.core);
-        self.ui.said = said;
-        if let Some(err) = err {
-            self.ui.flash(err);
-        }
+        self.ui.refresh_rewind_choices(&self.core);
         if self.ui.said.is_empty() {
             self.ui.flash(NOTHING_TO_REWIND);
             return;
@@ -1648,43 +1591,44 @@ fn preview_list(items: &[&str]) -> String {
     }
 }
 
-// What the user said, for `/rewind`: a rewind takes a prompt back, and an
-// answer is a place the conversation carries on from.
-fn said_of(core: &Core) -> (Vec<Choice>, Option<String>) {
-    let mut badge_err = None;
-    let mut choices: Vec<Choice> = core.session().session().map_or_else(Vec::new, |session| {
-        let nodes = session.rewind_nodes();
-        let ids: Vec<u64> = nodes.iter().map(|node| node.id().0).collect();
-        let badges = match core.rewind_badges(&ids) {
-            Ok(badges) => badges,
-            Err(error) => {
-                badge_err = Some(format!("checkpoint status unavailable: {error:#}"));
-                Default::default()
-            }
-        };
-        nodes
-            .into_iter()
-            .map(|node| {
-                let id = node.id().0;
-                let mut note = pi_store::text::clip(node.show(), 52);
-                if let Some(badge) = badges.get(&id).and_then(|b| b.label()) {
-                    note = format!("{note}{}{badge}", pi_store::icons::PART_SEP);
+impl Ui {
+    // A rewind takes a prompt back, and an answer is a place to carry on from.
+    fn refresh_rewind_choices(&mut self, core: &Core) {
+        let mut choices = Vec::new();
+        if let Some(session) = core.session().session() {
+            let nodes = session.rewind_nodes();
+            let ids: Vec<u64> = nodes.iter().map(|node| node.id().0).collect();
+            let badges = match core.rewind_badges(&ids) {
+                Ok(badges) => badges,
+                Err(error) => {
+                    self.flash(format!("checkpoint status unavailable: {error:#}"));
+                    Default::default()
                 }
-                Choice {
-                    name: id.to_string(),
-                    note,
-                }
-            })
-            .collect()
-    });
-    if core.has_redo() {
-        // `Values::Said` reverses the slice, so appending puts `redo` first.
-        choices.push(Choice {
-            name: "redo".into(),
-            note: "undo the last rewind".into(),
-        });
+            };
+            choices = nodes
+                .into_iter()
+                .map(|node| {
+                    let id = node.id().0;
+                    let mut note = pi_store::text::clip(node.show(), 52);
+                    if let Some(badge) = badges.get(&id).and_then(|b| b.label()) {
+                        note = format!("{note}{}{badge}", pi_store::icons::PART_SEP);
+                    }
+                    Choice {
+                        name: id.to_string(),
+                        note,
+                    }
+                })
+                .collect();
+        }
+        if core.has_redo() {
+            // `Values::Said` reverses the slice, so appending puts `redo` first.
+            choices.push(Choice {
+                name: "redo".into(),
+                note: "undo the last rewind".into(),
+            });
+        }
+        self.said = choices;
     }
-    (choices, badge_err)
 }
 
 #[cfg(test)]

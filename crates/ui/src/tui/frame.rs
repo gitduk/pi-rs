@@ -83,7 +83,7 @@ impl Ui {
             Hit::Command { action, .. } => action,
             _ => None,
         };
-        let (mut executions, mut command_rows) = self.prepare_executions(hovered_command, width);
+        let (mut executions, command_rows) = self.prepare_executions(hovered_command, width);
         remember_first_ask(view, session);
         let facts = self.build_facts(session, view);
         let dir = self.lists.store.session_dir(session.root(), session.id());
@@ -94,31 +94,24 @@ impl Ui {
         // A question heads its options, and stays up over words that match
         // none of them, since those answer it too; a command's list hides it.
         let picking = menu.iter().all(|e| matches!(e, MenuEntry::Pick { .. }));
-        let mut asked: Vec<Line<'static>> = if let Some(prompt) = &self.rewind_prompt
-            && picking
-            && !self.reading()
-        {
-            let mut lines = Vec::with_capacity(1 + prompt.details.len());
-            lines.push(Line::from(
+        let mut asked = if !picking || self.reading() {
+            Vec::new()
+        } else if let Some(prompt) = &self.rewind_prompt {
+            let title = Line::from(
                 self.paint
                     .span(&self.paint.theme.status.warn, &prompt.title),
-            ));
+            );
+            let mut fitted = screen::fit(&title, width);
             for detail in &prompt.details {
-                lines.push(Line::from(self.paint.span(&self.paint.theme.muted, detail)));
-            }
-            let mut fitted = Vec::new();
-            for line in lines {
+                let line = Line::from(self.paint.span(&self.paint.theme.muted, detail));
                 fitted.extend(screen::fit(&line, width));
             }
             fitted
+        } else if let Some(q) = self.questions.first() {
+            let layers = self.layers_with(session.is_running(), !menu.is_empty());
+            screen::fit(&self.question_head(q, width, layers), width)
         } else {
-            match self.questions.first() {
-                Some(q) if picking && !self.reading() => {
-                    let layers = self.layers_with(session.is_running(), !menu.is_empty());
-                    screen::fit(&self.question_head(q, width, layers), width)
-                }
-                _ => Vec::new(),
-            }
+            Vec::new()
         };
         let area = self.screen.area();
         // Only the normal frame determines the transcript's viewport.
@@ -158,7 +151,7 @@ impl Ui {
         asked.truncate(regions.asked.height as usize);
         let focus_shown = self.clamp_executions(
             &mut executions,
-            &mut command_rows,
+            command_rows,
             regions.executions.height as usize,
         );
         bar.truncate(regions.statusline.height as usize);
@@ -540,7 +533,7 @@ impl Ui {
     fn clamp_executions(
         &mut self,
         executions: &mut Vec<Line<'static>>,
-        command_rows: &mut Vec<call::CommandRow>,
+        mut command_rows: Vec<call::CommandRow>,
         height: usize,
     ) -> bool {
         let focus_row = self.background_focus.and_then(|id| {
@@ -565,7 +558,7 @@ impl Ui {
         executions.truncate(height);
         command_rows.truncate(height);
         let focus_shown = focus_row.is_some_and(|at| at.saturating_sub(command_top) < height);
-        self.command_rows = std::mem::take(command_rows);
+        self.command_rows = command_rows;
         if self.background_focus.is_some() && !focus_shown {
             self.leave_background();
         }

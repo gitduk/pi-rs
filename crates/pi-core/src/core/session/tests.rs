@@ -458,6 +458,57 @@ fn a_rewind_unsends_what_was_said_and_keeps_anything_else() {
     assert!(matches!(step, Step::Notice(_)), "{step:?}");
 }
 
+#[test]
+fn rewind_requires_the_previewed_contents_and_redo_can_retry_a_failed_save() {
+    use super::RewindMode;
+    use crate::input::Rewound;
+    use pi_store::session::checkpoints::RestorePolicy;
+    use tool::Recorder;
+    let dir = tempfile::tempdir().unwrap();
+    let mut core = a_repl(dir.path(), std::sync::Arc::new(Recording::default()), "m");
+    let entry = core
+        .session_mut()
+        .state
+        .transcript
+        .home_mut()
+        .unwrap()
+        .prompt("create file");
+    let path = dir.path().join("out");
+    let cp = core.checkpoints();
+    let record = cp.bind(entry.0);
+    record
+        .before_write(&path, tool::BeforeWrite::Absent { created_dirs: &[] })
+        .unwrap();
+    std::fs::write(&path, "external edit").unwrap();
+    let preview = core.rewind_preview(entry).unwrap().unwrap();
+    std::fs::write(&path, "later edit").unwrap();
+    let (outcome, _, saved) = core.rewind_confirmed(preview, RewindMode::OverwriteConflicts);
+    saved.unwrap();
+    assert!(matches!(outcome, Rewound::Nothing));
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), "later edit");
+
+    let preview = core.rewind_preview(entry).unwrap().unwrap();
+    core.rewind_confirmed(preview, RewindMode::OverwriteConflicts)
+        .2
+        .unwrap();
+    assert!(!path.exists());
+    let log = core
+        .store
+        .path_of(core.session().root(), core.session().id())
+        .path;
+    let backup = dir.path().join("saved");
+    std::fs::rename(&log, &backup).unwrap();
+    std::fs::create_dir(&log).unwrap();
+    assert!(core.rewind_redo(RestorePolicy::SafeOnly).2.is_err());
+    assert!(core.has_redo());
+    std::fs::remove_dir(&log).unwrap();
+    std::fs::rename(backup, log).unwrap();
+    core.rewind_redo(RestorePolicy::SafeOnly).2.unwrap();
+    assert!(!core.has_redo());
+    assert_eq!(core.session().session().unwrap().entries().len(), 1);
+    assert_eq!(std::fs::read_to_string(path).unwrap(), "later edit");
+}
+
 // `/resume` reads a session's row off its file, so a name lands there at
 // once; a bare `/name` takes it away again.
 #[test]

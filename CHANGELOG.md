@@ -63,6 +63,9 @@ Releases before 3.0.0 are recorded in the commit history, not here.
 
 ### Security
 
+- Script input can no longer change project trust, restore files or run MCP
+  management commands. Revoking approval also invalidates other sessions and
+  disconnects models whose project provider is no longer available.
 - `--tier write` now allows writes only inside the workspace instead of
   implicitly including `$PI_HOME` (`~/.pi`).
 - Project-level reaching settings (`mcp`, `hooks`, `keep_days`, `tier`,
@@ -84,6 +87,14 @@ Releases before 3.0.0 are recorded in the commit history, not here.
 
 ### Fixed
 
+- Projects with model entries for an unapproved provider can start using
+  the global configuration.
+- Rewind checks the preview again before restoring files, tracks writes under
+  additional prompts during a run, and keeps redo data when saving fails.
+  Checkpoint logs accept a missing final newline and report corrupt records.
+- MCP supports resource-only servers, routes progress to the correct call,
+  releases servers when sessions close, and prevents concurrent token refresh
+  from undoing logout.
 - `agent` compaction `repeated()` now matches tool results against the
   immediately preceding `Answer`'s calls so reused call IDs across turns no
   longer drop unrelated history, and interns call keys to avoid cloning large
@@ -114,6 +125,8 @@ Releases before 3.0.0 are recorded in the commit history, not here.
 
 ### Changed
 
+- Reduced work during transcript compaction, checkpoint previews and MCP
+  refreshes. File-only redo no longer copies the entire conversation.
 - Removed the expired `Store::drop_stale_history` migration helper.
 - Split `driver/background.rs`, `core/session.rs`, and
   `ui/src/tui/statusline.rs` into focused submodules, and extracted phase

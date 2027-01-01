@@ -47,10 +47,34 @@ pub fn has_credentials(dir: &Path, server: &str, url: &str) -> bool {
     credential_path(dir, server, url).is_file()
 }
 
+fn open_lock(lock: &Path) -> Result<std::fs::File, AuthError> {
+    if let Some(parent) = lock.parent() {
+        ensure_private_dir(parent)?;
+    }
+    let mut options = std::fs::OpenOptions::new();
+    options.create(true).read(true).write(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    let file = options
+        .open(lock)
+        .map_err(|e| AuthError::CredentialStoreError(format!("open oauth lock failed: {e}")))?;
+    Ok(file)
+}
+
 /// Delete persisted OAuth credentials for `(server, url)`.
 /// Returns `Ok(true)` if a file was removed.
 pub fn logout(dir: &Path, server: &str, url: &str) -> Result<bool, String> {
     let path = credential_path(dir, server, url);
+    if !path.try_exists().map_err(|e| e.to_string())? {
+        return Ok(false);
+    }
+    // Never block the caller on an in-flight network refresh.
+    let lock = open_lock(&lock_path(&path)).map_err(|e| e.to_string())?;
+    lock.try_lock()
+        .map_err(|e| format!("cannot lock OAuth credentials, retry logout: {e}"))?;
     match std::fs::remove_file(&path) {
         Ok(()) => {
             tool::state::sync_parent(&path)
@@ -367,19 +391,7 @@ impl CredentialStore for FileCredentialStore {
     async fn acquire_refresh_guard(&self) -> Result<Option<CredentialRefreshGuard>, AuthError> {
         let lock = lock_path(&self.path);
         let file = tokio::task::spawn_blocking(move || {
-            if let Some(parent) = lock.parent() {
-                ensure_private_dir(parent)?;
-            }
-            let mut options = std::fs::OpenOptions::new();
-            options.create(true).read(true).write(true);
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::OpenOptionsExt;
-                options.mode(0o600);
-            }
-            let file = options.open(&lock).map_err(|e| {
-                AuthError::CredentialStoreError(format!("open oauth lock failed: {e}"))
-            })?;
+            let file = open_lock(&lock)?;
             file.lock().map_err(|e| {
                 AuthError::CredentialStoreError(format!("lock oauth credentials failed: {e}"))
             })?;

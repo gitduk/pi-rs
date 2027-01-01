@@ -389,7 +389,7 @@ impl Ui {
                 return match *choice {
                     super::RewindChoice::Mode(mode) => Asked::Own(Deed::RewindWith {
                         session: prompt.session,
-                        entry: prompt.entry,
+                        preview: prompt.preview,
                         mode,
                     }),
                     super::RewindChoice::Cancel => {

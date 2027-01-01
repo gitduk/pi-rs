@@ -152,6 +152,7 @@ impl Core {
         }
         let previous = self.sessions[at].session().map_or(0, |s| s.entries().len());
         let (notices, reconfigured) = self.prepare_model_session(at);
+        self.check_approval(at)?;
         // Reloading the recipient's preset may have expanded its permissions
         // since the handoff was queued.
         if let Some(limits) = &input.handoff_limits
@@ -280,6 +281,7 @@ impl Core {
         let at = self
             .position_of(request.session)
             .ok_or("session is no longer open")?;
+        self.check_approval(at)?;
         let session = self.sessions.at_mut(at);
         if !session.ready_for_input() {
             return Err("session is not ready to run".into());

@@ -82,6 +82,17 @@ pub enum Builtin {
     Quit,
 }
 
+impl Builtin {
+    /// Check before dispatch, including commands that finish synchronously.
+    pub fn requires_local_input(&self) -> bool {
+        match self {
+            Self::Trust(_) | Self::Untrust(_) | Self::Rewind(_) => true,
+            Self::Mcp(arg) => !matches!(arg.split_whitespace().next(), None | Some("resources")),
+            _ => false,
+        }
+    }
+}
+
 /// What a line may do while a turn is in flight.
 ///
 /// Read off the parsed command rather than off the `Step` it produces:

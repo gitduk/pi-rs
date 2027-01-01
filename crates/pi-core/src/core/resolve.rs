@@ -387,26 +387,24 @@ pub fn resolve(
     }
     // Single trust decision from `Settings::load`; project script dirs are
     // attached only when present and approved, guarded against mid-run tampering.
-    let project_tree = settings.project_tree().map(|(_, tree)| tree.clone());
-    let approved_digest = settings
-        .project_trusted()
-        .then(|| settings.trust_digest().map(str::to_owned))
-        .flatten();
     let scripts: Vec<_> = script_dirs
         .into_iter()
         .filter_map(|(dir, scripts, project)| {
             if !project {
                 return Some(scripts);
             }
+            let approved = settings.trust_digest()?;
             if !pi_store::trust::tools_or_env_present(&dir) {
                 return None;
             }
-            let approved = approved_digest.clone()?;
-            let tree = project_tree.clone();
+            let approved = approved.to_owned();
+            let tree = settings.project_tree().map(|(_, tree)| tree.clone());
+            let trust_root = pi_store::trust::root_for(root, settings.project(), Some(&dir));
             let check_dir = dir.clone();
             let guarded = pi_tools::scripts::Dir::new(dir).with_guard(Arc::new(move || {
-                pi_store::trust::try_digest(tree.as_ref(), Some(&check_dir))
-                    .is_ok_and(|now| now == approved)
+                pi_store::trust::approved(&trust_root, &approved).unwrap_or(false)
+                    && pi_store::trust::try_digest(tree.as_ref(), Some(&check_dir))
+                        .is_ok_and(|now| now == approved)
             }));
             Some(Arc::new(guarded))
         })
@@ -693,6 +691,7 @@ pub fn watched(pinned: &Pinned, root: &Path) -> Vec<Stamp> {
             .or_else(config::global_path),
     );
     paths.extend(config::project_file(root));
+    paths.extend(pi_store::trust::path());
     for (dir, project) in super::tools::dirs(root, "tools") {
         paths.push(pi_store::envfile::path(&dir));
         if project {
@@ -919,9 +918,8 @@ fn builtin_of(path: &Path) -> Option<DefaultPrompt> {
 // said with the rest of what it sets.
 fn mcp_names(config: &config::Config, settings: &Settings) -> Vec<String> {
     let project = settings
-        .project_trusted()
-        .then(|| settings.project_tree())
-        .flatten()
+        .project_tree()
+        .filter(|_| settings.project_trusted())
         .and_then(|(_, tree)| tree.get("mcp")?.as_table());
     config
         .mcp

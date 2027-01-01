@@ -127,7 +127,8 @@ pub fn dispatch(core: &mut Core, intent: Intent) -> Action {
     Action::Complete { change, output }
 }
 
-fn rewind_output(core: &Core, outcome: &Rewound, notes: Vec<String>) -> String {
+/// Describe the new end of the transcript and include any save or restore notices.
+pub fn rewind_output(core: &Core, outcome: &Rewound, notes: Vec<String>) -> String {
     let tail = || {
         core.session()
             .session()

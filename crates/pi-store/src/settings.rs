@@ -60,7 +60,7 @@ pub struct Settings {
     // Whether the project's reaching keys and `.pi/tools/` tree were trusted at load.
     project_trusted: bool,
     // Approved digest when `project_trusted` came from a matching reaching project.
-    trust_digest: Option<String>,
+    approval: Option<(PathBuf, String)>,
     // Why trust evaluation failed closed (e.g., corrupt `trusted.toml` or unreadable tool).
     trust_error: Option<String>,
 }
@@ -74,7 +74,7 @@ impl Settings {
         user: toml::Value,
         project: Option<(PathBuf, toml::Value)>,
         project_trusted: bool,
-        trust_digest: Option<String>,
+        approval: Option<(PathBuf, String)>,
         trust_error: Option<String>,
     ) -> Self {
         let mut file = user;
@@ -83,7 +83,26 @@ impl Settings {
                 clear_replaced_credentials(&mut file, tree);
                 overlay(&mut file, tree);
             } else {
-                let safe = crate::config::strip_reaching(tree);
+                let mut safe = crate::config::strip_reaching(tree);
+                // A provider withheld until approval cannot resolve its model names.
+                let withheld = |name: &str| {
+                    name.split_once('/').is_some_and(|(provider, _)| {
+                        tree.get("provider").and_then(|t| t.get(provider)).is_some()
+                            && file.get("provider").and_then(|t| t.get(provider)).is_none()
+                    })
+                };
+                if let Some(models) = safe.get_mut("models").and_then(toml::Value::as_table_mut) {
+                    models.retain(|name, _| !withheld(name));
+                }
+                for key in ["model", "summarize_model"] {
+                    if safe
+                        .get(key)
+                        .and_then(toml::Value::as_str)
+                        .is_some_and(withheld)
+                    {
+                        safe.as_table_mut().unwrap().remove(key);
+                    }
+                }
                 overlay(&mut file, &safe);
             }
         }
@@ -91,7 +110,7 @@ impl Settings {
             file,
             project,
             project_trusted,
-            trust_digest,
+            approval,
             trust_error,
         }
     }
@@ -109,12 +128,13 @@ impl Settings {
             project.as_ref().map(|(_, t)| t),
             tools.as_deref(),
         );
-        let trust_digest = (status.trusted && status.has_reaching).then_some(status.digest);
+        let approval =
+            (status.trusted && status.has_reaching).then_some((status.root, status.digest));
         Ok(Self::build(
             user,
             project,
             status.trusted,
-            trust_digest,
+            approval,
             status.error,
         ))
     }
@@ -181,7 +201,13 @@ impl Settings {
         if !self.project_trusted && (crate::config::REACHING.contains(&key) || key == "provider") {
             return None;
         }
-        tree.get(key).map(|_| file.as_path())
+        tree.get(key)
+            .filter(|value| {
+                self.project_trusted
+                    || !matches!(key, "model" | "summarize_model")
+                    || self.file.get(key) == Some(*value)
+            })
+            .map(|_| file.as_path())
     }
 
     /// Whether the project's reaching settings and tools were trusted when loaded.
@@ -191,7 +217,18 @@ impl Settings {
 
     /// Approved digest when `project_trusted()` matched a reaching project.
     pub fn trust_digest(&self) -> Option<&str> {
-        self.trust_digest.as_deref()
+        self.approval.as_ref().map(|(_, digest)| digest.as_str())
+    }
+
+    /// A connection backed by project settings cannot follow a change of approval.
+    pub fn loses_approval_to(&self, next: &Self) -> bool {
+        self.approval.is_some() && self.approval != next.approval
+    }
+
+    pub fn approval_revoked(&self) -> bool {
+        self.approval
+            .as_ref()
+            .is_some_and(|(root, digest)| !crate::trust::approved(root, digest).unwrap_or(false))
     }
 
     /// Why trust checking failed closed during load, if applicable.
@@ -220,6 +257,42 @@ api_key = "original-key"
                 toml::from_str(patch).unwrap(),
             )),
         )
+    }
+
+    #[test]
+    fn an_unapproved_provider_does_not_break_the_global_model() {
+        let global = toml::from_str(
+            r#"
+            model = "home/m"
+            [provider.home]
+            base_url = "https://home.example"
+            format = "chat"
+        "#,
+        )
+        .unwrap();
+        let project = toml::from_str(
+            r#"
+            model = "work/m"
+            summarize_model = "work/s"
+            [provider.work]
+            base_url = "https://work.example"
+            format = "chat"
+            [models."work/m"]
+        "#,
+        )
+        .unwrap();
+        let settings = Settings::build(
+            global,
+            Some(("settings.toml".into(), project)),
+            false,
+            None,
+            None,
+        );
+        let config = settings.config().unwrap();
+        assert_eq!(config.model.as_deref(), Some("home/m"));
+        assert!(config.summarize_model.is_none());
+        assert!(config.models.is_empty());
+        assert!(settings.project_sets("model").is_none());
     }
 
     #[test]
